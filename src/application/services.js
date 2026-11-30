@@ -67,13 +67,14 @@ import { getStrictNetworkCapabilities } from "../network/strictConfig.js";
 import { createPlanClient } from "../accountPlan.js";
 import { cancellableSleep, raceSignal, throwIfCancelled } from "../cancellation.js";
 
-// Minor 16 adds host physical NIC / TUN environment diagnostics, auto outbound NIC toggle, and per-node directOutbound override.
-export const PROTOCOL_VERSION = Object.freeze({ major: 1, minor: 16 });
+// Minor 17 adds temporary window linked accounts, live metadata editing, clearLinkedAccounts option, and Chrome profile scan/import.
+export const PROTOCOL_VERSION = Object.freeze({ major: 1, minor: 17 });
 
 export const MUTATING_METHODS = new Set([
   "icloud.saveConfig", "icloud.open", "icloud.close", "icloud.sync", "icloud.create", "icloud.runNow", "icloud.delete", "icloud.cancelDelete", "icloud.stop", "icloud.updateLocal", "icloud.acknowledge",
   "temporaryWindows.save", "temporaryWindows.remove", "temporaryWindows.open",
   "temporaryWindows.close", "temporaryWindows.detectRegion", "temporaryWindows.clearData",
+  "temporaryWindows.scanChromeProfiles", "temporaryWindows.importChromeProfiles",
   "network.updateConfig",
   "environments.update",
   "environments.reset",
@@ -666,12 +667,44 @@ export class ApplicationServices {
     };
     add("temporaryWindows.list", () => windows().list());
     add("temporaryWindows.save", (params) => windows().save(params));
+    add("temporaryWindows.scanChromeProfiles", (params) =>
+      this.operations.create(
+        "temporary-window-scanChromeProfiles",
+        () => windows().scanChromeProfiles(params),
+        {
+          resourceId: null,
+          blocksUpdate: false,
+          stage: "scanning",
+          message: "正在扫描 Chrome Profile",
+          progress: 0,
+        }
+      )
+    );
+    add("temporaryWindows.importChromeProfiles", (params) => {
+      const count = Array.isArray(params?.items) ? params.items.length : 0;
+      return this.operations.create(
+        "temporary-window-importChromeProfiles",
+        ({ operationId, update }) => windows().importChromeProfiles(params, { operationId, update }),
+        {
+          resourceId: null,
+          blocksUpdate: true,
+          stage: "preflight",
+          message: count > 0 ? `准备导入 ${count} 个 Chrome Profile` : "准备导入 Chrome Profile",
+          progress: 0,
+        }
+      );
+    });
     for (const [method, action] of [["open", "open"], ["close", "close"], ["remove", "remove"], ["clearData", "clearData"], ["detectRegion", "detect"]]) {
       add(`temporaryWindows.${method}`, (params) => {
         const id = requireId(params);
         windows().require(id);
-        return this.operations.create(`temporary-window-${method}`, ({ operationId }) => windows()[action](id, { operationId }),
-          { resourceId: id, blocksUpdate: true });
+        return this.operations.create(
+          `temporary-window-${method}`,
+          ({ operationId }) => windows()[action](id, method === "clearData"
+            ? { operationId, clearLinkedAccounts: params?.clearLinkedAccounts === true }
+            : { operationId }),
+          { resourceId: id, blocksUpdate: true }
+        );
       });
     }
 

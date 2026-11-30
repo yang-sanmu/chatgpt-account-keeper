@@ -400,6 +400,120 @@ test("1.13 and 1.14 connections receive their respective window shape for reads,
   }
 });
 
+test("1.16 connections omit linkedAccounts and pendingProxyExtensionCheck including detectRegion operation results", { timeout: 10000 }, async (t) => {
+  const v16Window = {
+    id: "tmp_v17", name: "Fixture", note: "", homepage: "https://example.org/", proxyId: "jp",
+    timezoneMode: "fixed", localeMode: "fixed",
+    createdAt: "2026-01-01T00:00:00.000Z", updatedAt: "2026-01-01T00:00:00.000Z",
+    timezone: "UTC", locale: "ja-JP", exitIp: null, detectedAt: null,
+    proxyName: "Japan", proxyUnavailable: false, state: "closed", openedAt: null,
+  };
+  const v17Window = {
+    ...v16Window,
+    linkedAccounts: [{ site: "Google", accounts: ["a@gmail.com"] }],
+    pendingProxyExtensionCheck: true,
+  };
+  const runtime = minimalRuntime();
+  runtime.temporaryWindows = {
+    list: () => [v17Window],
+    require: () => v17Window,
+    detect: async () => v17Window,
+  };
+  const services = new ApplicationServices({ runtime });
+  const server = new AgentIpcServer({ services, endpoint: testEndpoint() });
+  await server.listen();
+  t.after(async () => { await server.close(); services.dispose(); });
+
+  const c16 = await connect(server.endpoint);
+  const c17 = await connect(server.endpoint);
+  t.after(() => { c16.socket.destroy(); c17.socket.destroy(); });
+
+  async function call(client, id, method, params, extra = {}) {
+    client.send({ id, method, params, ...extra });
+    while (true) {
+      const msg = await client.next();
+      if (msg.id === id) {
+        assert.equal(msg.error, undefined, JSON.stringify(msg.error));
+        return msg.result;
+      }
+    }
+  }
+  await call(c16, "h16", "system.hello", { protocol: { major: 1, minor: 16 }, clientVersion: "test", capabilities: [] });
+  await call(c17, "h17", "system.hello", { protocol: { major: 1, minor: 17 }, clientVersion: "test", capabilities: [] });
+
+  const op = await call(c17, "detect", "temporaryWindows.detectRegion", { id: v17Window.id }, { commandId: randomUUID() });
+  await services.operations.waitForTerminal(op.id);
+
+  const got16 = await call(c16, "get16", "operations.get", { id: op.id });
+  const got17 = await call(c17, "get17", "operations.get", { id: op.id });
+  assert.deepEqual(got16.result, v16Window);
+  assert.deepEqual(got17.result, v17Window);
+
+  const boot16 = await call(c16, "b16", "system.bootstrap", {});
+  const bootOp16 = boot16.operations.find((entry) => entry.id === op.id);
+  assert.deepEqual(bootOp16.result, v16Window);
+  assert.deepEqual(boot16.temporaryWindows, [v16Window]);
+});
+
+test("temporaryWindows.scanChromeProfiles returns Operation immediately without blocking subsequent requests on the same IPC connection", { timeout: 5000 }, async (t) => {
+  let releaseScan;
+  let scanResolved = false;
+  const runtime = minimalRuntime();
+  runtime.temporaryWindows = {
+    list: () => [],
+    scanChromeProfiles: () => new Promise((resolve) => {
+      releaseScan = () => {
+        scanResolved = true;
+        resolve({
+          userDataDir: "C:\\Chrome\\User Data",
+          exists: true,
+          hasLocalState: false,
+          hasOsCrypt: false,
+          hasDpapiKey: false,
+          hasAppBoundEncryption: false,
+          chromeRunning: false,
+          lockReason: null,
+          availableBytes: null,
+          profiles: [],
+        });
+      };
+    }),
+  };
+  const services = new ApplicationServices({ runtime });
+  const server = new AgentIpcServer({ services, endpoint: testEndpoint() });
+  await server.listen();
+  t.after(async () => { await server.close(); services.dispose(); });
+
+  const client = await connect(server.endpoint);
+  t.after(() => client.socket.destroy());
+
+  async function call(id, method, params, extra = {}) {
+    client.send({ id, method, params, ...extra });
+    while (true) {
+      const msg = await client.next();
+      if (msg.id === id) {
+        assert.equal(msg.error, undefined, JSON.stringify(msg.error));
+        return msg.result;
+      }
+    }
+  }
+
+  await call("h17", "system.hello", { protocol: { major: 1, minor: 17 }, clientVersion: "test", capabilities: [] });
+  const scanOp = await call("scan-1", "temporaryWindows.scanChromeProfiles", {}, { commandId: randomUUID() });
+  assert.equal(scanOp.kind, "temporary-window-scanChromeProfiles");
+  assert.equal(scanResolved, false);
+
+  // Follow-up request on the exact same connection must complete while the scan is still running.
+  const windows = await call("list-1", "temporaryWindows.list", {});
+  assert.deepEqual(windows, []);
+  assert.equal(scanResolved, false);
+
+  releaseScan();
+  const done = await services.operations.waitForTerminal(scanOp.id);
+  assert.equal(done.state, "succeeded");
+  assert.equal(done.result.exists, true);
+});
+
 test("新增账号登录参数经真实 IPC 到达业务层，不被入站契约拒绝", { timeout: 5000 }, async (t) => {
   const runtime = minimalRuntime();
   runtime.store.getAccount = () => null;

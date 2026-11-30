@@ -1,6 +1,9 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
+  ChevronDown,
+  ChevronUp,
   Copy,
+  Download,
   Eraser,
   ExternalLink,
   Globe,
@@ -13,6 +16,7 @@ import {
   SearchX,
   Square,
   Trash2,
+  Users,
   X,
 } from "lucide-react";
 import { Page, PageHeader, PageBody } from "@/components/layout/page";
@@ -50,6 +54,24 @@ import { formatDateTime } from "@/lib/format";
 import { notify } from "@/lib/notify";
 import { cn } from "@/lib/utils";
 import { useKeeperStore } from "@/store/keeperStore";
+import {
+  ACCOUNT_FILTER_ALL,
+  SITE_FILTER_ALL,
+  SITE_FILTER_UNLINKED,
+  buildLinkedAccountsPayload,
+  collectAccountFilterOptions,
+  collectKnownSiteNames,
+  collectSiteFilterOptions,
+  decodeSiteAccountFilter,
+  isAccountHighlighted,
+  isSiteHighlighted,
+  matchesLinkedAccountFilters,
+  toLinkedAccountDrafts,
+  windowLinkedAccounts,
+  type LinkedAccountDraftGroup,
+} from "./linked-accounts";
+import { LinkedAccountsEditor } from "./linked-accounts-editor";
+import { ChromeImportDialog } from "./chrome-import-dialog";
 
 type WindowAction = "open" | "close" | "detectRegion" | "clearData" | "remove";
 type StatusFilter = "all" | "open" | "closed" | "issue";
@@ -65,6 +87,9 @@ interface TemporaryWindowDraft {
   localeMode: RegionMode;
   timezone: string;
   locale: string;
+  linkedAccounts: LinkedAccountDraftGroup[];
+  hadLinkedAccounts: boolean;
+  liveEditOnly: boolean;
 }
 
 const REGION_PRESETS: readonly { label: string; timezone: string; locale: string }[] = [
@@ -122,8 +147,12 @@ function createDraft(window?: TemporaryWindowResult): TemporaryWindowDraft {
       localeMode: "auto",
       timezone: "",
       locale: "",
+      linkedAccounts: [],
+      hadLinkedAccounts: false,
+      liveEditOnly: false,
     };
   }
+  const linked = windowLinkedAccounts(window);
   return {
     id: window.id,
     name: window.name,
@@ -134,6 +163,9 @@ function createDraft(window?: TemporaryWindowResult): TemporaryWindowDraft {
     localeMode: window.localeMode ?? "auto",
     timezone: window.timezone ?? "",
     locale: window.locale ?? "",
+    linkedAccounts: toLinkedAccountDrafts(linked),
+    hadLinkedAccounts: linked.length > 0,
+    liveEditOnly: window.state === "open",
   };
 }
 
@@ -227,6 +259,9 @@ export function TemporaryWindowsPage() {
 
   const [query, setQuery] = useState("");
   const [statusFilter, setStatusFilter] = useState<StatusFilter>("all");
+  const [siteFilter, setSiteFilter] = useState<string>(SITE_FILTER_ALL);
+  const [accountFilter, setAccountFilter] = useState<string>(ACCOUNT_FILTER_ALL);
+  const [expandedCards, setExpandedCards] = useState<Set<string>>(new Set());
   const [loading, setLoading] = useState(false);
   const [loadError, setLoadError] = useState(false);
   const [draft, setDraft] = useState<TemporaryWindowDraft | null>(null);
@@ -236,10 +271,36 @@ export function TemporaryWindowsPage() {
     window: TemporaryWindowResult;
     action: "remove" | "clearData";
   } | null>(null);
+  const [clearLinkedAccounts, setClearLinkedAccounts] = useState(false);
+  const [chromeImportOpen, setChromeImportOpen] = useState(false);
 
   const disabled = !connection.connected || draining;
   const usableNodes = proxies.nodes.filter((node) => node.enabled && !node.missing);
   const nodeLabels = proxyNodeLabels(proxies);
+  const knownSites = useMemo(() => collectKnownSiteNames(windows), [windows]);
+  const siteFilterOptions = useMemo(() => collectSiteFilterOptions(windows), [windows]);
+  const accountFilterOptions = useMemo(
+    () => collectAccountFilterOptions(windows, siteFilter),
+    [windows, siteFilter]
+  );
+  const hasAnyLinkedAccounts = useMemo(
+    () => windows.some((win) => windowLinkedAccounts(win).length > 0),
+    [windows]
+  );
+
+  useEffect(() => {
+    if (siteFilter !== SITE_FILTER_ALL && !siteFilterOptions.some((o) => o.value === siteFilter)) {
+      setSiteFilter(SITE_FILTER_ALL);
+      setAccountFilter(ACCOUNT_FILTER_ALL);
+      return;
+    }
+    if (
+      accountFilter !== ACCOUNT_FILTER_ALL &&
+      !accountFilterOptions.some((o) => o.value === accountFilter)
+    ) {
+      setAccountFilter(ACCOUNT_FILTER_ALL);
+    }
+  }, [siteFilter, accountFilter, siteFilterOptions, accountFilterOptions]);
 
   const activeOp = (windowId: string) =>
     operations.find(
@@ -281,14 +342,31 @@ export function TemporaryWindowsPage() {
     if (connection.connected) void refresh();
   }, [connection.connected]);
 
-  const perform = async (action: WindowAction, window: TemporaryWindowResult) => {
+  const perform = async (
+    action: WindowAction,
+    window: TemporaryWindowResult,
+    options?: { clearLinkedAccounts?: boolean }
+  ) => {
     setPending((current) => new Map(current).set(window.id, action));
     try {
-      await runOperation(`temporaryWindows.${action}`, { id: window.id });
+      if (action === "clearData") {
+        await runOperation(
+          "temporaryWindows.clearData",
+          options?.clearLinkedAccounts
+            ? { id: window.id, clearLinkedAccounts: true }
+            : { id: window.id }
+        );
+      } else {
+        await runOperation(`temporaryWindows.${action}`, { id: window.id });
+      }
       notify.success(`${ACTION_LABELS[action]}成功`);
-      setConfirmation((current) =>
-        current?.window.id === window.id && current.action === action ? null : current
-      );
+      setConfirmation((current) => {
+        if (current?.window.id === window.id && current.action === action) {
+          setClearLinkedAccounts(false);
+          return null;
+        }
+        return current;
+      });
     } catch (error) {
       notify.error(`${ACTION_LABELS[action]}失败`, error);
     } finally {
@@ -300,11 +378,21 @@ export function TemporaryWindowsPage() {
     }
   };
 
+  const linkedAccountsResult = useMemo(
+    () =>
+      draft
+        ? buildLinkedAccountsPayload(draft.linkedAccounts)
+        : { value: [], error: null },
+    [draft]
+  );
+
   const save = async (event: React.FormEvent) => {
     event.preventDefault();
-    if (!draft || saving) return;
+    if (!draft || saving || linkedAccountsResult.error) return;
     setSaving(true);
     try {
+      const includeLinkedAccounts =
+        linkedAccountsResult.value.length > 0 || draft.hadLinkedAccounts;
       const payload: TemporaryWindowSaveParams = {
         ...(draft.id ? { id: draft.id } : {}),
         name: draft.name,
@@ -315,6 +403,7 @@ export function TemporaryWindowsPage() {
         localeMode: draft.localeMode,
         ...(draft.timezoneMode === "fixed" ? { timezone: draft.timezone.trim() } : {}),
         ...(draft.localeMode === "fixed" ? { locale: draft.locale.trim() } : {}),
+        ...(includeLinkedAccounts ? { linkedAccounts: linkedAccountsResult.value } : {}),
       };
       const saved = await agentCall("temporaryWindows.save", payload, await newCommandId());
       useKeeperStore.setState((state) => ({
@@ -327,8 +416,10 @@ export function TemporaryWindowsPage() {
       const savedTimezoneMode = saved.timezoneMode ?? "auto";
       const savedLocaleMode = saved.localeMode ?? "auto";
       const needsDetect =
-        (savedTimezoneMode === "auto" && !saved.timezone) ||
-        (savedLocaleMode === "auto" && !saved.locale);
+        !draft.liveEditOnly &&
+        saved.state === "closed" &&
+        ((savedTimezoneMode === "auto" && !saved.timezone) ||
+          (savedLocaleMode === "auto" && !saved.locale));
       if (needsDetect) void perform("detectRegion", saved);
     } catch (error) {
       notify.error("保存临时窗口失败", error);
@@ -337,11 +428,47 @@ export function TemporaryWindowsPage() {
     }
   };
 
-  const handleCopyIp = (ip: string) => {
-    if (navigator.clipboard?.writeText) {
-      void navigator.clipboard.writeText(ip).catch(() => {});
+  const handleCopyText = async (label: string, text: string) => {
+    if (!navigator.clipboard?.writeText) {
+      notify.error(`复制${label}失败`, "当前环境不支持剪贴板写入");
+      return;
     }
-    notify.success("已复制出口 IP", ip);
+    try {
+      await navigator.clipboard.writeText(text);
+      notify.success(`已复制${label}`, text);
+    } catch (error) {
+      notify.error(`复制${label}失败`, error);
+    }
+  };
+
+  const handleSiteFilterChange = (nextSite: string) => {
+    setSiteFilter(nextSite);
+    if (nextSite === SITE_FILTER_UNLINKED) {
+      setAccountFilter(ACCOUNT_FILTER_ALL);
+      return;
+    }
+    if (nextSite !== SITE_FILTER_ALL && accountFilter !== ACCOUNT_FILTER_ALL) {
+      const decoded = decodeSiteAccountFilter(accountFilter);
+      if (!decoded || decoded.siteKey !== nextSite) {
+        setAccountFilter(ACCOUNT_FILTER_ALL);
+      }
+    }
+  };
+
+  const resetAllFilters = () => {
+    setQuery("");
+    setStatusFilter("all");
+    setSiteFilter(SITE_FILTER_ALL);
+    setAccountFilter(ACCOUNT_FILTER_ALL);
+  };
+
+  const toggleCardExpanded = (windowId: string) => {
+    setExpandedCards((current) => {
+      const next = new Set(current);
+      if (next.has(windowId)) next.delete(windowId);
+      else next.add(windowId);
+      return next;
+    });
   };
 
   const openCount = windows.filter(isWindowOpen).length;
@@ -351,7 +478,11 @@ export function TemporaryWindowsPage() {
   ).length;
 
   const normalizedQuery = query.trim().toLocaleLowerCase();
-  const hasActiveFilter = normalizedQuery.length > 0 || statusFilter !== "all";
+  const hasActiveFilter =
+    normalizedQuery.length > 0 ||
+    statusFilter !== "all" ||
+    siteFilter !== SITE_FILTER_ALL ||
+    accountFilter !== ACCOUNT_FILTER_ALL;
 
   const filtered = windows.filter((window) => {
     if (statusFilter === "open" && !isWindowOpen(window)) {
@@ -367,11 +498,17 @@ export function TemporaryWindowsPage() {
     ) {
       return false;
     }
+    if (!matchesLinkedAccountFilters(window, siteFilter, accountFilter)) {
+      return false;
+    }
     if (!normalizedQuery) return true;
     const nodeName =
       nodeLabels.get(window.proxyId) ??
       window.proxyName ??
       "";
+    const linkedSearchText = windowLinkedAccounts(window)
+      .flatMap((entry) => [entry.site, ...entry.accounts])
+      .join(" ");
     return [
       window.name,
       window.note,
@@ -380,6 +517,7 @@ export function TemporaryWindowsPage() {
       window.locale ?? "",
       window.exitIp ?? "",
       nodeName,
+      linkedSearchText,
     ]
       .join(" ")
       .toLocaleLowerCase()
@@ -418,7 +556,7 @@ export function TemporaryWindowsPage() {
     <Page>
       <PageHeader
         title="临时窗口"
-        description="独立选择出口节点，支持按出口 IP 自动推测或固定设置时区与语言。关闭后保留浏览数据。"
+        description="独立选择出口节点，支持多网站关联账号筛选，按出口 IP 自动推测或固定设置时区与语言。关闭后保留浏览数据。"
         actions={
           <>
             <Button
@@ -430,6 +568,16 @@ export function TemporaryWindowsPage() {
             >
               <RefreshCw className={cn("size-3.5", loading && "animate-spin")} />
               刷新
+            </Button>
+            <Button
+              size="sm"
+              variant="outline"
+              className="h-8 text-xs gap-1.5"
+              disabled={disabled}
+              onClick={() => setChromeImportOpen(true)}
+            >
+              <Download className="size-3.5" />
+              从 Chrome 导入
             </Button>
             <Button
               size="sm"
@@ -453,7 +601,7 @@ export function TemporaryWindowsPage() {
           />
           <Input
             aria-label="搜索临时窗口"
-            placeholder="搜索名称、备注、主页、节点或 IP…"
+            placeholder="搜索名称、备注、网站、账号、节点或 IP…"
             value={query}
             onChange={(event) => setQuery(event.target.value)}
             className="h-8 pl-8 pr-7 text-xs"
@@ -504,14 +652,31 @@ export function TemporaryWindowsPage() {
           })}
         </div>
 
+        <SearchableSelect
+          id="temporary-site-filter"
+          label="按网站筛选"
+          value={siteFilter}
+          onValueChange={handleSiteFilterChange}
+          options={siteFilterOptions}
+          disabled={windows.length === 0}
+          className="h-8 w-40 justify-between px-2.5 text-xs font-normal"
+        />
+
+        <SearchableSelect
+          id="temporary-account-filter"
+          label="按网站账号筛选"
+          value={accountFilter}
+          onValueChange={setAccountFilter}
+          options={accountFilterOptions}
+          disabled={!hasAnyLinkedAccounts || siteFilter === SITE_FILTER_UNLINKED}
+          className="h-8 w-52 justify-between px-2.5 text-xs font-normal"
+        />
+
         {hasActiveFilter && (
           <Button
             variant="ghost"
             size="sm"
-            onClick={() => {
-              setQuery("");
-              setStatusFilter("all");
-            }}
+            onClick={resetAllFilters}
             className="h-8 px-2.5 text-xs text-muted hover:text-primary"
           >
             <X className="size-3.5" />
@@ -546,30 +711,38 @@ export function TemporaryWindowsPage() {
             title={hasActiveFilter ? "没有匹配的临时窗口" : "还没有临时窗口"}
             description={
               hasActiveFilter
-                ? "当前搜索或状态筛选下没有匹配的窗口，请尝试放宽条件。"
-                : "每个临时窗口拥有独立的浏览器 Profile 与出口节点，可按出口 IP 自动推测或固定设置时区和语言。"
+                ? "当前搜索、状态或关联账号筛选下没有匹配的窗口，请尝试放宽条件。"
+                : "每个临时窗口拥有独立的浏览器 Profile 与出口节点，可关联多个网站的多个账号，也支持从本机 Chrome 直接迁移。"
             }
             action={
               hasActiveFilter ? (
                 <Button
                   size="sm"
                   variant="outline"
-                  onClick={() => {
-                    setQuery("");
-                    setStatusFilter("all");
-                  }}
+                  onClick={resetAllFilters}
                 >
                   清除筛选
                 </Button>
               ) : (
-                <Button
-                  size="sm"
-                  disabled={disabled}
-                  onClick={() => setDraft(createDraft())}
-                >
-                  <Plus className="size-3.5" />
-                  创建第一个窗口
-                </Button>
+                <div className="flex items-center gap-2">
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    disabled={disabled}
+                    onClick={() => setChromeImportOpen(true)}
+                  >
+                    <Download className="size-3.5" />
+                    从 Chrome 导入
+                  </Button>
+                  <Button
+                    size="sm"
+                    disabled={disabled}
+                    onClick={() => setDraft(createDraft())}
+                  >
+                    <Plus className="size-3.5" />
+                    创建第一个窗口
+                  </Button>
+                </div>
               )
             }
           />
@@ -585,8 +758,29 @@ export function TemporaryWindowsPage() {
               const isBusy = busy(window);
               const probing = isProbing(window);
               const isClosed = window.state === "closed";
+              const canLiveEdit = window.state === "open";
               const statusMeta = getWindowStatusMeta(window, isBusy);
               const region = windowRegionMeta(window);
+              const linkedAccounts = windowLinkedAccounts(window);
+              const expanded = expandedCards.has(window.id);
+              const totalLinkedAccounts = linkedAccounts.reduce(
+                (sum, group) => sum + group.accounts.length,
+                0
+              );
+              const hasAccountFilterOrQuery =
+                siteFilter !== SITE_FILTER_ALL ||
+                accountFilter !== ACCOUNT_FILTER_ALL ||
+                normalizedQuery.length > 0;
+              const visibleGroups =
+                expanded || hasAccountFilterOrQuery
+                  ? linkedAccounts
+                  : linkedAccounts.slice(0, 2);
+              const hiddenGroupCount = linkedAccounts.length - visibleGroups.length;
+              const hasOverflowAccounts =
+                hiddenGroupCount > 0 ||
+                (!expanded &&
+                  !hasAccountFilterOrQuery &&
+                  linkedAccounts.some((group) => group.accounts.length > 2));
 
               return (
                 <article
@@ -622,7 +816,7 @@ export function TemporaryWindowsPage() {
                     </Badge>
                   </div>
 
-                  {/* 卡身：节点、主页与环境探测面板 */}
+                  {/* 卡身：节点、主页、关联账号与环境探测面板 */}
                   <div className="flex flex-col gap-2 px-3.5 pb-2.5 text-xs">
                     <div className="space-y-1.5">
                       <div className="flex items-center justify-between gap-2">
@@ -653,6 +847,117 @@ export function TemporaryWindowsPage() {
                         </span>
                       </div>
                     </div>
+
+                    {linkedAccounts.length > 0 && (
+                      <div className="rounded-control border border-subtle/70 bg-sunken/40 px-2.5 py-1.5 space-y-1.5">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="inline-flex items-center gap-1 text-2xs text-muted">
+                            <Users className="size-3" />
+                            关联账号
+                            <span className="tabular">
+                              {linkedAccounts.length} 站 · {totalLinkedAccounts} 号
+                            </span>
+                          </span>
+                          {(hasOverflowAccounts || expanded) && (
+                            <button
+                              type="button"
+                              onClick={() => toggleCardExpanded(window.id)}
+                              className="inline-flex items-center gap-0.5 text-2xs text-accent hover:underline"
+                            >
+                              {expanded ? (
+                                <>
+                                  收起
+                                  <ChevronUp className="size-3" />
+                                </>
+                              ) : (
+                                <>
+                                  展开全部
+                                  <ChevronDown className="size-3" />
+                                </>
+                              )}
+                            </button>
+                          )}
+                        </div>
+                        <div className="space-y-1">
+                          {visibleGroups.map((group) => {
+                            const siteMatched = isSiteHighlighted(
+                              group.site,
+                              siteFilter,
+                              accountFilter,
+                              normalizedQuery
+                            );
+                            const visibleAccounts =
+                              expanded || hasAccountFilterOrQuery
+                                ? group.accounts
+                                : group.accounts.slice(0, 2);
+                            const hiddenAccountCount =
+                              group.accounts.length - visibleAccounts.length;
+                            return (
+                              <div key={group.site} className="flex flex-wrap items-center gap-1">
+                                <span
+                                  className={cn(
+                                    "shrink-0 rounded-sm border px-1.5 py-px text-2xs font-medium leading-tight",
+                                    siteMatched
+                                      ? "border-accent/50 bg-accent-soft text-accent"
+                                      : "border-subtle bg-panel text-secondary"
+                                  )}
+                                >
+                                  {group.site}
+                                </span>
+                                {visibleAccounts.map((account) => {
+                                  const accountMatched = isAccountHighlighted(
+                                    group.site,
+                                    account,
+                                    accountFilter,
+                                    normalizedQuery
+                                  );
+                                  return (
+                                    <button
+                                      key={account}
+                                      type="button"
+                                      onClick={() => void handleCopyText("关联账号", account)}
+                                      title={`${group.site}: ${account} (点击复制)`}
+                                      className={cn(
+                                        "max-w-[190px] truncate rounded-chip border px-1.5 py-px font-mono text-2xs transition-colors",
+                                        accountMatched
+                                          ? "border-accent bg-accent-soft text-accent font-medium"
+                                          : "border-subtle/80 bg-panel/80 text-primary hover:border-accent/40 hover:text-accent"
+                                      )}
+                                    >
+                                      {account}
+                                    </button>
+                                  );
+                                })}
+                                {hiddenAccountCount > 0 && (
+                                  <button
+                                    type="button"
+                                    onClick={() => toggleCardExpanded(window.id)}
+                                    className="rounded-chip border border-subtle bg-panel px-1.5 py-px text-2xs text-muted hover:text-primary"
+                                  >
+                                    +{hiddenAccountCount}
+                                  </button>
+                                )}
+                              </div>
+                            );
+                          })}
+                          {hiddenGroupCount > 0 && (
+                            <button
+                              type="button"
+                              onClick={() => toggleCardExpanded(window.id)}
+                              className="text-2xs text-muted hover:text-accent"
+                            >
+                              还有 {hiddenGroupCount} 个网站…
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    )}
+
+                    {window.pendingProxyExtensionCheck && (
+                      <div className="rounded-control border border-warn/50 bg-warn-soft/40 px-2.5 py-1.5 text-2xs text-warn">
+                        检测到代理扩展：停用代理扩展前打开将仅进入 chrome://extensions，停用并关闭窗口后再访问主页。
+                      </div>
+                    )}
 
                     {/* 凹陷环境快照区 */}
                     <div className="rounded-control border border-subtle/70 bg-sunken/70 px-2.5 py-2 space-y-1">
@@ -687,7 +992,7 @@ export function TemporaryWindowsPage() {
                         {window.exitIp ? (
                           <button
                             type="button"
-                            onClick={() => handleCopyIp(window.exitIp!)}
+                            onClick={() => void handleCopyText("出口 IP", window.exitIp!)}
                             title={`${window.exitIp} (点击复制)`}
                             className="group inline-flex items-center gap-1 font-mono text-2xs tabular text-secondary hover:text-accent transition-colors"
                           >
@@ -723,8 +1028,15 @@ export function TemporaryWindowsPage() {
                           )}
                         </span>
                         {!isClosed && (
-                          <span className="shrink-0 text-warn" title="关闭窗口后可编辑、清理浏览数据或删除">
-                            关闭后可改配
+                          <span
+                            className="shrink-0 text-warn"
+                            title={
+                              canLiveEdit
+                                ? "运行中可编辑名称、备注与关联账号；修改节点、环境、清理或删除需先关闭窗口"
+                                : "关闭窗口后可编辑、清理浏览数据或删除"
+                            }
+                          >
+                            {canLiveEdit ? "可改关联账号" : "关闭后可改配"}
                           </span>
                         )}
                       </div>
@@ -782,8 +1094,8 @@ export function TemporaryWindowsPage() {
                         variant="ghost"
                         className="size-7"
                         aria-label="编辑"
-                        title="编辑配置"
-                        disabled={disabled || isBusy || !isClosed}
+                        title={canLiveEdit ? "编辑名称、备注与关联账号（运行中）" : "编辑配置"}
+                        disabled={disabled || isBusy || (!isClosed && !canLiveEdit)}
                         onClick={() => setDraft(createDraft(window))}
                       >
                         <Pencil className="size-3.5" />
@@ -796,7 +1108,10 @@ export function TemporaryWindowsPage() {
                         aria-label="清理浏览数据"
                         title="清理浏览数据"
                         disabled={disabled || isBusy || !isClosed}
-                        onClick={() => setConfirmation({ window, action: "clearData" })}
+                        onClick={() => {
+                          setClearLinkedAccounts(false);
+                          setConfirmation({ window, action: "clearData" });
+                        }}
                       >
                         <Eraser className="size-3.5" />
                       </Button>
@@ -827,11 +1142,11 @@ export function TemporaryWindowsPage() {
           if (!open && !saving) setDraft(null);
         }}
       >
-        <DialogContent className="max-h-[90vh] overflow-y-auto scroll-slim">
+        <DialogContent className="max-w-xl max-h-[90vh] overflow-y-auto scroll-slim">
           <DialogHeader>
             <DialogTitle>{draft?.id ? "编辑临时窗口" : "新增临时窗口"}</DialogTitle>
             <DialogDescription>
-              窗口单独保存登录态，出口节点直接从节点列表选择。
+              窗口单独保存登录态，可配置多个网站的关联账号，出口节点直接从节点列表选择。
             </DialogDescription>
           </DialogHeader>
           {draft && (
@@ -841,6 +1156,15 @@ export function TemporaryWindowsPage() {
               className="space-y-4"
             >
               <fieldset disabled={saving} className="space-y-3.5">
+                {draft.liveEditOnly && (
+                  <p
+                    role="status"
+                    className="rounded-control border border-accent/40 bg-accent-soft/40 px-3 py-2 text-xs text-primary"
+                  >
+                    窗口正在运行：可直接修改名称、备注与关联账号；出口节点、时区语言和默认主页需先关闭窗口后修改。
+                  </p>
+                )}
+
                 <div className="space-y-1.5">
                   <Label htmlFor="temporary-name">名称</Label>
                   <Input
@@ -858,6 +1182,7 @@ export function TemporaryWindowsPage() {
                   <SearchableSelect
                     id="temporary-proxy"
                     label="选择出口节点"
+                    disabled={draft.liveEditOnly}
                     value={draft.proxyId}
                     onValueChange={(proxyId) => setDraft({ ...draft, proxyId })}
                     options={proxyNodeOptions(proxies, draft.proxyId)}
@@ -867,13 +1192,19 @@ export function TemporaryWindowsPage() {
                       暂无可用节点，请先在“分组与代理”页面导入并启用节点。
                     </p>
                   )}
-                  {draft.proxyId &&
+                  {!draft.liveEditOnly &&
+                    draft.proxyId &&
                     !usableNodes.some((node) => node.id === draft.proxyId) && (
                       <p className="text-xs text-danger">原节点不可用，请重新选择。</p>
                     )}
                 </div>
 
-                <div className="space-y-3 rounded-control border border-subtle bg-sunken/50 p-3">
+                <div
+                  className={cn(
+                    "space-y-3 rounded-control border border-subtle bg-sunken/50 p-3",
+                    draft.liveEditOnly && "opacity-70"
+                  )}
+                >
                   <div className="flex items-center justify-between gap-2">
                     <Label>时区与语言</Label>
                     <div
@@ -883,6 +1214,7 @@ export function TemporaryWindowsPage() {
                     >
                       <button
                         type="button"
+                        disabled={draft.liveEditOnly}
                         aria-pressed={draft.timezoneMode === "auto" && draft.localeMode === "auto"}
                         onClick={() =>
                           setDraft({
@@ -892,7 +1224,7 @@ export function TemporaryWindowsPage() {
                           })
                         }
                         className={cn(
-                          "inline-flex h-full items-center rounded-chip px-2.5 text-xs transition-colors",
+                          "inline-flex h-full items-center rounded-chip px-2.5 text-xs transition-colors disabled:opacity-50",
                           draft.timezoneMode === "auto" && draft.localeMode === "auto"
                             ? "bg-panel font-medium text-primary shadow-panel"
                             : "text-secondary hover:text-primary"
@@ -902,6 +1234,7 @@ export function TemporaryWindowsPage() {
                       </button>
                       <button
                         type="button"
+                        disabled={draft.liveEditOnly}
                         aria-pressed={draft.timezoneMode === "fixed" || draft.localeMode === "fixed"}
                         onClick={() =>
                           setDraft({
@@ -917,7 +1250,7 @@ export function TemporaryWindowsPage() {
                           })
                         }
                         className={cn(
-                          "inline-flex h-full items-center rounded-chip px-2.5 text-xs transition-colors",
+                          "inline-flex h-full items-center rounded-chip px-2.5 text-xs transition-colors disabled:opacity-50",
                           draft.timezoneMode === "fixed" || draft.localeMode === "fixed"
                             ? "bg-panel font-medium text-primary shadow-panel"
                             : "text-secondary hover:text-primary"
@@ -940,6 +1273,7 @@ export function TemporaryWindowsPage() {
                           <div className="flex items-center gap-1.5">
                             <Checkbox
                               id="temporary-timezone-auto"
+                              disabled={draft.liveEditOnly}
                               checked={draft.timezoneMode === "auto"}
                               onCheckedChange={(checked) =>
                                 setDraft({
@@ -958,7 +1292,7 @@ export function TemporaryWindowsPage() {
                         </div>
                         <Input
                           id="temporary-timezone"
-                          disabled={draft.timezoneMode === "auto"}
+                          disabled={draft.liveEditOnly || draft.timezoneMode === "auto"}
                           maxLength={80}
                           value={draft.timezoneMode === "auto" ? "" : draft.timezone}
                           onChange={(event) =>
@@ -984,6 +1318,7 @@ export function TemporaryWindowsPage() {
                           <div className="flex items-center gap-1.5">
                             <Checkbox
                               id="temporary-locale-auto"
+                              disabled={draft.liveEditOnly}
                               checked={draft.localeMode === "auto"}
                               onCheckedChange={(checked) =>
                                 setDraft({
@@ -1002,7 +1337,7 @@ export function TemporaryWindowsPage() {
                         </div>
                         <Input
                           id="temporary-locale"
-                          disabled={draft.localeMode === "auto"}
+                          disabled={draft.liveEditOnly || draft.localeMode === "auto"}
                           maxLength={80}
                           value={draft.localeMode === "auto" ? "" : draft.locale}
                           onChange={(event) =>
@@ -1035,6 +1370,7 @@ export function TemporaryWindowsPage() {
                                 <button
                                   key={preset.label}
                                   type="button"
+                                  disabled={draft.liveEditOnly}
                                   onClick={() =>
                                     setDraft({
                                       ...draft,
@@ -1046,7 +1382,7 @@ export function TemporaryWindowsPage() {
                                     })
                                   }
                                   className={cn(
-                                    "rounded-chip border px-2 py-0.5 text-2xs transition-colors",
+                                    "rounded-chip border px-2 py-0.5 text-2xs transition-colors disabled:opacity-50",
                                     active
                                       ? "border-accent bg-accent-soft text-accent"
                                       : "border-subtle bg-panel text-secondary hover:bg-hover hover:text-primary"
@@ -1068,11 +1404,12 @@ export function TemporaryWindowsPage() {
                                 <button
                                   key={presetLocale}
                                   type="button"
+                                  disabled={draft.liveEditOnly}
                                   onClick={() =>
                                     setDraft({ ...draft, locale: presetLocale })
                                   }
                                   className={cn(
-                                    "rounded-chip border px-2 py-0.5 font-mono text-2xs transition-colors",
+                                    "rounded-chip border px-2 py-0.5 font-mono text-2xs transition-colors disabled:opacity-50",
                                     active
                                       ? "border-accent bg-accent-soft text-accent"
                                       : "border-subtle bg-panel text-secondary hover:bg-hover hover:text-primary"
@@ -1094,6 +1431,7 @@ export function TemporaryWindowsPage() {
                   <Input
                     id="temporary-homepage"
                     type="url"
+                    disabled={draft.liveEditOnly}
                     maxLength={4096}
                     value={draft.homepage || ""}
                     onChange={(event) =>
@@ -1102,6 +1440,14 @@ export function TemporaryWindowsPage() {
                     placeholder="https://chatgpt.com/"
                   />
                 </div>
+
+                <LinkedAccountsEditor
+                  value={draft.linkedAccounts}
+                  onChange={(linkedAccounts) => setDraft({ ...draft, linkedAccounts })}
+                  knownSites={knownSites}
+                  validationError={linkedAccountsResult.error}
+                  disabled={saving}
+                />
 
                 <div className="space-y-1.5">
                   <Label htmlFor="temporary-note">备注</Label>
@@ -1132,11 +1478,13 @@ export function TemporaryWindowsPage() {
                 disabled ||
                 saving ||
                 !draft?.name.trim() ||
-                !usableNodes.some((node) => node.id === draft?.proxyId) ||
+                (!draft?.liveEditOnly &&
+                  !usableNodes.some((node) => node.id === draft?.proxyId)) ||
                 timezoneMissing ||
                 timezoneInvalid ||
                 localeMissing ||
-                localeInvalid
+                localeInvalid ||
+                Boolean(linkedAccountsResult.error)
               }
             >
               {saving && <Loader2 className="size-4 animate-spin" />}
@@ -1146,11 +1494,20 @@ export function TemporaryWindowsPage() {
         </DialogContent>
       </Dialog>
 
+      <ChromeImportDialog
+        open={chromeImportOpen}
+        onOpenChange={setChromeImportOpen}
+        proxies={proxies}
+        disabled={disabled}
+        onImported={refresh}
+      />
+
       <AlertDialog
         open={confirmation !== null}
         onOpenChange={(open) => {
           if (!open && confirmation && !pending.has(confirmation.window.id)) {
             setConfirmation(null);
+            setClearLinkedAccounts(false);
           }
         }}
       >
@@ -1167,6 +1524,16 @@ export function TemporaryWindowsPage() {
                 : "名称、备注、默认主页和出口节点配置将保留。"}
             </AlertDialogDescription>
           </AlertDialogHeader>
+          {confirmation?.action === "clearData" &&
+            windowLinkedAccounts(confirmation.window).length > 0 && (
+              <label className="flex cursor-pointer items-center gap-2 rounded-control border border-subtle bg-sunken/50 px-3 py-2 text-xs text-primary">
+                <Checkbox
+                  checked={clearLinkedAccounts}
+                  onCheckedChange={(checked) => setClearLinkedAccounts(checked === true)}
+                />
+                <span>同时清空关联账号记录（默认保留）</span>
+              </label>
+            )}
           <AlertDialogFooter>
             <AlertDialogCancel
               disabled={!!confirmation && pending.has(confirmation.window.id)}
@@ -1179,7 +1546,15 @@ export function TemporaryWindowsPage() {
                 disabled || !confirmation || pending.has(confirmation.window.id)
               }
               onClick={() => {
-                if (confirmation) void perform(confirmation.action, confirmation.window);
+                if (confirmation) {
+                  void perform(
+                    confirmation.action,
+                    confirmation.window,
+                    confirmation.action === "clearData"
+                      ? { clearLinkedAccounts }
+                      : undefined
+                  );
+                }
               }}
             >
               {confirmation && pending.has(confirmation.window.id) && (

@@ -4,14 +4,58 @@ import { randomUUID } from "node:crypto";
 import { ApplicationError, ERROR_CODES, assertInput } from "./application/errors.js";
 import { normalizeLocale, normalizeTimezone } from "./environmentConfig.js";
 import { lookupThroughProxy } from "./geo.js";
+import {
+  scanChromeUserData,
+  importChromeProfilesToTemporaryWindows,
+  hasEnabledProxyExtensionsInProfile,
+} from "./chromeProfileImport.js";
 
 const error = (code, message) => new ApplicationError(ERROR_CODES[code], message);
+
+export function normalizeLinkedAccounts(raw, current = null) {
+  if (raw === undefined) {
+    return Array.isArray(current?.linkedAccounts)
+      ? normalizeLinkedAccounts(current.linkedAccounts)
+      : [];
+  }
+  assertInput(Array.isArray(raw), "关联账号格式必须是数组");
+  assertInput(raw.length <= 50, "单个窗口最多关联 50 个网站");
+  const bySite = new Map();
+  for (const entry of raw) {
+    assertInput(entry && typeof entry === "object" && !Array.isArray(entry), "关联账号条目格式无效");
+    const site = typeof entry.site === "string" ? entry.site.trim() : "";
+    assertInput(site.length > 0 && site.length <= 64, "网站名称须为 1–64 个字符");
+    assertInput(Array.isArray(entry.accounts), `网站「${site}」必须提供账号列表`);
+    const siteKey = site.toLocaleLowerCase();
+    let group = bySite.get(siteKey);
+    if (!group) {
+      group = { site, accounts: [], seen: new Set() };
+      bySite.set(siteKey, group);
+    }
+    for (const rawAccount of entry.accounts) {
+      assertInput(typeof rawAccount === "string", `网站「${group.site}」的账号标识必须是字符串`);
+      const account = rawAccount.trim();
+      assertInput(account.length > 0 && account.length <= 128, `网站「${group.site}」的账号标识须为 1–128 个字符`);
+      const accountKey = account.toLocaleLowerCase();
+      if (!group.seen.has(accountKey)) {
+        group.seen.add(accountKey);
+        group.accounts.push(account);
+      }
+    }
+    assertInput(group.accounts.length > 0, `网站「${group.site}」至少需要填写 1 个关联账号`);
+    assertInput(group.accounts.length <= 50, `网站「${group.site}」最多关联 50 个账号`);
+  }
+  assertInput(bySite.size <= 50, "单个窗口最多关联 50 个网站");
+  return [...bySite.values()].map(({ site, accounts }) => ({ site, accounts }));
+}
 
 function withModeDefaults(value) {
   return {
     ...value,
     timezoneMode: value.timezoneMode === "fixed" ? "fixed" : "auto",
     localeMode: value.localeMode === "fixed" ? "fixed" : "auto",
+    linkedAccounts: Array.isArray(value.linkedAccounts) ? value.linkedAccounts : [],
+    pendingProxyExtensionCheck: value.pendingProxyExtensionCheck === true,
   };
 }
 
@@ -43,7 +87,18 @@ export function normalizeTemporaryWindow(input, current = null) {
   if (localeMode === "fixed") {
     assertInput(Boolean(locale) && locale !== "und", "请提供有效的语言标签，例如 zh-CN 或 en-US");
   }
-  return { name, note, homepage: url.href, proxyId: input.proxyId, timezoneMode, localeMode, timezone, locale };
+  const linkedAccounts = normalizeLinkedAccounts(input.linkedAccounts, current);
+  return { name, note, homepage: url.href, proxyId: input.proxyId, timezoneMode, localeMode, timezone, locale, linkedAccounts };
+}
+
+function runtimeConfigChanged(current, config) {
+  if (current.proxyId !== config.proxyId) return true;
+  if (current.homepage !== config.homepage) return true;
+  if (current.timezoneMode !== config.timezoneMode) return true;
+  if (current.localeMode !== config.localeMode) return true;
+  if (config.timezoneMode === "fixed" && current.timezone !== config.timezone) return true;
+  if (config.localeMode === "fixed" && current.locale !== config.locale) return true;
+  return false;
 }
 
 export class SqliteTemporaryWindowStore {
@@ -67,9 +122,11 @@ export class SqliteTemporaryWindowStore {
 export class TemporaryWindowManager {
   constructor({ store, dataRoot, proxies, acquireChrome, browserRuns, onChanged = () => {}, probe = lookupThroughProxy }) {
     Object.assign(this, { store, proxies, acquireChrome, browserRuns, onChanged, probe });
-    this.profileRoot = path.resolve(dataRoot, "temporary-windows");
+    this.dataRoot = path.resolve(dataRoot);
+    this.profileRoot = path.resolve(this.dataRoot, "temporary-windows");
     this.sessions = new Map();
     this.pending = new Map();
+    this.activeImports = new Set();
     this.stopping = false;
     this.abortController = new AbortController();
   }
@@ -91,9 +148,27 @@ export class TemporaryWindowManager {
     const node = this.proxies.getNodes().find(node => node.id === normalized.proxyId);
     const session = this.sessions.get(normalized.id);
     const run = this.browserRuns?.listActive().find(run => run.accountId === normalized.id);
-    return { ...normalized, proxyName: node?.name ?? null, proxyUnavailable: !node || node.enabled === false || !!node.missing,
+    return {
+      id: normalized.id,
+      name: normalized.name,
+      note: normalized.note,
+      homepage: normalized.homepage,
+      proxyId: normalized.proxyId,
+      timezoneMode: normalized.timezoneMode,
+      localeMode: normalized.localeMode,
+      linkedAccounts: normalized.linkedAccounts,
+      pendingProxyExtensionCheck: normalized.pendingProxyExtensionCheck,
+      createdAt: normalized.createdAt,
+      updatedAt: normalized.updatedAt,
+      timezone: normalized.timezone ?? null,
+      locale: normalized.locale ?? null,
+      exitIp: normalized.exitIp ?? null,
+      detectedAt: normalized.detectedAt ?? null,
+      proxyName: node?.name ?? null,
+      proxyUnavailable: !node || node.enabled === false || !!node.missing,
       state: this.pending.has(normalized.id) ? "busy" : run?.state === "close_failed" ? "close_failed" : session || run ? "open" : "closed",
-      openedAt: session?.openedAt ?? null };
+      openedAt: session?.openedAt ?? null,
+    };
   }
 
   list() { return this.store.list().map(value => this.view(value)); }
@@ -114,9 +189,33 @@ export class TemporaryWindowManager {
     if (this.stopping) throw error("AGENT_DRAINING", "Agent 正在退出");
     const current = input?.id ? withModeDefaults(this.require(input.id)) : null;
     const config = normalizeTemporaryWindow(input, current);
-    this.node(config.proxyId);
-    if (current) this.assertIdle(current.id);
+    let liveMetadataOnly = false;
+    if (current) {
+      const run = this.browserRuns?.listActive().find(item => item.accountId === current.id);
+      if (this.pending.has(current.id) || run?.state === "close_failed") {
+        throw error("RESOURCE_BUSY", "请先关闭此临时窗口并等待任务结束");
+      }
+      if (this.sessions.has(current.id) || run) {
+        if (runtimeConfigChanged(current, config)) {
+          throw error("RESOURCE_BUSY", "窗口运行中仅可修改名称、备注与关联账号，修改节点、主页或时区语言请先关闭窗口");
+        }
+        liveMetadataOnly = true;
+      }
+    }
+    if (!liveMetadataOnly) this.node(config.proxyId);
     const now = new Date().toISOString();
+    if (liveMetadataOnly) {
+      const value = {
+        ...current,
+        name: config.name,
+        note: config.note,
+        linkedAccounts: config.linkedAccounts,
+        updatedAt: now,
+      };
+      this.store.save(value);
+      this.changed();
+      return this.view(value);
+    }
     const changedProxy = current?.proxyId !== config.proxyId;
     const keepAutoTimezone = Boolean(current) && config.timezoneMode === "auto" && !changedProxy && current.timezoneMode === "auto";
     const keepAutoLocale = Boolean(current) && config.localeMode === "auto" && !changedProxy && current.localeMode === "auto";
@@ -192,8 +291,15 @@ export class TemporaryWindowManager {
       const value = await this.detectRegion(id);
       if (this.stopping) throw error("AGENT_DRAINING", "Agent 正在退出");
       this.node(value.proxyId);
-      await this.profilePath(id); // reject links before Chrome can follow them
+      const profileDir = await this.profilePath(id); // reject links before Chrome can follow them
       if (this.stopping) throw error("AGENT_DRAINING", "Agent 正在退出");
+      let pendingProxyCheck = Boolean(value.pendingProxyExtensionCheck);
+      if (pendingProxyCheck && !hasEnabledProxyExtensionsInProfile(profileDir)) {
+        pendingProxyCheck = false;
+        const latest = withModeDefaults(this.require(id));
+        this.store.save({ ...latest, pendingProxyExtensionCheck: false, updatedAt: new Date().toISOString() });
+        this.changed();
+      }
       const controller = new AbortController();
       const session = { controller, openedAt: new Date().toISOString(), launched: null, closing: null };
       this.sessions.set(id, session);
@@ -209,7 +315,8 @@ export class TemporaryWindowManager {
           });
         });
         if (this.stopping) throw error("AGENT_DRAINING", "Agent 正在退出");
-        await session.launched.page.goto(value.homepage, { waitUntil: "domcontentloaded", timeout: 45000 });
+        const targetUrl = pendingProxyCheck ? "chrome://extensions/" : value.homepage;
+        await session.launched.page.goto(targetUrl, { waitUntil: "domcontentloaded", timeout: 45000 });
         this.changed();
         return { ok: true };
       } catch (cause) {
@@ -231,6 +338,21 @@ export class TemporaryWindowManager {
         throw error("RESOURCE_BUSY", "Chrome 尚未完全关闭，请重试关闭后再编辑或删除");
       }
       if (this.sessions.get(id) === session) this.sessions.delete(id);
+      const stored = this.store.get(id);
+      if (stored?.pendingProxyExtensionCheck) {
+        try {
+          const profileDir = await this.profilePath(id);
+          if (!hasEnabledProxyExtensionsInProfile(profileDir)) {
+            this.store.save({
+              ...withModeDefaults(stored),
+              pendingProxyExtensionCheck: false,
+              updatedAt: new Date().toISOString(),
+            });
+          }
+        } catch {
+          // Keep pending check active if profile state cannot be inspected.
+        }
+      }
       this.changed();
       return { ok: true };
     };
@@ -267,13 +389,61 @@ export class TemporaryWindowManager {
     });
   }
 
-  clearData(id) {
+  clearData(id, { clearLinkedAccounts = false } = {}) {
     this.assertIdle(id);
     return this.exclusive(id, async () => {
+      const current = withModeDefaults(this.require(id));
       const target = await this.profilePath(id);
       await fs.rm(target, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
+      if (clearLinkedAccounts || current.pendingProxyExtensionCheck) {
+        this.store.save({
+          ...current,
+          ...(clearLinkedAccounts ? { linkedAccounts: [] } : {}),
+          pendingProxyExtensionCheck: false,
+          updatedAt: new Date().toISOString(),
+        });
+      }
       return { ok: true };
     });
+  }
+
+  scanChromeProfiles(params = {}) {
+    if (this.stopping) throw error("AGENT_DRAINING", "Agent 正在退出");
+    return scanChromeUserData({
+      userDataDir: params?.userDataDir ?? null,
+      dataRoot: this.dataRoot,
+      existingWindows: this.store.list(),
+    });
+  }
+
+  async importChromeProfiles(params = {}, { operationId = null, update = null } = {}) {
+    if (this.stopping) throw error("AGENT_DRAINING", "Agent 正在退出");
+    if (this.activeImports.size > 0) throw error("RESOURCE_BUSY", "当前已有 Chrome Profile 导入任务正在进行，请等待完成后重试");
+    const task = importChromeProfilesToTemporaryWindows({
+      userDataDir: params?.userDataDir ?? null,
+      skipCache: params?.skipCache !== false,
+      clearSessions: params?.clearSessions !== false,
+      items: params?.items,
+      dataRoot: this.dataRoot,
+      profileRoot: this.profileRoot,
+      validateProxy: (proxyId) => this.node(proxyId),
+      normalizeWindow: (item) => normalizeTemporaryWindow(item, null),
+      commitWindow: (record) => {
+        this.store.save(record);
+        this.changed();
+        return this.view(record);
+      },
+      operationId: operationId || randomUUID(),
+      update,
+      signal: this.abortController.signal,
+      isStopping: () => this.stopping,
+    });
+    this.activeImports.add(task);
+    try {
+      return await task;
+    } finally {
+      this.activeImports.delete(task);
+    }
   }
 
   async shutdown() {
@@ -281,7 +451,7 @@ export class TemporaryWindowManager {
     this.abortController.abort();
     for (const session of this.sessions.values()) session.controller.abort();
     await Promise.allSettled([...this.sessions.keys()].map(id => this.closeSession(id)));
-    await Promise.allSettled([...this.pending.values()]);
+    await Promise.allSettled([...this.pending.values(), ...this.activeImports]);
     await Promise.allSettled([...this.sessions.keys()].map(id => this.closeSession(id)));
   }
 }

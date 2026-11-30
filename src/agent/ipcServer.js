@@ -32,6 +32,41 @@ function omitWindowRegionModes(window) {
   delete window.localeMode;
 }
 
+function omitWindowV17Fields(window) {
+  delete window.linkedAccounts;
+  delete window.pendingProxyExtensionCheck;
+}
+
+function adaptWindowOperation(operation, adapt) {
+  if (
+    operation?.kind === "temporary-window-detectRegion"
+    && operation.result
+    && typeof operation.result === "object"
+  ) {
+    adapt(operation.result);
+  }
+}
+
+function adaptWindowPayload(jsonEnvelope, method, adapt) {
+  if (method === "temporaryWindows.save" && jsonEnvelope.result) adapt(jsonEnvelope.result);
+  if (method === "temporaryWindows.list" && Array.isArray(jsonEnvelope.result)) jsonEnvelope.result.forEach(adapt);
+  if (method === "operations.get") adaptWindowOperation(jsonEnvelope.result, adapt);
+  if ((method === "operations.list" || method === "operations.listActive") && Array.isArray(jsonEnvelope.result)) {
+    jsonEnvelope.result.forEach((op) => adaptWindowOperation(op, adapt));
+  }
+  if (method === "system.bootstrap") {
+    jsonEnvelope.result?.temporaryWindows?.forEach(adapt);
+    jsonEnvelope.result?.operations?.forEach((op) => adaptWindowOperation(op, adapt));
+    jsonEnvelope.result?.activeOperations?.forEach((op) => adaptWindowOperation(op, adapt));
+  }
+  if (jsonEnvelope.event === "temporaryWindows.changed" && Array.isArray(jsonEnvelope.payload)) {
+    jsonEnvelope.payload.forEach(adapt);
+  }
+  if (jsonEnvelope.event === "operation.changed") {
+    adaptWindowOperation(jsonEnvelope.payload, adapt);
+  }
+}
+
 function writeEnvelope(client, envelope, maxFrameBytes, method) {
   const { socket, protocolMinor } = client;
   if (socket.destroyed || !socket.writable) return false;
@@ -42,10 +77,10 @@ function writeEnvelope(client, envelope, maxFrameBytes, method) {
     // Older clients validate window records with additionalProperties: false.
     // Adapt only this connection's wire copy, including responses replayed from receipts.
     if (protocolMinor !== null && protocolMinor < 14) {
-      if (method === "temporaryWindows.save") omitWindowRegionModes(jsonEnvelope.result);
-      if (method === "temporaryWindows.list") jsonEnvelope.result.forEach(omitWindowRegionModes);
-      if (method === "system.bootstrap") jsonEnvelope.result.temporaryWindows?.forEach(omitWindowRegionModes);
-      if (jsonEnvelope.event === "temporaryWindows.changed") jsonEnvelope.payload.forEach(omitWindowRegionModes);
+      adaptWindowPayload(jsonEnvelope, method, omitWindowRegionModes);
+    }
+    if (protocolMinor !== null && protocolMinor < 17) {
+      adaptWindowPayload(jsonEnvelope, method, omitWindowV17Fields);
     }
     assertOutgoingContract(jsonEnvelope);
     return socket.write(encodeFrame(jsonEnvelope, { maxFrameBytes }));

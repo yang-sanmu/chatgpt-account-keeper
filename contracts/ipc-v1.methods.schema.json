@@ -59,6 +59,315 @@
         "usage":{"enum":["unknown","unused","used"]},"localNote":{"type":"string","maxLength":2000}
       }
     },
+    "temporaryWindowSiteAccounts": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "site",
+        "accounts"
+      ],
+      "properties": {
+        "site": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "accounts": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 50,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          }
+        }
+      }
+    },
+    "temporaryWindowClearDataParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "clearLinkedAccounts": {
+          "type": "boolean"
+        }
+      }
+    },
+    "chromeProfileScanParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "userDataDir": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 4096
+        }
+      }
+    },
+    "chromeProfileProxyExtension": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "name"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        }
+      }
+    },
+    "chromeProfileCandidate": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "directory",
+        "displayName",
+        "email",
+        "gaiaName",
+        "totalBytes",
+        "withoutCacheBytes",
+        "cacheBytes",
+        "hasCookies",
+        "hasSync",
+        "syncState",
+        "proxyExtensions",
+        "alreadyImportedCount"
+      ],
+      "properties": {
+        "directory": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "email": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 256
+        },
+        "gaiaName": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 200
+        },
+        "totalBytes": {
+          "type": "number",
+          "minimum": 0
+        },
+        "withoutCacheBytes": {
+          "type": "number",
+          "minimum": 0
+        },
+        "cacheBytes": {
+          "type": "number",
+          "minimum": 0
+        },
+        "hasCookies": {
+          "type": "boolean"
+        },
+        "hasSync": {
+          "type": "boolean"
+        },
+        "syncState": {
+          "enum": [
+            "enabled",
+            "disabled",
+            "unknown"
+          ]
+        },
+        "proxyExtensions": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/chromeProfileProxyExtension"
+          }
+        },
+        "alreadyImportedCount": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "chromeProfileScanResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "userDataDir",
+        "exists",
+        "hasLocalState",
+        "hasOsCrypt",
+        "hasDpapiKey",
+        "hasAppBoundEncryption",
+        "chromeRunning",
+        "lockReason",
+        "availableBytes",
+        "profiles"
+      ],
+      "properties": {
+        "userDataDir": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "exists": {
+          "type": "boolean"
+        },
+        "hasLocalState": {
+          "type": "boolean"
+        },
+        "hasOsCrypt": {
+          "type": "boolean"
+        },
+        "hasDpapiKey": {
+          "type": "boolean"
+        },
+        "hasAppBoundEncryption": {
+          "type": "boolean"
+        },
+        "chromeRunning": {
+          "type": "boolean"
+        },
+        "lockReason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "availableBytes": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "profiles": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/chromeProfileCandidate"
+          }
+        }
+      }
+    },
+    "chromeProfileImportItem": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "directory",
+        "name",
+        "proxyId"
+      ],
+      "properties": {
+        "directory": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "note": {
+          "type": "string",
+          "maxLength": 2000
+        },
+        "homepage": {
+          "type": "string",
+          "maxLength": 4096
+        },
+        "proxyId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "timezoneMode": {
+          "enum": [
+            "auto",
+            "fixed"
+          ]
+        },
+        "localeMode": {
+          "enum": [
+            "auto",
+            "fixed"
+          ]
+        },
+        "timezone": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 80
+        },
+        "locale": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 80
+        },
+        "linkedAccounts": {
+          "type": "array",
+          "maxItems": 50,
+          "items": {
+            "$ref": "#/$defs/temporaryWindowSiteAccounts"
+          }
+        }
+      }
+    },
+    "chromeProfileImportParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "items"
+      ],
+      "properties": {
+        "userDataDir": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 4096
+        },
+        "skipCache": {
+          "type": "boolean"
+        },
+        "clearSessions": {
+          "type": "boolean"
+        },
+        "items": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 50,
+          "items": {
+            "$ref": "#/$defs/chromeProfileImportItem"
+          }
+        }
+      }
+    },
     "temporaryWindowSaveParams": {
       "type": "object",
       "additionalProperties": false,
@@ -112,6 +421,13 @@
             "null"
           ],
           "maxLength": 80
+        },
+        "linkedAccounts": {
+          "type": "array",
+          "maxItems": 50,
+          "items": {
+            "$ref": "#/$defs/temporaryWindowSiteAccounts"
+          }
         }
       }
     },
@@ -167,6 +483,16 @@
             "auto",
             "fixed"
           ]
+        },
+        "linkedAccounts": {
+          "type": "array",
+          "maxItems": 50,
+          "items": {
+            "$ref": "#/$defs/temporaryWindowSiteAccounts"
+          }
+        },
+        "pendingProxyExtensionCheck": {
+          "type": "boolean"
         },
         "createdAt": {
           "type": "string"

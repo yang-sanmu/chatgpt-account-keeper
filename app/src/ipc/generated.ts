@@ -82,6 +82,8 @@ export type Method =
   | "temporaryWindows.remove"
   | "temporaryWindows.detectRegion"
   | "temporaryWindows.clearData"
+  | "temporaryWindows.scanChromeProfiles"
+  | "temporaryWindows.importChromeProfiles"
   | "environments.get"
   | "environments.update"
   | "environments.reset"
@@ -307,6 +309,14 @@ export interface KeeperIPCV1GeneratedSchema {
   icloudState?: IcloudState;
   icloudDeleteParams?: IcloudDeleteParams;
   icloudLocalParams?: IcloudLocalParams;
+  temporaryWindowSiteAccounts?: TemporaryWindowSiteAccounts;
+  temporaryWindowClearDataParams?: TemporaryWindowClearDataParams;
+  chromeProfileScanParams?: ChromeProfileScanParams;
+  chromeProfileProxyExtension?: ChromeProfileProxyExtension;
+  chromeProfileCandidate?: ChromeProfileCandidate;
+  chromeProfileScanResult?: ChromeProfileScanResult;
+  chromeProfileImportItem?: ChromeProfileImportItem;
+  chromeProfileImportParams?: ChromeProfileImportParams;
   temporaryWindowSaveParams?: TemporaryWindowSaveParams;
   temporaryWindowResult?: TemporaryWindowResult;
   temporaryWindowArray?: TemporaryWindowArray;
@@ -495,6 +505,108 @@ export interface IcloudLocalParams {
 }
 /**
  * This interface was referenced by `KeeperIPCV1GeneratedSchema`'s JSON-Schema
+ * via the `definition` "temporaryWindowSiteAccounts".
+ */
+export interface TemporaryWindowSiteAccounts {
+  site: string;
+  /**
+   * @minItems 1
+   * @maxItems 50
+   */
+  accounts: [string, ...string[]];
+}
+/**
+ * This interface was referenced by `KeeperIPCV1GeneratedSchema`'s JSON-Schema
+ * via the `definition` "temporaryWindowClearDataParams".
+ */
+export interface TemporaryWindowClearDataParams {
+  id: string;
+  clearLinkedAccounts?: boolean;
+}
+/**
+ * This interface was referenced by `KeeperIPCV1GeneratedSchema`'s JSON-Schema
+ * via the `definition` "chromeProfileScanParams".
+ */
+export interface ChromeProfileScanParams {
+  userDataDir?: string | null;
+}
+/**
+ * This interface was referenced by `KeeperIPCV1GeneratedSchema`'s JSON-Schema
+ * via the `definition` "chromeProfileProxyExtension".
+ */
+export interface ChromeProfileProxyExtension {
+  id: string;
+  name: string;
+}
+/**
+ * This interface was referenced by `KeeperIPCV1GeneratedSchema`'s JSON-Schema
+ * via the `definition` "chromeProfileCandidate".
+ */
+export interface ChromeProfileCandidate {
+  directory: string;
+  displayName: string;
+  email: string | null;
+  gaiaName: string | null;
+  totalBytes: number;
+  withoutCacheBytes: number;
+  cacheBytes: number;
+  hasCookies: boolean;
+  hasSync: boolean;
+  syncState: "enabled" | "disabled" | "unknown";
+  proxyExtensions: ChromeProfileProxyExtension[];
+  alreadyImportedCount: number;
+}
+/**
+ * This interface was referenced by `KeeperIPCV1GeneratedSchema`'s JSON-Schema
+ * via the `definition` "chromeProfileScanResult".
+ */
+export interface ChromeProfileScanResult {
+  userDataDir: string | null;
+  exists: boolean;
+  hasLocalState: boolean;
+  hasOsCrypt: boolean;
+  hasDpapiKey: boolean;
+  hasAppBoundEncryption: boolean;
+  chromeRunning: boolean;
+  lockReason: string | null;
+  availableBytes: number | null;
+  profiles: ChromeProfileCandidate[];
+}
+/**
+ * This interface was referenced by `KeeperIPCV1GeneratedSchema`'s JSON-Schema
+ * via the `definition` "chromeProfileImportItem".
+ */
+export interface ChromeProfileImportItem {
+  directory: string;
+  name: string;
+  note?: string;
+  homepage?: string;
+  proxyId: string;
+  timezoneMode?: "auto" | "fixed";
+  localeMode?: "auto" | "fixed";
+  timezone?: string | null;
+  locale?: string | null;
+  /**
+   * @maxItems 50
+   */
+  linkedAccounts?: TemporaryWindowSiteAccounts[];
+}
+/**
+ * This interface was referenced by `KeeperIPCV1GeneratedSchema`'s JSON-Schema
+ * via the `definition` "chromeProfileImportParams".
+ */
+export interface ChromeProfileImportParams {
+  userDataDir?: string | null;
+  skipCache?: boolean;
+  clearSessions?: boolean;
+  /**
+   * @minItems 1
+   * @maxItems 50
+   */
+  items: [ChromeProfileImportItem, ...ChromeProfileImportItem[]];
+}
+/**
+ * This interface was referenced by `KeeperIPCV1GeneratedSchema`'s JSON-Schema
  * via the `definition` "temporaryWindowSaveParams".
  */
 export interface TemporaryWindowSaveParams {
@@ -507,6 +619,10 @@ export interface TemporaryWindowSaveParams {
   localeMode?: "auto" | "fixed";
   timezone?: string | null;
   locale?: string | null;
+  /**
+   * @maxItems 50
+   */
+  linkedAccounts?: TemporaryWindowSiteAccounts[];
 }
 /**
  * This interface was referenced by `KeeperIPCV1GeneratedSchema`'s JSON-Schema
@@ -520,6 +636,11 @@ export interface TemporaryWindowResult {
   proxyId: string;
   timezoneMode?: "auto" | "fixed";
   localeMode?: "auto" | "fixed";
+  /**
+   * @maxItems 50
+   */
+  linkedAccounts?: TemporaryWindowSiteAccounts[];
+  pendingProxyExtensionCheck?: boolean;
   createdAt: string;
   updatedAt: string;
   timezone: string | null;
@@ -1824,8 +1945,10 @@ export interface IpcMethodContracts {
   "temporaryWindows.open": { params: IdParams; result: Operation };
   "temporaryWindows.close": { params: IdParams; result: Operation };
   "temporaryWindows.remove": { params: IdParams; result: Operation };
-  "temporaryWindows.clearData": { params: IdParams; result: Operation };
+  "temporaryWindows.clearData": { params: TemporaryWindowClearDataParams; result: Operation };
   "temporaryWindows.detectRegion": { params: IdParams; result: Operation };
+  "temporaryWindows.scanChromeProfiles": { params: ChromeProfileScanParams; result: Operation };
+  "temporaryWindows.importChromeProfiles": { params: ChromeProfileImportParams; result: Operation };
   "environments.get": { params: AccountIdParams; result: EnvironmentStateResult };
   "environments.update": { params: EnvironmentUpdateParams; result: EnvironmentStateResult };
   "environments.reset": { params: EnvironmentResetParams; result: EnvironmentStateResult };
@@ -1925,6 +2048,8 @@ export const OPERATION_METHODS = [
   "temporaryWindows.remove",
   "temporaryWindows.clearData",
   "temporaryWindows.detectRegion",
+  "temporaryWindows.scanChromeProfiles",
+  "temporaryWindows.importChromeProfiles",
   "accounts.refreshStatus",
   "accounts.inspect",
   "accounts.relogin",

@@ -11,9 +11,10 @@ interface SearchableSelectProps {
   label: string;
   id?: string;
   className?: string;
+  disabled?: boolean;
 }
 
-export function SearchableSelect({ value, onValueChange, options, label, id, className }: SearchableSelectProps) {
+export function SearchableSelect({ value, onValueChange, options, label, id, className, disabled }: SearchableSelectProps) {
   const [open, setOpen] = React.useState(false);
   const [query, setQuery] = React.useState("");
   const input = React.useRef<HTMLInputElement>(null);
@@ -29,10 +30,11 @@ export function SearchableSelect({ value, onValueChange, options, label, id, cla
   };
 
   return (
-    <Popover open={open} onOpenChange={(next) => { setOpen(next); setQuery(""); }}>
+    <Popover open={!disabled && open} onOpenChange={(next) => { if (!disabled) setOpen(next); setQuery(""); }}>
       <PopoverTrigger asChild>
         <Button type="button" id={id} variant="outline" role="combobox" aria-label={label}
-          aria-expanded={open} aria-controls={listId} className={className ?? "w-full justify-between"}>
+          disabled={disabled}
+          aria-expanded={!disabled && open} aria-controls={listId} className={className ?? "w-full justify-between"}>
           <span className="truncate">{options.find((option) => option.value === value)?.label ?? label}</span>
           <ChevronsUpDown className="ml-2 size-4 shrink-0" />
         </Button>

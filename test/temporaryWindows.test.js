@@ -83,7 +83,20 @@ test("open uses the selected node, detected region and homepage; closing preserv
   assert.equal(launched[0].request.launchOptions.temporaryWindow.proxyId, config.proxyId);
   assert.equal(launched[0].request.account.profileDir, path.join("temporary-windows", value.id));
   for (const action of ["open", "detect", "clearData", "remove"]) assert.throws(() => manager[action](value.id), { code: "RESOURCE_BUSY" });
-  assert.throws(() => manager.save({ ...config, id: value.id }), { code: "RESOURCE_BUSY" });
+  // While open, runtime config edits are rejected, while metadata-only edits succeed.
+  assert.throws(() => manager.save({ ...config, id: value.id, proxyId: "custom_berlin" }), { code: "RESOURCE_BUSY" });
+  assert.throws(() => manager.save({ ...config, id: value.id, homepage: "https://other.example/" }), { code: "RESOURCE_BUSY" });
+  const liveEdited = manager.save({
+    ...config,
+    id: value.id,
+    name: "日本窗口-运行中改名",
+    note: "运行中改备注",
+    linkedAccounts: [{ site: "Google", accounts: ["alice@gmail.com"] }],
+  });
+  assert.equal(liveEdited.name, "日本窗口-运行中改名");
+  assert.equal(liveEdited.note, "运行中改备注");
+  assert.deepEqual(liveEdited.linkedAccounts, [{ site: "Google", accounts: ["alice@gmail.com"] }]);
+  assert.equal(liveEdited.state, "open");
   await manager.close(value.id); await tick();
   assert.equal(manager.list()[0].state, "closed");
   assert.equal(fs.readFileSync(path.join(profile, "Cookies"), "utf8"), "saved session");
@@ -453,4 +466,83 @@ test("fixed timezone and locale validation rejects invalid inputs and IPC contra
     () => assertRequestContract({ ...request, params: { ...config, timezoneMode: "bad-mode" } }),
     { code: "VALIDATION_FAILED" }
   );
+});
+
+test("linked accounts normalize, merge duplicate sites, deduplicate accounts, survive partial edits and respect clearLinkedAccounts", async t => {
+  const { root, manager, repository } = await fixture(t);
+  const saved = manager.save({
+    ...config,
+    linkedAccounts: [
+      { site: "  Google ", accounts: ["Alice@gmail.com", "alice@gmail.com", "bob@gmail.com"] },
+      { site: "google", accounts: ["BOB@gmail.com", "carol@gmail.com"] },
+      { site: "GitHub", accounts: ["octocat"] },
+    ],
+  });
+  assertMethodResultContract("temporaryWindows.save", saved);
+  assert.deepEqual(saved.linkedAccounts, [
+    { site: "Google", accounts: ["Alice@gmail.com", "bob@gmail.com", "carol@gmail.com"] },
+    { site: "GitHub", accounts: ["octocat"] },
+  ]);
+
+  // Partial edit omitting linkedAccounts preserves existing linkedAccounts.
+  const partial = manager.save({ ...config, id: saved.id, name: "部分更新" });
+  assert.deepEqual(partial.linkedAccounts, saved.linkedAccounts);
+
+  // Reopen DB confirms persistence.
+  const reopened = await openKeeperRepository({ filePath: path.join(root, "keeper.db") });
+  try {
+    assert.deepEqual(new SqliteTemporaryWindowStore(reopened).get(saved.id).linkedAccounts, saved.linkedAccounts);
+  } finally {
+    reopened.close();
+  }
+
+  // Validation rejects invalid linkedAccounts shapes.
+  for (const invalidLinked of [
+    "not-array",
+    [{ site: "   ", accounts: ["a"] }],
+    [{ site: "Google", accounts: [] }],
+    [{ site: "Google", accounts: ["   "] }],
+    [{ site: "x".repeat(65), accounts: ["a"] }],
+    [{ site: "Google", accounts: ["a".repeat(129)] }],
+  ]) {
+    assert.throws(
+      () => normalizeTemporaryWindow({ ...config, linkedAccounts: invalidLinked }),
+      { code: "VALIDATION_FAILED" }
+    );
+  }
+
+  // clearData preserves linkedAccounts by default, and clears them when clearLinkedAccounts=true.
+  const profileDir = path.join(root, "temporary-windows", saved.id);
+  fs.mkdirSync(profileDir, { recursive: true });
+  fs.writeFileSync(path.join(profileDir, "Cookies"), "data");
+  await manager.clearData(saved.id);
+  assert.equal(fs.existsSync(profileDir), false);
+  assert.deepEqual(manager.list()[0].linkedAccounts, saved.linkedAccounts);
+
+  fs.mkdirSync(profileDir, { recursive: true });
+  await manager.clearData(saved.id, { clearLinkedAccounts: true });
+  assert.equal(fs.existsSync(profileDir), false);
+  assert.deepEqual(manager.list()[0].linkedAccounts, []);
+
+  // Live edit rejects runtime changes when open and rejects all edits when close_failed.
+  const { manager: liveManager, runs } = await fixture(t);
+  const w = liveManager.save({
+    ...config,
+    timezoneMode: "fixed",
+    localeMode: "fixed",
+    timezone: "Asia/Tokyo",
+    locale: "ja-JP",
+  });
+  await liveManager.open(w.id);
+  assert.throws(
+    () => liveManager.save({ ...config, id: w.id, timezoneMode: "fixed", localeMode: "fixed", timezone: "UTC", locale: "ja-JP" }),
+    { code: "RESOURCE_BUSY" }
+  );
+  const run = [...runs.values()][0];
+  run.state = "close_failed";
+  assert.throws(
+    () => liveManager.save({ ...config, id: w.id, name: "失败状态不能改", timezoneMode: "fixed", localeMode: "fixed", timezone: "Asia/Tokyo", locale: "ja-JP" }),
+    { code: "RESOURCE_BUSY" }
+  );
+  await liveManager.close(w.id);
 });

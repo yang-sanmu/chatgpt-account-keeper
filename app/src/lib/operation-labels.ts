@@ -21,6 +21,8 @@ const OPERATIONS: Record<string, OperationMeta> = {
   "temporary-window-remove": { action: "删除临时窗口", resource: "temporary-window" },
   "temporary-window-clearData": { action: "清理浏览数据", resource: "temporary-window" },
   "temporary-window-detectRegion": { action: "探测出口时区", resource: "temporary-window" },
+  "temporary-window-scanChromeProfiles": { action: "扫描 Chrome Profile", resource: "global" },
+  "temporary-window-importChromeProfiles": { action: "从 Chrome 导入临时窗口", resource: "global" },
   "account-login": { action: "登录", resource: "account" },
   "account-run": { action: "立即运行", resource: "account" },
   "account-status-refresh": { action: "刷新状态", resource: "account" },

@@ -87,6 +87,7 @@ type WindowAction =
   | "purgeTrash";
 type StatusFilter = "all" | "open" | "closed" | "issue" | "trash";
 type RegionMode = "auto" | "fixed";
+type BrowserEngine = "chrome" | "edge";
 
 type ConfirmationState =
   | { action: "remove"; window: TemporaryWindowResult }
@@ -100,6 +101,7 @@ interface TemporaryWindowDraft {
   name: string;
   note: string;
   homepage: string;
+  browserEngine: BrowserEngine;
   proxyId: string;
   timezoneMode: RegionMode;
   localeMode: RegionMode;
@@ -156,6 +158,18 @@ function isValidLocaleInput(value: string): boolean {
   }
 }
 
+function windowBrowserEngine(window?: { browserEngine?: BrowserEngine } | null): BrowserEngine {
+  return window?.browserEngine === "edge" ? "edge" : "chrome";
+}
+
+function browserEngineLabel(engine: BrowserEngine): string {
+  return engine === "edge" ? "Microsoft Edge" : "Google Chrome";
+}
+
+function browserEngineShortLabel(engine: BrowserEngine): string {
+  return engine === "edge" ? "Edge" : "Chrome";
+}
+
 function createDraft(window?: TemporaryWindowResult): TemporaryWindowDraft {
   const sessionKey = ++draftSessionSeq;
   if (!window) {
@@ -164,6 +178,7 @@ function createDraft(window?: TemporaryWindowResult): TemporaryWindowDraft {
       name: "",
       note: "",
       homepage: "",
+      browserEngine: "chrome",
       proxyId: "",
       timezoneMode: "auto",
       localeMode: "auto",
@@ -181,6 +196,7 @@ function createDraft(window?: TemporaryWindowResult): TemporaryWindowDraft {
     name: window.name,
     note: window.note,
     homepage: window.homepage,
+    browserEngine: windowBrowserEngine(window),
     proxyId: window.proxyId,
     timezoneMode: window.timezoneMode ?? "auto",
     localeMode: window.localeMode ?? "auto",
@@ -559,7 +575,11 @@ export function TemporaryWindowsPage() {
       const includeLinkedAccounts =
         linkedAccountsResult.value.length > 0 || draft.hadLinkedAccounts;
       const payload: TemporaryWindowSaveParams = {
-        ...(draft.id ? { id: draft.id } : {}),
+        ...(draft.id
+          ? { id: draft.id }
+          : draft.browserEngine === "edge"
+            ? { browserEngine: "edge" }
+            : {}),
         name: draft.name,
         note: draft.note,
         homepage: draft.homepage.trim(),
@@ -647,6 +667,7 @@ export function TemporaryWindowsPage() {
     name: string;
     note: string;
     homepage: string;
+    browserEngine?: BrowserEngine;
     proxyId: string;
     proxyName: string | null;
     timezone: string | null;
@@ -656,6 +677,7 @@ export function TemporaryWindowsPage() {
   }) => {
     if (!normalizedQuery) return true;
     const nodeName = nodeLabels.get(item.proxyId) ?? item.proxyName ?? "";
+    const engine = windowBrowserEngine(item);
     const linkedSearchText = windowLinkedAccounts(item)
       .flatMap((entry) => [entry.site, ...entry.accounts])
       .join(" ");
@@ -663,6 +685,7 @@ export function TemporaryWindowsPage() {
       item.name,
       item.note,
       item.homepage,
+      browserEngineLabel(engine),
       item.timezone ?? "",
       item.locale ?? "",
       item.exitIp ?? "",
@@ -900,7 +923,7 @@ export function TemporaryWindowsPage() {
           <>
             <div className="mb-4 flex flex-wrap items-center justify-between gap-2 rounded-panel border border-subtle bg-panel px-3.5 py-2.5 text-xs">
               <p className="text-secondary">
-                回收站中的临时窗口完整保留配置、关联账号与全部 Chrome 浏览器数据，不会自动清理；可随时恢复，或手动彻底删除释放磁盘空间。
+                回收站中的临时窗口完整保留配置、关联账号与全部浏览器数据，不会自动清理；可随时恢复，或手动彻底删除释放磁盘空间。
               </p>
               <Button
                 size="sm"
@@ -928,7 +951,7 @@ export function TemporaryWindowsPage() {
                 description={
                   hasActiveFilter
                     ? "当前搜索或关联账号筛选下没有匹配的回收站记录。"
-                    : "删除的临时窗口会先移入回收站，完整保留配置与 Chrome 浏览器数据，可随时在此恢复。"
+                    : "删除的临时窗口会先移入回收站，完整保留配置与浏览器数据，可随时在此恢复。"
                 }
                 action={
                   hasActiveFilter ? (
@@ -958,6 +981,7 @@ export function TemporaryWindowsPage() {
                     ? nodeLabels.get(item.proxyId) ?? node.name
                     : `${item.proxyName || node?.name || "原节点"}（已失效）`;
                   const isItemBusy = trashBusy(item.id);
+                  const engine = windowBrowserEngine(item);
                   const region = windowRegionMeta(item);
                   const linkedAccounts = windowLinkedAccounts(item);
 
@@ -982,12 +1006,21 @@ export function TemporaryWindowsPage() {
                             {item.note || "未填写备注"}
                           </p>
                         </div>
-                        <Badge
-                          variant="neutral"
-                          className="shrink-0 gap-1 px-1.5 py-0.5 text-2xs font-medium leading-none"
-                        >
-                          已删除
-                        </Badge>
+                        <div className="flex shrink-0 items-center gap-1">
+                          <Badge
+                            variant={engine === "edge" ? "info" : "neutral"}
+                            title={`浏览器内核：${browserEngineLabel(engine)}`}
+                            className="shrink-0 px-1.5 py-0.5 text-2xs font-medium leading-none"
+                          >
+                            {browserEngineShortLabel(engine)}
+                          </Badge>
+                          <Badge
+                            variant="neutral"
+                            className="shrink-0 gap-1 px-1.5 py-0.5 text-2xs font-medium leading-none"
+                          >
+                            已删除
+                          </Badge>
+                        </div>
                       </div>
 
                       <div className="flex flex-1 flex-col gap-2 px-3.5 pb-2.5 text-xs">
@@ -1170,6 +1203,7 @@ export function TemporaryWindowsPage() {
                   const isClosed = window.state === "closed";
                   const canLiveEdit = window.state === "open";
                   const canEdit = !disabled && !isBusy && (isClosed || canLiveEdit);
+                  const engine = windowBrowserEngine(window);
                   const statusMeta = getWindowStatusMeta(window, isBusy);
                   const region = windowRegionMeta(window);
                   const linkedAccounts = windowLinkedAccounts(window);
@@ -1183,7 +1217,7 @@ export function TemporaryWindowsPage() {
                         statusMeta.cardBorderClass
                       )}
                     >
-                      {/* 卡头：紧凑名称 + 代理扩展提醒图标 + 状态微标签 */}
+                      {/* 卡头：紧凑名称 + 代理扩展提醒图标 + 内核与状态微标签 */}
                       <div className="flex items-start justify-between gap-2 px-3.5 pt-3 pb-2">
                         <div className="min-w-0 flex-1">
                           <h2
@@ -1219,6 +1253,13 @@ export function TemporaryWindowsPage() {
                               </Tooltip>
                             </TooltipProvider>
                           )}
+                          <Badge
+                            variant={engine === "edge" ? "info" : "neutral"}
+                            title={`浏览器内核：${browserEngineLabel(engine)}`}
+                            className="shrink-0 px-1.5 py-0.5 text-2xs font-medium leading-none"
+                          >
+                            {browserEngineShortLabel(engine)}
+                          </Badge>
                           <Badge
                             variant={statusMeta.badgeVariant}
                             className="shrink-0 gap-1.5 px-1.5 py-0.5 text-2xs font-medium leading-none"
@@ -1513,6 +1554,48 @@ export function TemporaryWindowsPage() {
                     onChange={(event) => setDraft({ ...draft, name: event.target.value })}
                     placeholder="例如：日本临时窗口"
                   />
+                </div>
+
+                <div
+                  className={cn(
+                    "space-y-1.5 rounded-control border border-subtle bg-sunken/50 p-3",
+                    Boolean(draft.id) && "opacity-75"
+                  )}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <Label>浏览器内核</Label>
+                    <div
+                      role="group"
+                      aria-label="浏览器内核选择"
+                      className="inline-flex h-7 items-center gap-0.5 rounded-control border border-subtle bg-sunken p-0.5"
+                    >
+                      {(["chrome", "edge"] as const).map((engineOption) => {
+                        const active = draft.browserEngine === engineOption;
+                        return (
+                          <button
+                            key={engineOption}
+                            type="button"
+                            disabled={Boolean(draft.id)}
+                            aria-pressed={active}
+                            onClick={() => setDraft({ ...draft, browserEngine: engineOption })}
+                            className={cn(
+                              "inline-flex h-full items-center rounded-chip px-2.5 text-xs transition-colors disabled:cursor-not-allowed disabled:opacity-60",
+                              active
+                                ? "bg-panel font-medium text-primary shadow-panel"
+                                : "text-secondary hover:text-primary"
+                            )}
+                          >
+                            {browserEngineLabel(engineOption)}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                  <p className="text-xs leading-relaxed text-muted">
+                    {draft.id
+                      ? `当前窗口已锁定为 ${browserEngineLabel(draft.browserEngine)}，创建后不可修改；如需使用其他浏览器请新建窗口。`
+                      : "创建后不可更改浏览器内核（Chrome 与 Edge 的加密数据与登录态不互通；如需切换请新建窗口）。"}
+                  </p>
                 </div>
 
                 <div className="space-y-1.5">
@@ -1936,8 +2019,8 @@ export function TemporaryWindowsPage() {
             <AlertDialogDescription>
               {confirmation?.action === "remove" && (
                 <>
-                  确认将临时窗口“{confirmation.window.name}”移入回收站吗？窗口配置、关联账号与全部
-                  Chrome 浏览器数据（Cookie、登录态、书签、扩展）将完整保留，可随时在“回收站”标签页恢复。
+                  确认将临时窗口“{confirmation.window.name}”移入回收站吗？窗口配置、关联账号与全部{" "}
+                  {browserEngineLabel(windowBrowserEngine(confirmation.window))} 浏览器数据（Cookie、登录态、书签、扩展）将完整保留，可随时在“回收站”标签页恢复。
                 </>
               )}
               {confirmation?.action === "clearData" && (
@@ -1949,13 +2032,12 @@ export function TemporaryWindowsPage() {
               {confirmation?.action === "purgeTrash" && (
                 <>
                   将永久删除“{confirmation.trashItem.name}
-                  ”的窗口配置、关联账号以及全部 Chrome Profile 磁盘数据，此操作无法撤销。
+                  ”的窗口配置、关联账号以及全部 {browserEngineLabel(windowBrowserEngine(confirmation.trashItem))} Profile 磁盘数据，此操作无法撤销。
                 </>
               )}
               {confirmation?.action === "emptyTrash" && (
                 <>
-                  将永久删除回收站中的全部 {trashItems.length} 个临时窗口及其所有 Chrome
-                  浏览器数据，此操作无法撤销。
+                  将永久删除回收站中的全部 {trashItems.length} 个临时窗口及其所有浏览器数据，此操作无法撤销。
                 </>
               )}
             </AlertDialogDescription>

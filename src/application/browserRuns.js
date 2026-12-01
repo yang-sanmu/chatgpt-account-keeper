@@ -34,9 +34,11 @@ const ACTIVE_STATES = new Set([
 ]);
 
 export const CLOSE_BUDGET_MS = 5_000;
+export const EDGE_CLOSE_BUDGET_MS = 15_000;
 const GRACEFUL_RESERVE_MS = 1_000;
 const GRACEFUL_MAX_MS = 4_000;
 const GRACEFUL_TREE_DRAIN_MAX_MS = 1_500;
+const EDGE_GRACEFUL_TREE_DRAIN_MAX_MS = 10_000;
 const RECENT_LIMIT = 50;
 const RECENT_TTL_MS = 30 * 60 * 1000;
 const RECHECK_BASE_MS = 15_000;
@@ -66,7 +68,7 @@ export class BrowserRunRegistry {
       return timer;
     });
     this._clearTimeout = options.clearTimeout ?? clearTimeout;
-    this._budgetMs = options.closeBudgetMs ?? CLOSE_BUDGET_MS;
+    this._budgetMs = options.closeBudgetMs ?? null;
     this._active = new Map(); // browserRunId -> run
     this._recent = [];
     this._recheckTimers = new Map();
@@ -105,6 +107,8 @@ export class BrowserRunRegistry {
       _closing: null,
       _pendingForget: false,
       _headless: input.headless !== false,
+      _browserEngine: input.browserEngine === "edge" ? "edge" : "chrome",
+      _isProcessExited: null,
     };
     this._active.set(run.browserRunId, run);
     this._emit(run);
@@ -124,6 +128,9 @@ export class BrowserRunRegistry {
     run.brokerGenerationId = details.brokerGenerationId ?? run.brokerGenerationId;
     run.debugEndpointFingerprint =
       details.debugEndpointFingerprint ?? run.debugEndpointFingerprint;
+    if (typeof details.isProcessExited === "function") {
+      run._isProcessExited = details.isProcessExited;
+    }
     run.state = details.state ?? RUN_STATES.launching;
     this._emit(run);
     return run;
@@ -204,7 +211,9 @@ export class BrowserRunRegistry {
   }
 
   async _runCloseSequence(run, reason) {
-    const budget = new Budget(this._budgetMs, this._now);
+    const budgetMs =
+      this._budgetMs ?? (run._browserEngine === "edge" ? EDGE_CLOSE_BUDGET_MS : CLOSE_BUDGET_MS);
+    const budget = new Budget(budgetMs, this._now);
     run.state = RUN_STATES.closing;
     run.closeReason = reason;
     this._emit(run);
@@ -212,22 +221,36 @@ export class BrowserRunRegistry {
     let closeError = null;
     const hadContext = !!run._context;
 
-    // 子预算 A：优雅退出 + 断开控制连接，必须为 B 留最后 1 秒。
-    const gracefulMs = Math.min(GRACEFUL_MAX_MS, budget.sliceLeaving(GRACEFUL_RESERVE_MS));
+    const hasBrokerRun = Boolean(run.launcherRunToken && this._broker);
+    // 子预算 A：优雅退出 + 断开控制连接。
+    // 有 broker 时为子预算 B 留最后 1 秒；无 broker 的 Edge 路径由 context.close()
+    // 自身等待子进程退出（含 10s 优雅等待 + 强制兜底），直接给予完整预算。
+    const gracefulMs =
+      !hasBrokerRun && run._browserEngine === "edge"
+        ? Math.max(0, budget.remaining)
+        : Math.min(GRACEFUL_MAX_MS, budget.sliceLeaving(GRACEFUL_RESERVE_MS));
+    let gracefulTimedOut = false;
     if (gracefulMs > 0 && run._context) {
+      const timeoutError = new Error("优雅关闭超时");
       const graceful = Promise.resolve()
         .then(() => run._context.close())
         .then(
           () => null,
           (error) => error
         );
-      const result = await budget.race(graceful, gracefulMs, new Error("优雅关闭超时"));
-      if (result) closeError = result;
+      const result = await budget.race(graceful, gracefulMs, timeoutError);
+      if (result) {
+        closeError = result;
+        if (result === timeoutError) gracefulTimedOut = true;
+      }
     }
 
     // 子预算 B：先允许 Browser.close 后的进程树自然归零；只有仍存活才 terminate，
     // 最后必须取得计数归零 + dispose ack。直接 terminate 会截断 Cookie/Profile 落盘。
-    const proof = await this._proveTreeGone(run, budget, hadContext);
+    const proof = await this._proveTreeGone(run, budget, hadContext, {
+      gracefulTimedOut,
+      closeError,
+    });
 
     run.closeError = closeError ? String(closeError.message || closeError) : null;
     if (proof.ok) {
@@ -242,9 +265,25 @@ export class BrowserRunRegistry {
    * 证明完整 owned 树消失。Windows：Job 计数归零 + dispose ack + registry entry 删除。
    * 禁止用「进程最终消失」倒推——Chrome 自己的内部 Job 会掩盖我们的失败。
    */
-  async _proveTreeGone(run, budget, allowGracefulDrain = false) {
+  async _proveTreeGone(run, budget, allowGracefulDrain = false, { gracefulTimedOut = false, closeError = null } = {}) {
     if (!run.launcherRunToken || !this._broker) {
       // 没有 broker 的路径（POSIX 开发、或从未成功 launch）：无法给出 Windows 级证明。
+      // 无 broker 的 Edge 启动会提供子进程退出状态；未确认退出前必须保持 close_failed。
+      if (run._isProcessExited) {
+        if (!run._isProcessExited()) {
+          return {
+            ok: false,
+            reason: gracefulTimedOut ? "graceful-close-timeout" : "child-exit-timeout",
+            count: null,
+          };
+        }
+        return { ok: true, reason: "child-exited", count: 0 };
+      }
+      // 若 context.close() 超时或子进程仍未退出，必须保持 close_failed 不提前释放槽位。
+      if (gracefulTimedOut) return { ok: false, reason: "graceful-close-timeout", count: null };
+      if (closeError?.code === "CHILD_EXIT_TIMEOUT") {
+        return { ok: false, reason: "child-exit-timeout", count: null };
+      }
       // 从未取得 root 的 run 没有任何进程可残留，按 closed 处理。
       if (!run.rootPid) return { ok: true, reason: "never-launched", count: 0 };
       return { ok: false, reason: "no-broker-proof", count: null };
@@ -253,8 +292,12 @@ export class BrowserRunRegistry {
     try {
       let drained = null;
       if (allowGracefulDrain) {
+        const drainMaxMs =
+          run._browserEngine === "edge"
+            ? EDGE_GRACEFUL_TREE_DRAIN_MAX_MS
+            : GRACEFUL_TREE_DRAIN_MAX_MS;
         const gracefulDrainMs = Math.min(
-          GRACEFUL_TREE_DRAIN_MAX_MS,
+          drainMaxMs,
           budget.sliceLeaving(GRACEFUL_RESERVE_MS)
         );
         if (gracefulDrainMs > 0) {
@@ -298,6 +341,7 @@ export class BrowserRunRegistry {
     run._workSlot?.release?.();
     run._workSlot = null;
     run._context = null;
+    run._isProcessExited = null;
     this._active.delete(run.browserRunId);
     this._recent.unshift(publicRun(run));
     this._pruneRecent();
@@ -365,22 +409,42 @@ export class BrowserRunRegistry {
   async recheck(browserRunId) {
     const run = this._active.get(browserRunId);
     if (!run || run.state !== RUN_STATES.closeFailed) return null;
+    if (!run.launcherRunToken && !this._broker && run._isProcessExited) {
+      if (!run._isProcessExited()) {
+        this._scheduleRecheck(browserRunId);
+        return publicRun(run);
+      }
+      this._finishRecovered(run, { ok: true, reason: "child-exited", count: 0 });
+      return publicRun(run);
+    }
     if (!this._broker || !this._broker.running) {
       // broker 已退出属于 Agent 级 fatal，由 broker 客户端的 onFatal 处理。
       // 这里保持 quarantine，不存在 root-only 退化判据或人工旁路。
       this._log.warn(`BrowserRun ${browserRunId} 复验跳过：broker 不在运行`);
       return null;
     }
-    const budget = new Budget(this._budgetMs, this._now);
+    const budget = new Budget(this._budgetMs ?? CLOSE_BUDGET_MS, this._now);
     const proof = await this._proveTreeGone(run, budget);
     if (!proof.ok) {
       this._scheduleRecheck(browserRunId);
       return publicRun(run);
     }
+    this._finishRecovered(run, proof);
+    return publicRun(run);
+  }
+
+  _finishRecovered(run, proof) {
+    const timer = this._recheckTimers.get(run.browserRunId);
+    if (timer !== undefined) {
+      this._clearTimeout(timer);
+      this._recheckTimers.delete(run.browserRunId);
+    }
+    this._recheckDelays.delete(run.browserRunId);
     run.state = RUN_STATES.closed;
     run.closeReason = `${run.closeReason ?? "close_failed"}->recovered:${proof.reason}`;
     run._chromeSlot?.release?.();
     run._chromeSlot = null;
+    run._isProcessExited = null;
     releaseQuarantine(run.accountId);
     this._active.delete(run.browserRunId);
     this._recent.unshift(publicRun(run));
@@ -389,7 +453,6 @@ export class BrowserRunRegistry {
     this._emit(run);
     this._onQuarantineChanged?.();
     this._schedulePendingForget(run);
-    return publicRun(run);
   }
 
   /** 关闭全部活动 run（退出流程第 7 步）。 */

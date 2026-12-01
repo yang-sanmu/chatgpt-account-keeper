@@ -84,6 +84,7 @@ function withModeDefaults(value) {
   return {
     ...value,
     homepage: typeof value.homepage === "string" ? value.homepage : "",
+    browserEngine: value.browserEngine === "edge" ? "edge" : "chrome",
     timezoneMode: value.timezoneMode === "fixed" ? "fixed" : "auto",
     localeMode: value.localeMode === "fixed" ? "fixed" : "auto",
     linkedAccounts: Array.isArray(value.linkedAccounts) ? value.linkedAccounts : [],
@@ -101,6 +102,10 @@ export function normalizeTemporaryWindow(input, current = null) {
     ? (current ? normalizeHomepageUrl(current.homepage ?? "") : "")
     : normalizeHomepageUrl(input.homepage);
   assertInput(typeof input.proxyId === "string" && input.proxyId.length > 0, "请选择出口节点");
+  const currentEngine = current ? (current.browserEngine === "edge" ? "edge" : "chrome") : null;
+  const browserEngine = input.browserEngine === undefined ? (currentEngine ?? "chrome") : input.browserEngine;
+  assertInput(browserEngine === "chrome" || browserEngine === "edge", "浏览器内核只能为 chrome 或 edge");
+  assertInput(!currentEngine || browserEngine === currentEngine, "临时窗口创建后不可更改浏览器内核，请新建窗口以使用其他浏览器");
   const {
     timezoneMode = current?.timezoneMode ?? "auto",
     localeMode = current?.localeMode ?? "auto",
@@ -118,7 +123,7 @@ export function normalizeTemporaryWindow(input, current = null) {
     assertInput(Boolean(locale) && locale !== "und", "请提供有效的语言标签，例如 zh-CN 或 en-US");
   }
   const linkedAccounts = normalizeLinkedAccounts(input.linkedAccounts, current);
-  return { name, note, homepage, proxyId: input.proxyId, timezoneMode, localeMode, timezone, locale, linkedAccounts };
+  return { name, note, homepage, browserEngine, proxyId: input.proxyId, timezoneMode, localeMode, timezone, locale, linkedAccounts };
 }
 
 function runtimeConfigChanged(current, config) {
@@ -312,6 +317,7 @@ export class TemporaryWindowManager {
       name: normalized.name,
       note: normalized.note,
       homepage: normalized.homepage,
+      browserEngine: normalized.browserEngine,
       proxyId: normalized.proxyId,
       timezoneMode: normalized.timezoneMode,
       localeMode: normalized.localeMode,
@@ -338,6 +344,7 @@ export class TemporaryWindowManager {
       name: normalized.name,
       note: normalized.note,
       homepage: normalized.homepage,
+      browserEngine: normalized.browserEngine,
       proxyId: normalized.proxyId,
       timezoneMode: normalized.timezoneMode,
       localeMode: normalized.localeMode,
@@ -574,7 +581,7 @@ export class TemporaryWindowManager {
       }
       const targetUrl = pendingProxyCheck
         ? "chrome://extensions/"
-        : (value.homepage || "chrome://newtab/");
+        : (value.homepage || (value.browserEngine === "edge" ? "edge://newtab/" : "chrome://newtab/"));
       await this.openInitialPage(session.launched, targetUrl, value.name);
       this.changed();
       return { ok: true };
@@ -590,7 +597,7 @@ export class TemporaryWindowManager {
         : session?.launched ? await session.launched.release("temporary-window-close")
           : run ? await this.browserRuns.close(run.browserRunId, "temporary-window-close") : null;
       if ((result && result.state !== "closed") || this.browserRuns?.listActive().some(run => run.accountId === id)) {
-        throw error("RESOURCE_BUSY", "Chrome 尚未完全关闭，请重试关闭后再编辑或删除");
+        throw error("RESOURCE_BUSY", "浏览器尚未完全关闭，请重试关闭后再编辑或删除");
       }
       if (this.sessions.get(id) === session) this.sessions.delete(id);
       const stored = this.store.get(id);
@@ -817,7 +824,7 @@ export class TemporaryWindowManager {
       dataRoot: this.dataRoot,
       profileRoot: this.profileRoot,
       validateProxy: (proxyId) => this.node(proxyId),
-      normalizeWindow: (item) => normalizeTemporaryWindow(item, null),
+      normalizeWindow: (item) => normalizeTemporaryWindow({ ...item, browserEngine: "chrome" }, null),
       commitWindow: (record) => {
         this.store.save(record);
         this.changed();

@@ -117,6 +117,46 @@ test("temporary Chrome windows retain isolated sessions, apply exit timezone and
     await manager.close(window.id);
   }
   assert.equal(background.browserRuns.chromeOccupancy, 0);
+
+  // Real Edge temporary window: normal close must drain cleanly without terminate and preserve persistent cookies + localStorage.
+  const terminatedTokens = [];
+  if (background.broker) {
+    const originalTerminate = background.broker.terminate.bind(background.broker);
+    background.broker.terminate = async (token, ...rest) => {
+      terminatedTokens.push(token);
+      return originalTerminate(token, ...rest);
+    };
+  }
+  const edgeWindow = manager.save({
+    name: "Edge Fixture",
+    proxyId: "custom_fixture_0",
+    homepage: "http://temporary-window.test/",
+    browserEngine: "edge",
+    timezoneMode: "fixed",
+    timezone: "UTC",
+    localeMode: "fixed",
+    locale: "en-US",
+  });
+  await manager.open(edgeWindow.id);
+  const edgePage = launched.get(edgeWindow.id).page;
+  assert.match(await edgePage.evaluate(() => navigator.userAgent), /\bEdg\//);
+  assert.equal(await edgePage.evaluate(() => window.initial.timezone), "UTC");
+  assert.equal(await edgePage.evaluate(() => window.initial.locale), "en-US");
+  await edgePage.evaluate((value) => {
+    localStorage.setItem("session", value);
+    document.cookie = `session=${value}; Max-Age=3600; Path=/`;
+  }, "edge-session");
+  await manager.close(edgeWindow.id);
+  assert.deepEqual(terminatedTokens, [], "Edge 正常关闭应在优雅退树窗口内自然退出，不应调用 terminate");
+
+  await manager.open(edgeWindow.id);
+  const edgeReopened = await launched.get(edgeWindow.id).page.evaluate(() => window.initial);
+  assert.equal(edgeReopened.storage, "edge-session");
+  assert.match(edgeReopened.cookie, /session=edge-session/);
+  await manager.close(edgeWindow.id);
+  assert.deepEqual(terminatedTokens, [], "Edge 二次正常关闭也不应调用 terminate");
+
+  assert.equal(background.browserRuns.chromeOccupancy, 0);
   assert.ok(received.some(event => event.event === "browserRun.changed"));
   assert.ok(received.some(event => event.event === "temporaryWindows.changed"));
   for (let index = 1; index < received.length; index++) {

@@ -1,6 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { BrowserRunRegistry, purposeFor } from "../src/application/browserRuns.js";
+import { spawn } from "node:child_process";
+import { BrowserRunRegistry, CLOSE_BUDGET_MS, purposeFor } from "../src/application/browserRuns.js";
+import { launchInteractivePersistentContext } from "../src/browser.js";
 import { SlotManager } from "../src/application/resourceSlots.js";
 import {
   isBusy,
@@ -302,4 +304,264 @@ test("close_failed 留在 active，closed 转入 recent", async () => {
   assert.equal(active[0].state, "close_failed");
   assert.ok(registry.listRecent().some((run) => run.state === "closed"));
   assert.equal(registry.unresolved().length, 1, "未回收的 run 必须阻止关库");
+});
+
+test("Edge run 使用更长优雅退树时限与关闭总预算，Chrome 维持既有 1.5 秒退树上限", async () => {
+  resetLocksForTest();
+  const { registry, broker, slots } = setup();
+  const drainTimeouts = new Map();
+  broker.waitForEmpty = async (token, timeoutMs) => {
+    const list = drainTimeouts.get(token) ?? [];
+    list.push(timeoutMs);
+    drainTimeouts.set(token, list);
+    const entry = broker.active.get(token);
+    if (entry && timeoutMs >= 5_000) entry.count = 0;
+    return broker.enumerate(token);
+  };
+
+  const chromeSlot = await slots.acquireChromeSlot({ label: "tmp_chrome" });
+  broker.launchFake("tok-chrome", 3);
+  const chromeRun = registry.register({
+    accountId: "tmp_chrome",
+    purpose: "temporary-window",
+    effectiveSource: "manual",
+    launcherRunToken: "tok-chrome",
+    chromeSlot,
+    headless: false,
+    browserEngine: "chrome",
+  });
+  registry.attachLaunch(chromeRun.browserRunId, { rootPid: 1001, rootStartTime: 1 });
+  registry.markRunning(chromeRun.browserRunId, { close: async () => {} });
+  const closedChrome = await registry.close(chromeRun.browserRunId, "temporary-window-close");
+  assert.equal(closedChrome.state, "closed");
+  assert.equal(drainTimeouts.get("tok-chrome")[0], 1_500);
+  assert.equal("browserEngine" in closedChrome, false);
+  assert.equal("_browserEngine" in closedChrome, false);
+
+  const edgeSlot = await slots.acquireChromeSlot({ label: "tmp_edge" });
+  broker.launchFake("tok-edge", 8);
+  const edgeRun = registry.register({
+    accountId: "tmp_edge",
+    purpose: "temporary-window",
+    effectiveSource: "manual",
+    launcherRunToken: "tok-edge",
+    chromeSlot: edgeSlot,
+    headless: false,
+    browserEngine: "edge",
+  });
+  registry.attachLaunch(edgeRun.browserRunId, { rootPid: 1002, rootStartTime: 2 });
+  registry.markRunning(edgeRun.browserRunId, { close: async () => {} });
+  const closedEdge = await registry.close(edgeRun.browserRunId, "temporary-window-close");
+  assert.equal(closedEdge.state, "closed");
+  assert.deepEqual(drainTimeouts.get("tok-edge"), [10_000]);
+  assert.equal(
+    broker.calls.some(([name, token]) => name === "terminate" && token === "tok-edge"),
+    false,
+    "Edge 在优雅退树窗口内归零时不应触发 terminate"
+  );
+});
+
+test("recheck 默认配置使用 5 秒预算，terminate 后首次未归零、后续归零时一次重试即可收敛", async () => {
+  resetLocksForTest();
+  const { registry, broker, slots } = setup({ stuckTokens: ["tok-recheck"] });
+  const chromeSlot = await slots.acquireChromeSlot({ label: "acc-recheck" });
+  broker.launchFake("tok-recheck", 2);
+  const run = startRun(registry, slots, "acc-recheck", "tok-recheck", { chromeSlot });
+
+  const failed = await registry.close(run.browserRunId, "temporary-window-close");
+  assert.equal(failed.state, "close_failed");
+  assert.equal(registry.chromeOccupancy, 1);
+
+  broker.stuckTokens.delete("tok-recheck");
+  broker.terminate = async (token) => {
+    broker.calls.push(["terminate", token]);
+    // 模拟 broker 发出终止信号后，首次查询尚未完全归零。
+    return { ok: true };
+  };
+  let recheckWaitTimeout = null;
+  broker.waitForEmpty = async (token, timeoutMs) => {
+    recheckWaitTimeout = timeoutMs;
+    const entry = broker.active.get(token);
+    // 按真实 ChromeLauncherBroker.waitForEmpty 的语义：budget > 0 才能继续轮询，0ms 只查一次。
+    const first = await broker.enumerate(token);
+    if (timeoutMs <= 0) return first;
+    if (entry) entry.count = 0;
+    return broker.enumerate(token);
+  };
+
+  const recovered = await registry.recheck(run.browserRunId);
+  assert.ok(recheckWaitTimeout > 0 && recheckWaitTimeout <= CLOSE_BUDGET_MS);
+  assert.equal(recovered.state, "closed");
+  assert.equal(registry.chromeOccupancy, 0);
+  assert.equal(isQuarantined("acc-recheck"), false);
+});
+
+test("无 broker 路径关闭延迟退出的 Edge 子进程：退出前保留 BrowserRun 和槽位，退出后才返回 closed，超时则 close_failed", async () => {
+  resetLocksForTest();
+  const events = { published: [], publish(name, payload) { this.published.push({ name, payload }); } };
+  const slots = new SlotManager({ launchIntervalMs: 0 });
+  const registry = new BrowserRunRegistry({
+    events,
+    broker: null,
+    log: { warn() {}, error() {}, info() {} },
+    setTimeout: () => 0,
+    clearTimeout: () => {},
+  });
+
+  // 1) 真实子进程在 ~4.5 秒后自然退出（超过 4s GRACEFUL_MAX_MS，处于 10s Edge 优雅窗口内）
+  let spawnedChild = null;
+  const page = { url: () => "about:blank" };
+  const fakeContext = { pages: () => [page], once() {} };
+  const { context, isProcessExited } = await launchInteractivePersistentContext(
+    "unused-edge-profile",
+    { args: [] },
+    {
+      browserEngine: "edge",
+      executable: process.execPath,
+      port: 32199,
+      spawnProcess: () => {
+        spawnedChild = spawn(process.execPath, ["-e", "setTimeout(() => process.exit(0), 4500)"], {
+          stdio: "ignore",
+          windowsHide: true,
+        });
+        return spawnedChild;
+      },
+      waitForCdp: async () => {},
+      connectOverCDP: async () => ({
+        contexts: () => [fakeContext],
+        close: async () => {},
+      }),
+      applyTimezone: async () => {},
+    }
+  );
+
+  const chromeSlot = await slots.acquireChromeSlot({ label: "tmp_edge_posix" });
+  const run = registry.register({
+    accountId: "tmp_edge_posix",
+    purpose: "temporary-window",
+    effectiveSource: "manual",
+    chromeSlot,
+    headless: false,
+    browserEngine: "edge",
+  });
+  registry.attachLaunch(run.browserRunId, { isProcessExited, state: "running" });
+  registry.markRunning(run.browserRunId, context);
+
+  let settled = false;
+  const closing = registry.close(run.browserRunId, "temporary-window-close").then((res) => {
+    settled = true;
+    return res;
+  });
+
+  await new Promise((resolve) => setTimeout(resolve, 4_150));
+  assert.equal(settled, false, "子进程尚未退出时不得在 4 秒提前返回 closed");
+  assert.equal(registry.chromeOccupancy, 1);
+  assert.equal(registry.listActive()[0]?.state, "closing");
+
+  const closed = await closing;
+  assert.equal(closed.state, "closed");
+  assert.equal(spawnedChild.exitCode, 0);
+  assert.equal(spawnedChild.signalCode, null);
+  assert.equal(registry.chromeOccupancy, 0);
+
+  // 2) 无 broker 路径 context.close() 超过总预算时保持 close_failed 与槽位占用
+  const timeoutRegistry = new BrowserRunRegistry({
+    events,
+    broker: null,
+    closeBudgetMs: 80,
+    log: { warn() {}, error() {}, info() {} },
+    setTimeout: () => 0,
+    clearTimeout: () => {},
+  });
+  const stuckSlot = await slots.acquireChromeSlot({ label: "tmp_edge_stuck" });
+  const stuckRun = timeoutRegistry.register({
+    accountId: "tmp_edge_stuck",
+    purpose: "temporary-window",
+    effectiveSource: "manual",
+    chromeSlot: stuckSlot,
+    headless: false,
+    browserEngine: "edge",
+  });
+  timeoutRegistry.markRunning(stuckRun.browserRunId, { close: () => new Promise(() => {}) });
+  const failed = await timeoutRegistry.close(stuckRun.browserRunId, "temporary-window-close");
+  assert.equal(failed.state, "close_failed");
+  assert.match(failed.closeReason, /graceful-close-timeout/);
+  assert.equal(timeoutRegistry.chromeOccupancy, 1);
+  timeoutRegistry.cancelAllRechecks();
+});
+
+test("无 broker 路径 Edge 默认 15 秒预算超时进入 close_failed 后，退出前重试仍占用，子进程退出后重试可恢复并解除隔离", async () => {
+  resetLocksForTest();
+  const events = { published: [], publish(name, payload) { this.published.push({ name, payload }); } };
+  const slots = new SlotManager({ launchIntervalMs: 0 });
+  const registry = new BrowserRunRegistry({
+    events,
+    broker: null,
+    log: { warn() {}, error() {}, info() {} },
+    setTimeout: () => 0,
+    clearTimeout: () => {},
+  });
+
+  let spawnedChild = null;
+  const page = { url: () => "about:blank" };
+  const fakeContext = { pages: () => [page], once() {} };
+  const { context, isProcessExited } = await launchInteractivePersistentContext(
+    "unused-edge-timeout-profile",
+    { args: [] },
+    {
+      browserEngine: "edge",
+      executable: process.execPath,
+      port: 32200,
+      spawnProcess: () => {
+        spawnedChild = spawn(process.execPath, ["-e", "setTimeout(() => process.exit(0), 16000)"], {
+          stdio: "ignore",
+          windowsHide: true,
+        });
+        return spawnedChild;
+      },
+      waitForCdp: async () => {},
+      connectOverCDP: async () => ({
+        contexts: () => [fakeContext],
+        // 模拟 CDP Browser.close 延迟 10 秒返回，使 10s + 6s 超过默认 15s 总预算。
+        close: () => new Promise((resolve) => setTimeout(resolve, 10_000)),
+      }),
+      applyTimezone: async () => {},
+    }
+  );
+
+  const exitedPromise = new Promise((resolve) => spawnedChild.once("exit", resolve));
+  const chromeSlot = await slots.acquireChromeSlot({ label: "tmp_edge_timeout_recover" });
+  const run = registry.register({
+    accountId: "tmp_edge_timeout_recover",
+    purpose: "temporary-window",
+    effectiveSource: "manual",
+    chromeSlot,
+    headless: false,
+    browserEngine: "edge",
+  });
+  registry.attachLaunch(run.browserRunId, { isProcessExited, state: "running" });
+  registry.markRunning(run.browserRunId, context);
+
+  // 1) 约 15 秒默认预算超时 -> close_failed，槽位与隔离保持占用
+  const failed = await registry.close(run.browserRunId, "temporary-window-close");
+  assert.equal(failed.state, "close_failed");
+  assert.match(failed.closeReason, /graceful-close-timeout/);
+  assert.equal(registry.chromeOccupancy, 1);
+  assert.equal(isQuarantined("tmp_edge_timeout_recover"), true);
+  assert.equal(spawnedChild.exitCode, null);
+
+  // 2) 子进程尚未退出时重试 -> 仍保留 close_failed 与占用
+  const stillFailed = await registry.recheck(run.browserRunId);
+  assert.equal(stillFailed.state, "close_failed");
+  assert.equal(registry.chromeOccupancy, 1);
+  assert.equal(isQuarantined("tmp_edge_timeout_recover"), true);
+
+  // 3) 等子进程自然退出后再次重试 -> 恢复 closed，释放槽位并解除隔离
+  await exitedPromise;
+  assert.equal(spawnedChild.exitCode, 0);
+  const recovered = await registry.recheck(run.browserRunId);
+  assert.equal(recovered.state, "closed");
+  assert.equal(registry.chromeOccupancy, 0);
+  assert.equal(isQuarantined("tmp_edge_timeout_recover"), false);
+  registry.cancelAllRechecks();
 });

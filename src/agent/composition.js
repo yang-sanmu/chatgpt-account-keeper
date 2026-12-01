@@ -291,6 +291,7 @@ export async function composeBackground({
         purpose,
         chromeSlot,
         headless,
+        browserEngine: launchOptions.temporaryWindow?.browserEngine === "edge" ? "edge" : "chrome",
       });
       const runToken = launcher ? launcher.newRunToken() : null;
       // 同后台路径：登记先于 launch，启动失败才有据可查。
@@ -316,6 +317,7 @@ export async function composeBackground({
         rootStartTime: launched?.rootStartTime ?? null,
         launcherRunToken: launched?.runToken ?? runToken,
         brokerGenerationId: broker?.generationId ?? null,
+        isProcessExited: launched?.isProcessExited ?? null,
         state: "running",
       });
       browserRuns.markRunning(run.browserRunId, launched?.context ?? null);

@@ -16,6 +16,8 @@ import { ApplicationServices } from "../src/application/services.js";
 import { assertRequestContract, assertMethodResultContract, assertOutgoingContract } from "../src/agent/contractValidator.js";
 import { lookupThroughProxy } from "../src/geo.js";
 import { ApplicationEventBus } from "../src/application/events.js";
+import { EdgeNotFoundError } from "../src/browser.js";
+import { errorEnvelope } from "../src/application/errors.js";
 
 const config = { name: "日本窗口", note: "测试备注", homepage: "https://example.com/", proxyId: "custom_tokyo" };
 const nodes = ["tokyo", "berlin"].map(name => ({ id: `custom_${name}`, name,
@@ -793,4 +795,87 @@ test("failed purgeTrash or emptyTrash marks the trash entry as purging, blocks r
   const emptied = await manager.emptyTrash();
   assert.deepEqual(emptied, { ok: true, purgedCount: 1 });
   assert.equal(manager.listTrash().length, 0);
+});
+
+test("temporary windows support immutable browserEngine (chrome/edge), use edge:// URLs, and preserve engine across trash/restore", async t => {
+  const { root, manager, launched } = await fixture(t);
+
+  // Default browserEngine is chrome for backwards compatibility.
+  const chromeWindow = manager.save({ ...config, name: "默认 Chrome 窗口", homepage: "" });
+  assert.equal(chromeWindow.browserEngine, "chrome");
+  assertMethodResultContract("temporaryWindows.save", chromeWindow);
+
+  // Rejects unsupported browserEngine values.
+  assert.throws(
+    () => manager.save({ ...config, name: "非法内核", browserEngine: "firefox" }),
+    { code: "VALIDATION_FAILED" }
+  );
+
+  // Create an Edge temporary window with empty homepage.
+  const edgeWindow = manager.save({ ...config, name: "GitHub Edge 窗口", homepage: "", browserEngine: "edge" });
+  assert.equal(edgeWindow.browserEngine, "edge");
+  assertMethodResultContract("temporaryWindows.save", edgeWindow);
+  assertRequestContract({
+    id: "save-edge",
+    method: "temporaryWindows.save",
+    params: { ...config, name: "GitHub Edge 窗口", homepage: "", browserEngine: "edge" },
+  });
+
+  // Survives database reopen.
+  const reopened = await openKeeperRepository({ filePath: path.join(root, "keeper.db") });
+  try {
+    const stored = new SqliteTemporaryWindowStore(reopened).get(edgeWindow.id);
+    assert.equal(stored.browserEngine, "edge");
+  } finally {
+    reopened.close();
+  }
+
+  // Editing metadata or proxy without changing browserEngine keeps it locked to edge.
+  const renamed = manager.save({ ...config, id: edgeWindow.id, name: "GitHub Edge 改名", homepage: "" });
+  assert.equal(renamed.browserEngine, "edge");
+  const sameEngine = manager.save({ ...config, id: edgeWindow.id, name: "GitHub Edge 同内核", homepage: "", browserEngine: "edge" });
+  assert.equal(sameEngine.browserEngine, "edge");
+
+  // Mutating browserEngine on an existing window (edge -> chrome or chrome -> edge) is strictly rejected.
+  assert.throws(
+    () => manager.save({ ...config, id: edgeWindow.id, browserEngine: "chrome" }),
+    { code: "VALIDATION_FAILED" }
+  );
+  assert.throws(
+    () => manager.save({ ...config, id: chromeWindow.id, browserEngine: "edge" }),
+    { code: "VALIDATION_FAILED" }
+  );
+
+  // Opening Edge window forwards browserEngine="edge" and navigates to edge://newtab/ when homepage is blank.
+  await manager.open(edgeWindow.id);
+  assert.equal(launched[0].request.launchOptions.temporaryWindow.browserEngine, "edge");
+  assert.equal(launched[0].url, "edge://newtab/");
+
+  // Live editing while open still forbids changing browserEngine and preserves edge.
+  assert.throws(
+    () => manager.save({ ...config, id: edgeWindow.id, name: "运行中改内核", homepage: "", browserEngine: "chrome" }),
+    { code: "VALIDATION_FAILED" }
+  );
+  await manager.close(edgeWindow.id);
+  await tick();
+
+  // Moving to trash and restoring preserves browserEngine="edge".
+  await manager.remove(edgeWindow.id);
+  const trash = manager.listTrash();
+  assert.equal(trash.length, 1);
+  assert.equal(trash[0].browserEngine, "edge");
+  assertMethodResultContract("temporaryWindows.listTrash", trash);
+
+  const restored = await manager.restore(edgeWindow.id);
+  assert.equal(restored.browserEngine, "edge");
+  assertMethodResultContract("temporaryWindows.list", [restored]);
+
+  // Missing Edge normalizes to existing IPC error code INTERNAL with Edge-specific install guidance.
+  const envelope = errorEnvelope(new EdgeNotFoundError(new Error("msedge.exe missing")));
+  assert.deepEqual(envelope, {
+    code: "INTERNAL",
+    message: "未找到本机 Microsoft Edge，请安装 Edge 后重试",
+    retryable: false,
+  });
+  assertOutgoingContract({ id: "open-edge-missing", error: envelope });
 });

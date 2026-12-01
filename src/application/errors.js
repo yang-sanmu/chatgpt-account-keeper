@@ -41,6 +41,13 @@ function isChromeMissing(error, message) {
   );
 }
 
+function isEdgeMissing(error, message) {
+  if (error?.code === "EDGE_NOT_FOUND") return true;
+  return /(?:microsoft\s+edge|msedge\.exe).*(?:not found|does not exist|missing|install)|(?:not found|could not find|missing).*(?:microsoft\s+edge|msedge\.exe)/i.test(
+    message
+  );
+}
+
 export function normalizeApplicationError(error) {
   if (error instanceof ApplicationError) return error;
 
@@ -60,6 +67,13 @@ export function normalizeApplicationError(error) {
     error?.code === "COMMAND_ID_REUSED"
   ) {
     return new ApplicationError(ERROR_CODES.VALIDATION_FAILED, message, { cause: error });
+  }
+  if (isEdgeMissing(error, message)) {
+    return new ApplicationError(
+      ERROR_CODES.INTERNAL,
+      "未找到本机 Microsoft Edge，请安装 Edge 后重试",
+      { retryable: false, cause: error }
+    );
   }
   if (isChromeMissing(error, message)) {
     return new ApplicationError(

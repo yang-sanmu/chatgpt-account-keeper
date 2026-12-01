@@ -647,6 +647,7 @@ export interface TemporaryWindowSaveParams {
   name: string;
   note?: string;
   homepage?: string;
+  browserEngine?: "chrome" | "edge";
   proxyId: string;
   timezoneMode?: "auto" | "fixed";
   localeMode?: "auto" | "fixed";
@@ -666,6 +667,7 @@ export interface TemporaryWindowResult {
   name: string;
   note: string;
   homepage: string;
+  browserEngine?: "chrome" | "edge";
   proxyId: string;
   timezoneMode?: "auto" | "fixed";
   localeMode?: "auto" | "fixed";
@@ -694,6 +696,7 @@ export interface TemporaryWindowTrashItem {
   name: string;
   note: string;
   homepage: string;
+  browserEngine?: "chrome" | "edge";
   proxyId: string;
   timezoneMode: "auto" | "fixed";
   localeMode: "auto" | "fixed";

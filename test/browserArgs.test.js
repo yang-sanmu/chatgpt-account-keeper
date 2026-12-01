@@ -11,16 +11,20 @@ import {
   applyProxyBypass,
   buildInteractiveChromeArgs,
   chromeExecutableCandidates,
+  edgeExecutableCandidates,
   findChromeExecutable,
+  findEdgeExecutable,
   installInteractiveContextClose,
   launchInteractivePersistentContext,
   isMissingChannelError,
+  isMissingEdgeError,
   isMissingCdpSessionError,
   initializeLaunchedContext,
   normalizeHeadlessIdentity,
   normalizeHeadlessUserAgent,
   normalizeChromeLaunchError,
   ChromeNotFoundError,
+  EdgeNotFoundError,
 } from "../src/browser.js";
 
 test("代理直连域名会保留已有规则、去重且不修改原对象", () => {
@@ -591,4 +595,52 @@ test("缺少系统 Chrome 时返回稳定错误且绝不回退 bundled Chromium"
 
   const proxyError = new Error("net::ERR_PROXY_CONNECTION_FAILED");
   assert.equal(normalizeChromeLaunchError(proxyError), proxyError);
+});
+
+test("Microsoft Edge 可执行文件候选路径与缺失错误归一化（绝不回退 Chrome）", async () => {
+  const winCandidates = edgeExecutableCandidates(
+    {
+      "ProgramFiles(x86)": "C:\\Program Files (x86)",
+      ProgramFiles: "C:\\Program Files",
+      LOCALAPPDATA: "C:\\Users\\Alice\\AppData\\Local",
+      PATH: "D:\\Tools",
+    },
+    "win32"
+  );
+  assert.deepEqual(winCandidates, [
+    "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe",
+    "C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe",
+    "C:\\Users\\Alice\\AppData\\Local\\Microsoft\\Edge\\Application\\msedge.exe",
+    "D:\\Tools\\msedge.exe",
+  ]);
+  assert.equal(
+    findEdgeExecutable(winCandidates, (candidate) => candidate.endsWith("D:\\Tools\\msedge.exe")),
+    "D:\\Tools\\msedge.exe"
+  );
+
+  const macCandidates = edgeExecutableCandidates({ HOME: "/Users/alice", PATH: "" }, "darwin");
+  assert.equal(macCandidates[0], "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge");
+
+  const linuxCandidates = edgeExecutableCandidates({ PATH: "" }, "linux");
+  assert.equal(linuxCandidates[0], "/usr/bin/microsoft-edge-stable");
+
+  const edgeEnoent = Object.assign(new Error("spawn msedge ENOENT"), {
+    code: "ENOENT",
+    path: "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe",
+  });
+  assert.equal(isMissingEdgeError(edgeEnoent), true);
+  assert.equal(isMissingChannelError(edgeEnoent), false);
+  const normalized = normalizeChromeLaunchError(edgeEnoent);
+  assert.ok(normalized instanceof EdgeNotFoundError);
+  assert.equal(normalized.code, "EDGE_NOT_FOUND");
+  assert.equal(normalized.retryable, false);
+
+  await assert.rejects(
+    () =>
+      launchInteractivePersistentContext("unused-edge-profile", baseLaunchArgs(false), {
+        browserEngine: "edge",
+        candidates: [],
+      }),
+    (error) => error instanceof EdgeNotFoundError && error.code === "EDGE_NOT_FOUND"
+  );
 });

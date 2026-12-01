@@ -3,7 +3,11 @@ import path from "node:path";
 import { chromium } from "playwright-core";
 import {
   ChromeNotFoundError,
+  EdgeNotFoundError,
+  DEFAULT_BROWSER_ENGINE,
+  resolveBrowserEngine,
   findChromeExecutable,
+  findEdgeExecutable,
   installIdentityBarrierOnEndpoint,
   normalizeChromeLaunchError,
   chromeNotStartedError,
@@ -43,6 +47,7 @@ export class ChromeProcessLauncher {
     this._waitForInteractiveCdp =
       options.waitForInteractiveCdp ?? waitForInteractiveCdp;
     this._findChrome = options.findChromeExecutable ?? findChromeExecutable;
+    this._findEdge = options.findEdgeExecutable ?? findEdgeExecutable;
     this._installBarrier = options.installIdentityBarrier ?? installIdentityBarrierOnEndpoint;
     this._awaitLaunchPermit = options.awaitLaunchPermit ?? null;
   }
@@ -73,6 +78,7 @@ export class ChromeProcessLauncher {
     userDataDir,
     launchArgs,
     headless,
+    browserEngine = DEFAULT_BROWSER_ENGINE,
     accountId,
     headlessIdentity = null,
     manual = false,
@@ -89,8 +95,16 @@ export class ChromeProcessLauncher {
         error.code = "CHROME_BROKER_UNAVAILABLE";
         throw error;
       }
-      executable = this._findChrome();
-      if (!executable) throw new ChromeNotFoundError(new Error("Google Chrome executable not found"));
+      const engine = resolveBrowserEngine(browserEngine);
+      if (headless && engine !== DEFAULT_BROWSER_ENGINE) {
+        throw new Error("后台无头任务仅支持 Google Chrome");
+      }
+      executable = engine === "edge" ? this._findEdge() : this._findChrome();
+      if (!executable) {
+        throw engine === "edge"
+          ? new EdgeNotFoundError(new Error("Microsoft Edge executable not found"))
+          : new ChromeNotFoundError(new Error("Google Chrome executable not found"));
+      }
 
       resolvedUserDataDir = path.resolve(userDataDir);
       if (headless) {

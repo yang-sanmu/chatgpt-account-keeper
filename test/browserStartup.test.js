@@ -506,3 +506,94 @@ test("launcher cancellation during port reservation proves no broker launch occu
   });
   assert.deepEqual(events, []);
 });
+
+test("launcher routes browserEngine=edge to Edge executable, fails closed when missing, and rejects headless Edge", async () => {
+  const launchedExecutables = [];
+  const context = { pages: () => [{ url: () => "about:blank" }] };
+  const okFixture = launcherFixture({
+    broker: {
+      running: true,
+      generationId: "gen-edge",
+      launch: async (_token, executable) => {
+        launchedExecutables.push(executable);
+        return { rootPid: 456, rootStartTime: 222 };
+      },
+    },
+    findChromeExecutable: () => "C:\\Chrome\\chrome.exe",
+    findEdgeExecutable: () => "C:\\Edge\\msedge.exe",
+    reserveLocalDebugPort: async () => 32124,
+    waitForInteractiveCdp: async () => {},
+    connectManualBrowser: async () => ({ contexts: () => [context] }),
+  });
+  await okFixture.launch({
+    headless: false,
+    headlessIdentity: null,
+    browserEngine: "edge",
+    manual: true,
+    environmentMode: "fixed",
+    launchArgs: { locale: "en-US", timezoneId: "America/New_York" },
+  });
+  assert.deepEqual(launchedExecutables, ["C:\\Edge\\msedge.exe"]);
+
+  const missingFixture = launcherFixture({
+    findChromeExecutable: () => "C:\\Chrome\\chrome.exe",
+    findEdgeExecutable: () => null,
+  });
+  await assert.rejects(
+    missingFixture.launch({ headless: false, headlessIdentity: null, browserEngine: "edge" }),
+    (error) => error.code === "EDGE_NOT_FOUND" && error.ownershipCertain === true
+  );
+  assert.deepEqual(missingFixture.events, []);
+
+  const headlessFixture = launcherFixture({
+    findEdgeExecutable: () => "C:\\Edge\\msedge.exe",
+  });
+  await assert.rejects(
+    headlessFixture.launch({ headless: true, browserEngine: "edge" }),
+    (error) => /仅支持 Google Chrome/.test(error.message) && error.ownershipCertain === true
+  );
+  assert.deepEqual(headlessFixture.events, []);
+});
+
+test("temporary window launch forwards browserEngine=edge to configured launcher", async (t) => {
+  const fixtureRoot = path.join(fromRoot(), "tmp");
+  fs.mkdirSync(fixtureRoot, { recursive: true });
+  const profile = fs.mkdtempSync(path.join(fixtureRoot, "keeper-edge-temp-"));
+  const previous = getChromeLauncher();
+  const captured = [];
+  const stop = new Error("stop before real edge");
+  configureChromeLauncher({
+    launch: async (options) => {
+      captured.push(options);
+      throw stop;
+    },
+  });
+  t.after(() => {
+    configureChromeLauncher(previous);
+    assert.equal(path.dirname(profile), fixtureRoot);
+    fs.rmSync(profile, { recursive: true, force: true });
+  });
+
+  await assert.rejects(
+    launchForAccount(
+      { id: "tmp_edge_test", profileDir: path.relative(fromRoot(), profile) },
+      {
+        headless: false,
+        manual: true,
+        runToken: "edge-token",
+        inspectionProxyUrl: "http://127.0.0.1:21000",
+        temporaryWindow: {
+          id: "tmp_edge_test",
+          browserEngine: "edge",
+          locale: "en-US",
+          timezone: "America/Los_Angeles",
+        },
+      }
+    ),
+    (error) => error === stop
+  );
+  assert.equal(captured.length, 1);
+  assert.equal(captured[0].browserEngine, "edge");
+  assert.equal(captured[0].manual, true);
+  assert.equal(captured[0].environmentMode, "fixed");
+});

@@ -809,3 +809,101 @@ it("resets Chrome import homepage after cancel, ignores stale preset response ac
   await user.click(card.getByRole("button", { name: "恢复" }));
   expect(screen.getByRole("dialog")).toHaveTextContent("选择出口节点以恢复窗口");
 });
+
+it("creates an Edge temporary window, displays its badge, locks browserEngine during edits, and preserves it in trash", async () => {
+  const user = userEvent.setup();
+  const submissions: Record<string, unknown>[] = [];
+  tauri.onMethod("temporaryWindows.save", (params) => {
+    submissions.push(params);
+    if (params.id) {
+      const existing = useKeeperStore.getState().temporaryWindows.find((item) => item.id === params.id)!;
+      return { ...existing, ...params };
+    }
+    return {
+      ...windowRecord,
+      ...params,
+      id: "tmp_edge_1",
+      browserEngine: params.browserEngine === "edge" ? "edge" : "chrome",
+      timezone: "Asia/Tokyo",
+      locale: "ja-JP",
+    };
+  });
+  tauri.onMethod("temporaryWindows.remove", () => {
+    const target = useKeeperStore.getState().temporaryWindows.find((item) => item.id === "tmp_edge_1")!;
+    const trashItem: TemporaryWindowTrashItem = {
+      ...target,
+      timezoneMode: target.timezoneMode ?? "auto",
+      localeMode: target.localeMode ?? "auto",
+      linkedAccounts: target.linkedAccounts ?? [],
+      pendingProxyExtensionCheck: false,
+      deletedAt: "2026-12-01T00:00:00Z",
+      proxyExists: true,
+    };
+    useKeeperStore.setState((state) => ({
+      temporaryWindows: state.temporaryWindows.filter((item) => item.id !== "tmp_edge_1"),
+      temporaryWindowsTrash: [trashItem, ...state.temporaryWindowsTrash],
+    }));
+    return makeOperation({ state: "succeeded" });
+  });
+
+  render(<TemporaryWindowsPage />);
+
+  // Existing window defaults to Chrome badge.
+  const chromeCard = within(screen.getByRole("article", { name: "临时窗口 日本窗口" }));
+  expect(chromeCard.getByText("Chrome")).toBeInTheDocument();
+
+  // Create a new Edge window.
+  await user.click(screen.getByRole("button", { name: "新增窗口" }));
+  const engineGroup = screen.getByRole("group", { name: "浏览器内核选择" });
+  expect(within(engineGroup).getByRole("button", { name: "Google Chrome" })).toHaveAttribute("aria-pressed", "true");
+  await user.click(within(engineGroup).getByRole("button", { name: "Microsoft Edge" }));
+  expect(within(engineGroup).getByRole("button", { name: "Microsoft Edge" })).toHaveAttribute("aria-pressed", "true");
+  await user.click(screen.getByLabelText("名称"));
+  await user.paste("GitHub 注册窗口");
+  await user.click(screen.getByRole("combobox", { name: "选择出口节点" }));
+  await user.click(screen.getByRole("option", { name: /日本直连/ }));
+  await user.click(screen.getByRole("button", { name: "保存" }));
+
+  await waitFor(() => expect(submissions).toHaveLength(1));
+  expect(submissions[0]).toEqual({
+    name: "GitHub 注册窗口",
+    note: "",
+    homepage: "",
+    browserEngine: "edge",
+    proxyId: "custom_jp",
+    timezoneMode: "auto",
+    localeMode: "auto",
+  });
+
+  const edgeCard = within(screen.getByRole("article", { name: "临时窗口 GitHub 注册窗口" }));
+  expect(edgeCard.getByText("Edge")).toBeInTheDocument();
+
+  // Search by browser name finds only the Edge window.
+  await user.click(screen.getByLabelText("搜索临时窗口"));
+  await user.paste("edge");
+  expect(screen.getByRole("article", { name: "临时窗口 GitHub 注册窗口" })).toBeInTheDocument();
+  expect(screen.queryByRole("article", { name: "临时窗口 日本窗口" })).not.toBeInTheDocument();
+  await user.click(screen.getByRole("button", { name: "清空搜索" }));
+
+  // Editing locks browserEngine and omits it from save payload.
+  await user.click(edgeCard.getByRole("button", { name: "编辑" }));
+  const editEngineGroup = screen.getByRole("group", { name: "浏览器内核选择" });
+  expect(within(editEngineGroup).getByRole("button", { name: "Google Chrome" })).toBeDisabled();
+  expect(within(editEngineGroup).getByRole("button", { name: "Microsoft Edge" })).toBeDisabled();
+  expect(within(editEngineGroup).getByRole("button", { name: "Microsoft Edge" })).toHaveAttribute("aria-pressed", "true");
+  await user.click(screen.getByLabelText("备注"));
+  await user.paste("仅 Edge 使用");
+  await user.click(screen.getByRole("button", { name: "保存" }));
+
+  await waitFor(() => expect(submissions).toHaveLength(2));
+  expect(submissions[1]?.id).toBe("tmp_edge_1");
+  expect("browserEngine" in (submissions[1] ?? {})).toBe(false);
+
+  // Moving to trash shows the Edge badge on the trash card.
+  await user.click(edgeCard.getByRole("button", { name: "删除" }));
+  expect(screen.getByText(/Microsoft Edge 浏览器数据/)).toBeInTheDocument();
+  await user.click(screen.getByRole("button", { name: "确认移入回收站" }));
+  await user.click(screen.getByRole("button", { name: /回收站/ }));
+  const trashCard = within(screen.getByRole("article", { name: "回收站临时窗口 GitHub 注册窗口" }));
+  expect(trashCard.getByText("Edge")).toBeInTheDocument();
+});

@@ -32,6 +32,13 @@ import * as log from "./logger.js";
  * 下面会从当前实际浏览器读取完整 UA，只替换该产品名，版本始终保持一致。
  */
 const BROWSER_CHANNEL = "chrome";
+export const DEFAULT_BROWSER_ENGINE = "chrome";
+
+export function resolveBrowserEngine(value) {
+  if (value === undefined || value === null || value === "") return DEFAULT_BROWSER_ENGINE;
+  if (value === "chrome" || value === "edge") return value;
+  throw new Error(`不支持的浏览器内核：${String(value)}`);
+}
 const HEADLESS_IDENTITY_CACHE_MS = 5 * 60 * 1000;
 const DEVTOOLS_ENDPOINT_TIMEOUT_MS = 30_000;
 const DEVTOOLS_PROCESS_CHECK_INTERVAL_MS = 1_000;
@@ -190,7 +197,19 @@ export class ChromeNotFoundError extends Error {
   }
 }
 
+export class EdgeNotFoundError extends Error {
+  constructor(cause) {
+    super("未找到可用的 Microsoft Edge。请先安装 Microsoft Edge 后重试。", {
+      cause,
+    });
+    this.name = "EdgeNotFoundError";
+    this.code = "EDGE_NOT_FOUND";
+    this.retryable = false;
+  }
+}
+
 export function normalizeChromeLaunchError(error) {
+  if (isMissingEdgeError(error)) return new EdgeNotFoundError(error);
   return isMissingChannelError(error) ? new ChromeNotFoundError(error) : error;
 }
 
@@ -925,6 +944,89 @@ export function findChromeExecutable(
   return candidates.find((candidate) => exists(candidate)) ?? null;
 }
 
+export function edgeExecutableCandidates(
+  environment = process.env,
+  platform = process.platform
+) {
+  const platformPath = platform === "win32" ? path.win32 : path.posix;
+  const pathDelimiter = platform === "win32" ? ";" : ":";
+  const pathEntries = String(environment.PATH ?? environment.Path ?? "")
+    .split(pathDelimiter)
+    .map((entry) => entry.trim())
+    .filter(Boolean);
+  const unique = (entries) => [...new Set(entries.filter(Boolean))];
+
+  if (platform === "win32") {
+    const programFilesX86 =
+      environment["ProgramFiles(x86)"] ?? environment["PROGRAMFILES(X86)"];
+    const programFiles = environment.ProgramFiles ?? environment.PROGRAMFILES;
+    const localAppData = environment.LOCALAPPDATA;
+    return unique([
+      programFilesX86 &&
+        path.win32.join(
+          programFilesX86,
+          "Microsoft",
+          "Edge",
+          "Application",
+          "msedge.exe"
+        ),
+      programFiles &&
+        path.win32.join(
+          programFiles,
+          "Microsoft",
+          "Edge",
+          "Application",
+          "msedge.exe"
+        ),
+      localAppData &&
+        path.win32.join(
+          localAppData,
+          "Microsoft",
+          "Edge",
+          "Application",
+          "msedge.exe"
+        ),
+      ...pathEntries.map((entry) => platformPath.join(entry, "msedge.exe")),
+    ]);
+  }
+  if (platform === "darwin") {
+    return unique([
+      "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+      environment.HOME &&
+        path.posix.join(
+          environment.HOME,
+          "Applications",
+          "Microsoft Edge.app",
+          "Contents",
+          "MacOS",
+          "Microsoft Edge"
+        ),
+      ...pathEntries.flatMap((entry) => [
+        platformPath.join(entry, "microsoft-edge-stable"),
+        platformPath.join(entry, "microsoft-edge"),
+      ]),
+    ]);
+  }
+  return unique([
+    "/usr/bin/microsoft-edge-stable",
+    "/usr/bin/microsoft-edge",
+    "/usr/local/bin/microsoft-edge-stable",
+    "/usr/local/bin/microsoft-edge",
+    "/opt/microsoft/msedge/msedge",
+    ...pathEntries.flatMap((entry) => [
+      platformPath.join(entry, "microsoft-edge-stable"),
+      platformPath.join(entry, "microsoft-edge"),
+    ]),
+  ]);
+}
+
+export function findEdgeExecutable(
+  candidates = edgeExecutableCandidates(),
+  exists = fsSync.existsSync
+) {
+  return candidates.find((candidate) => exists(candidate)) ?? null;
+}
+
 /**
  * 只把业务确实需要的参数交给交互式 Chrome。这里刻意使用允许列表，防止未来
  * 给 Playwright Headless 新增的反自动化/沙箱参数意外进入付款窗口。
@@ -1078,6 +1180,11 @@ async function stopChromeChild(
     await Promise.race([exited, delay(500)]);
   }
   child.off?.("exit", onExit);
+  if (!childHasExited(child)) {
+    const error = new Error("浏览器子进程退出超时");
+    error.code = "CHILD_EXIT_TIMEOUT";
+    throw error;
+  }
 }
 
 /**
@@ -1085,13 +1192,18 @@ async function stopChromeChild(
  * 生命周期。把同一公开方法收口到 browser.close，保持 login/openPage/退出清理
  * 的既有调用约定不变。
  */
-export function installInteractiveContextClose(context, browser, child) {
+export function installInteractiveContextClose(
+  context,
+  browser,
+  child,
+  { gracefulTimeoutMs = INTERACTIVE_PROCESS_EXIT_TIMEOUT_MS } = {}
+) {
   let closing = null;
   const close = () => {
     if (!closing) {
       closing = Promise.resolve()
         .then(() => browser.close())
-        .finally(() => stopChromeChild(child, { gracefulTimeoutMs: INTERACTIVE_PROCESS_EXIT_TIMEOUT_MS }));
+        .finally(() => stopChromeChild(child, { gracefulTimeoutMs }));
     }
     return closing;
   };
@@ -1145,10 +1257,16 @@ export async function launchInteractivePersistentContext(
   launchArgs,
   dependencies = {}
 ) {
+  const browserEngine = resolveBrowserEngine(dependencies.browserEngine);
   const executable =
-    dependencies.executable ?? findChromeExecutable(dependencies.candidates);
+    dependencies.executable ??
+    (browserEngine === "edge"
+      ? findEdgeExecutable(dependencies.candidates)
+      : findChromeExecutable(dependencies.candidates));
   if (!executable) {
-    throw new ChromeNotFoundError(new Error("Google Chrome executable not found"));
+    throw browserEngine === "edge"
+      ? new EdgeNotFoundError(new Error("Microsoft Edge executable not found"))
+      : new ChromeNotFoundError(new Error("Google Chrome executable not found"));
   }
 
   const port = dependencies.port ?? (await reserveLocalDebugPort());
@@ -1184,7 +1302,9 @@ export async function launchInteractivePersistentContext(
     browser = await connectOverCDP(`http://127.0.0.1:${port}`, { noDefaults: true });
     const context = browser.contexts()[0];
     if (!context) throw new Error("交互式 Chrome 没有默认浏览器上下文");
-    installInteractiveContextClose(context, browser, child);
+    installInteractiveContextClose(context, browser, child, {
+      gracefulTimeoutMs: browserEngine === "edge" ? 10_000 : INTERACTIVE_PROCESS_EXIT_TIMEOUT_MS,
+    });
 
     const pages = context.pages();
     const page =
@@ -1196,10 +1316,14 @@ export async function launchInteractivePersistentContext(
       page,
       launchArgs.timezoneId
     );
-    return { context, page };
+    return {
+      context,
+      page,
+      ...(browserEngine === "edge" ? { isProcessExited: () => childHasExited(child) } : {}),
+    };
   } catch (error) {
     if (browser) await browser.close().catch(() => {});
-    await stopChromeChild(child);
+    await stopChromeChild(child).catch(() => {});
     throw normalizeChromeLaunchError(error);
   }
 }
@@ -1239,6 +1363,18 @@ export function isMissingChannelError(err) {
     /channel ['"]?chrome['"]? is not installed/i.test(msg) ||
     (/executable doesn't exist/i.test(msg) &&
       /(?:Google[\\/ ]Chrome|chrome(?:\.exe)?)/i.test(msg))
+  );
+}
+
+export function isMissingEdgeError(err) {
+  const msg = String(err?.message || err);
+  return (
+    (err?.code === "ENOENT" &&
+      /(?:msedge(?:\.exe)?|microsoft-edge(?:-stable)?|Microsoft Edge)$/i.test(
+        String(err?.path ?? "")
+      )) ||
+    (/executable doesn't exist/i.test(msg) &&
+      /(?:Microsoft[\\/ ]Edge|msedge(?:\.exe)?)/i.test(msg))
   );
 }
 
@@ -1330,6 +1466,12 @@ async function prepareAccountLaunch(account, opts) {
   const independent = temporary || icloud;
   const liveAccount = independent ? account : getAccount(account?.id) ?? account;
   const headless = opts.headless ?? true;
+  const browserEngine = temporary
+    ? resolveBrowserEngine(temporary.browserEngine)
+    : DEFAULT_BROWSER_ENGINE;
+  if (headless && browserEngine !== DEFAULT_BROWSER_ENGINE) {
+    throw new Error("后台无头任务仅支持 Google Chrome");
+  }
   const userDataDir = ensureDir(fromRoot(liveAccount.profileDir));
 
   const launchArgs = baseLaunchArgs(headless);
@@ -1420,17 +1562,19 @@ async function prepareAccountLaunch(account, opts) {
       "启动 Chrome 缺少已登记的 runToken：必须经 BrowserRun 登记后再启动，不能自行创建"
     );
   }
-  return { liveAccount, headless, userDataDir, launchArgs, environment, headlessIdentity, snapshot, independent };
+  return { liveAccount, headless, browserEngine, userDataDir, launchArgs, environment, headlessIdentity, snapshot, independent };
 }
 
 export async function launchForAccount(account, opts = {}) {
   // BrowserRun 已预登记 token，但代理、Profile、环境等准备失败时，broker 根本未
   // 收到 launch。必须撤回该 token，否则 UNKNOWN_TOKEN 会被误判为回收失败并永久隔离。
-  const { liveAccount, headless, userDataDir, launchArgs, environment, headlessIdentity, snapshot, independent } =
+  const { liveAccount, headless, browserEngine, userDataDir, launchArgs, environment, headlessIdentity, snapshot, independent } =
     await prepareAccountLaunch(account, opts).catch(error => { throw chromeNotStartedError(error); });
 
   let context;
-  if (!headless && opts.manual === true) log.info(`账号 ${liveAccount.id} 使用手动浏览控制（不连接 Playwright）`);
+  if (!headless && opts.manual === true) {
+    log.info(`账号 ${liveAccount.id} 使用手动浏览控制（${browserEngine === "edge" ? "Microsoft Edge，" : ""}不连接 Playwright）`);
+  }
   let interactiveLaunch = null;
   const debugPortNotBefore = Date.now();
 
@@ -1445,6 +1589,7 @@ export async function launchForAccount(account, opts = {}) {
       userDataDir,
       launchArgs,
       headless,
+      browserEngine,
       accountId: liveAccount.id,
       headlessIdentity,
       manual: opts.manual === true,
@@ -1476,7 +1621,7 @@ export async function launchForAccount(account, opts = {}) {
       interactiveLaunch = await launchInteractivePersistentContext(
         userDataDir,
         launchArgs,
-        { manual: opts.manual === true }
+        { manual: opts.manual === true, browserEngine }
       );
       context = interactiveLaunch.context;
     }

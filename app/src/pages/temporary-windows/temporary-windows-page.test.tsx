@@ -1,10 +1,10 @@
-import { beforeEach, expect, it } from "vitest";
+import { beforeEach, expect, it, vi } from "vitest";
 import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { tauri, makeBootstrap, makeOperation } from "@/test/harness";
 import { __resetKeeperStoreForTests, useKeeperStore } from "@/store/keeperStore";
 import { TemporaryWindowsPage } from "./temporary-windows-page";
-import type { TemporaryWindowResult } from "@/ipc/generated";
+import type { TemporaryWindowResult, TemporaryWindowTrashItem } from "@/ipc/generated";
 
 const windowRecord: TemporaryWindowResult = { id: "tmp_a", name: "日本窗口", note: "购物测试", homepage: "https://example.com/",
   proxyId: "custom_jp", createdAt: "2026-10-19T00:00:00Z", updatedAt: "2026-10-19T00:00:00Z", timezone: "Asia/Tokyo",
@@ -75,7 +75,7 @@ it("creates a fixed timezone/locale window without running exit detection and di
   await waitFor(() => expect(submitted).toEqual({
     name: "固定美西窗口",
     note: "",
-    homepage: "https://chatgpt.com/",
+    homepage: "",
     proxyId: "custom_jp",
     timezoneMode: "fixed",
     localeMode: "fixed",
@@ -131,7 +131,7 @@ it("supports mixed auto/fixed configuration and validates invalid timezone or lo
   await waitFor(() => expect(submitted).toEqual({
     name: "混合窗口",
     note: "",
-    homepage: "https://chatgpt.com/",
+    homepage: "",
     proxyId: "custom_jp",
     timezoneMode: "auto",
     localeMode: "fixed",
@@ -175,13 +175,16 @@ it("switches an existing window between auto and fixed modes during editing", as
   await waitFor(() => expect(tauri.methodSequence()).toContain("temporaryWindows.detectRegion"));
 });
 
-it("cleans only the selected window after explicit confirmation, keeping its configuration visible", async () => {
+it("cleans only the selected window after explicit checkbox confirmation, keeping its configuration visible", async () => {
   const user = userEvent.setup();
   tauri.onMethod("temporaryWindows.clearData", () => makeOperation({ state: "succeeded" }));
   render(<TemporaryWindowsPage />);
   await user.click(screen.getByRole("button", { name: "清理浏览数据" }));
   expect(tauri.methodSequence()).not.toContain("temporaryWindows.clearData");
   expect(screen.getByRole("alertdialog")).toHaveTextContent("名称、备注、默认主页和出口节点配置将保留");
+  expect(screen.getByRole("button", { name: "确认清理" })).toBeDisabled();
+  await user.click(screen.getByRole("checkbox", { name: /我确认永久清理/ }));
+  expect(screen.getByRole("button", { name: "确认清理" })).toBeEnabled();
   await user.click(screen.getByRole("button", { name: "确认清理" }));
   await waitFor(() => expect(tauri.calls.find(call => call.args?.method === "temporaryWindows.clearData")?.args?.params).toEqual({ id: "tmp_a" }));
   expect(screen.getByRole("heading", { name: "日本窗口" })).toBeInTheDocument();
@@ -197,6 +200,7 @@ it("keeps a cleanup confirmation open when another window finishes probing", asy
   render(<TemporaryWindowsPage />);
   await user.click(within(screen.getByRole("article", { name: "临时窗口 第二窗口" })).getByRole("button", { name: "探测时区" }));
   await user.click(within(screen.getByRole("article", { name: "临时窗口 日本窗口" })).getByRole("button", { name: "清理浏览数据" }));
+  await user.click(screen.getByRole("checkbox", { name: /我确认永久清理/ }));
   await act(async () => tauri.emitAgentEvent("operation.changed", { ...probing, state: "succeeded" }));
   expect(screen.getByRole("alertdialog")).toHaveTextContent("日本窗口");
   expect(screen.getByRole("button", { name: "确认清理" })).toBeEnabled();
@@ -333,6 +337,7 @@ it("supports optional clearing of linked accounts without letting another window
   });
   expect(checkbox).toBeChecked();
 
+  await user.click(screen.getByRole("checkbox", { name: /我确认永久清理/ }));
   await user.click(screen.getByRole("button", { name: "确认清理" }));
   await waitFor(() =>
     expect(tauri.calls.find((call) => call.args?.method === "temporaryWindows.clearData")?.args?.params).toEqual({
@@ -436,7 +441,7 @@ it("imports Chrome profiles through the scan and batch configuration wizard with
           directory: "Default",
           name: "个人主号",
           note: "迁自 Chrome（Default）",
-          homepage: "https://chatgpt.com/",
+          homepage: "",
           proxyId: "custom_jp",
           timezoneMode: "auto",
           localeMode: "auto",
@@ -458,4 +463,349 @@ it("searches notes and prevents opening unavailable nodes while allowing configu
   const card = within(screen.getByRole("article", { name: "临时窗口 日本窗口" }));
   expect(card.getByRole("button", { name: "打开" })).toBeDisabled();
   expect(card.getByRole("button", { name: "编辑" })).toBeEnabled();
+});
+
+it("moves deleted windows to recycle bin, supports restore (including proxy reassignment), single purge, and empty trash with checkbox confirmation", async () => {
+  const user = userEvent.setup();
+  const trashedWithNode: TemporaryWindowTrashItem = {
+    id: "tmp_trash_1",
+    name: "已删保留节点",
+    note: "有旧节点",
+    homepage: "",
+    proxyId: "custom_jp",
+    timezoneMode: "auto",
+    localeMode: "auto",
+    linkedAccounts: [{ site: "Google", accounts: ["keep@gmail.com"] }],
+    pendingProxyExtensionCheck: false,
+    createdAt: "2026-10-19T00:00:00Z",
+    updatedAt: "2026-10-19T00:00:00Z",
+    deletedAt: "2026-11-01T00:00:00Z",
+    timezone: "Asia/Tokyo",
+    locale: "ja-JP",
+    exitIp: null,
+    detectedAt: null,
+    proxyName: "日本直连",
+    proxyExists: true,
+    proxyUnavailable: false,
+  };
+  const trashedMissingNode = {
+    ...trashedWithNode,
+    id: "tmp_trash_2",
+    name: "已删节点丢失",
+    proxyId: "deleted_node",
+    proxyName: "旧美国节点",
+    proxyExists: false,
+    proxyUnavailable: true,
+  };
+  useKeeperStore.setState({
+    temporaryWindows: [
+      { ...windowRecord, linkedAccounts: [{ site: "Google", accounts: ["a@gmail.com"] }] },
+    ],
+    temporaryWindowsTrash: [trashedWithNode, trashedMissingNode],
+  });
+  tauri.onMethod("temporaryWindows.remove", () => makeOperation({ state: "succeeded" }));
+  tauri.onMethod("temporaryWindows.restore", () => makeOperation({ state: "succeeded" }));
+  tauri.onMethod("temporaryWindows.purgeTrash", () => makeOperation({ state: "succeeded" }));
+  tauri.onMethod("temporaryWindows.emptyTrash", () => makeOperation({ state: "succeeded" }));
+
+  render(<TemporaryWindowsPage />);
+
+  // 1. Delete active window opens recycle-bin confirmation showing linked account count.
+  await user.click(screen.getByRole("button", { name: "删除" }));
+  expect(screen.getByRole("alertdialog")).toHaveTextContent("移入回收站");
+  expect(screen.getByRole("alertdialog")).toHaveTextContent("1 个网站 · 1 个账号");
+  await user.click(screen.getByRole("button", { name: "确认移入回收站" }));
+  await waitFor(() =>
+    expect(tauri.calls.find((call) => call.args?.method === "temporaryWindows.remove")?.args?.params).toEqual({
+      id: "tmp_a",
+    })
+  );
+
+  // 2. Switch to recycle bin tab.
+  await user.click(screen.getByRole("button", { name: /回收站/ }));
+  const card1 = within(screen.getByRole("article", { name: "回收站临时窗口 已删保留节点" }));
+  const card2 = within(screen.getByRole("article", { name: "回收站临时窗口 已删节点丢失" }));
+  expect(card1.getByText("新标签页（留空）")).toBeInTheDocument();
+  expect(card2.getByText("恢复时需重选节点")).toBeInTheDocument();
+
+  // 3. Direct restore when original proxy exists.
+  await user.click(card1.getByRole("button", { name: "恢复" }));
+  await waitFor(() =>
+    expect(tauri.calls.find((call) => call.args?.method === "temporaryWindows.restore")?.args?.params).toEqual({
+      id: "tmp_trash_1",
+    })
+  );
+
+  // 4. Restore prompts proxy reassignment when original proxy was deleted.
+  await user.click(card2.getByRole("button", { name: "恢复" }));
+  expect(screen.getByRole("dialog")).toHaveTextContent("选择出口节点以恢复窗口");
+  await user.click(screen.getByRole("button", { name: "确认恢复" }));
+  await waitFor(() =>
+    expect(
+      tauri.calls.filter((call) => call.args?.method === "temporaryWindows.restore")[1]?.args?.params
+    ).toEqual({
+      id: "tmp_trash_2",
+      proxyId: "custom_jp",
+    })
+  );
+
+  // 5. Single purge requires explicit checkbox confirmation.
+  await user.click(card1.getByRole("button", { name: "彻底删除" }));
+  expect(screen.getByRole("button", { name: "永久删除" })).toBeDisabled();
+  await user.click(screen.getByRole("checkbox", { name: /我确认永久删除/ }));
+  expect(screen.getByRole("button", { name: "永久删除" })).toBeEnabled();
+  await user.click(screen.getByRole("button", { name: "永久删除" }));
+  await waitFor(() =>
+    expect(tauri.calls.find((call) => call.args?.method === "temporaryWindows.purgeTrash")?.args?.params).toEqual({
+      id: "tmp_trash_1",
+    })
+  );
+
+  // 6. Empty trash requires explicit checkbox confirmation.
+  await user.click(screen.getByRole("button", { name: "清空回收站" }));
+  expect(screen.getByRole("button", { name: "确认清空" })).toBeDisabled();
+  await user.click(screen.getByRole("checkbox", { name: /我确认永久删除全部/ }));
+  await user.click(screen.getByRole("button", { name: "确认清空" }));
+  await waitFor(() => expect(tauri.methodSequence()).toContain("temporaryWindows.emptyTrash"));
+});
+
+it("supports builtin and custom homepage presets, empty default homepage, and popover linked-account inspection", async () => {
+  const user = userEvent.setup();
+  let customPresets: { id: string; label: string; url: string; createdAt: string }[] = [];
+  tauri.onMethod("temporaryWindows.listHomepagePresets", () => customPresets);
+  tauri.onMethod("temporaryWindows.addHomepagePreset", (params) => {
+    customPresets = [
+      ...customPresets,
+      {
+        id: "hp_1",
+        label: String(params.label || "github.com"),
+        url: String(params.url),
+        createdAt: "2026-11-01T00:00:00Z",
+      },
+    ];
+    return customPresets;
+  });
+  tauri.onMethod("temporaryWindows.removeHomepagePreset", (params) => {
+    customPresets = customPresets.filter((item) => item.id !== params.id);
+    return customPresets;
+  });
+
+  useKeeperStore.setState({
+    temporaryWindows: [
+      {
+        ...windowRecord,
+        id: "tmp_rich",
+        name: "多账号窗口",
+        homepage: "",
+        linkedAccounts: [
+          { site: "Google", accounts: ["alice@gmail.com", "bob@gmail.com"] },
+          { site: "Claude", accounts: ["claude@example.com"] },
+          { site: "GitHub", accounts: ["octocat"] },
+        ],
+      },
+    ],
+  });
+
+  render(<TemporaryWindowsPage />);
+
+  // Active card shows empty homepage label and uniform summary slot that opens Popover on click.
+  const writeText = vi.fn().mockResolvedValue(undefined);
+  Object.defineProperty(navigator, "clipboard", {
+    configurable: true,
+    value: { writeText },
+  });
+  const card = within(screen.getByRole("article", { name: "临时窗口 多账号窗口" }));
+  expect(card.getByText("新标签页（留空）")).toBeInTheDocument();
+  expect(card.getByText("3站·4号")).toBeInTheDocument();
+  expect(card.getByText("+1")).toBeInTheDocument();
+  await user.click(card.getByRole("button", { name: /查看 多账号窗口 的关联账号/ }));
+  expect(screen.getByText("alice@gmail.com")).toBeInTheDocument();
+  expect(screen.getByText("octocat")).toBeInTheDocument();
+  await user.click(screen.getByRole("button", { name: "复制全部" }));
+  expect(writeText).toHaveBeenCalledWith(
+    "Google: alice@gmail.com, bob@gmail.com\nClaude: claude@example.com\nGitHub: octocat"
+  );
+
+  // Create dialog starts with empty homepage, switches between presets, and adds/removes custom preset.
+  await user.click(screen.getByRole("button", { name: "新增窗口" }));
+  const homepageInput = screen.getByLabelText("默认主页");
+  expect(homepageInput).toHaveValue("");
+  await user.click(screen.getByRole("button", { name: "Claude" }));
+  expect(homepageInput).toHaveValue("https://claude.ai/");
+  await user.click(screen.getByRole("button", { name: "Google" }));
+  expect(homepageInput).toHaveValue("https://www.google.com/");
+  await user.click(screen.getByRole("button", { name: "ChatGPT" }));
+  expect(homepageInput).toHaveValue("https://chatgpt.com/");
+  await user.click(screen.getByRole("button", { name: "新标签页（留空）" }));
+  expect(homepageInput).toHaveValue("");
+
+  await user.click(screen.getByRole("button", { name: "添加预设" }));
+  await user.type(screen.getByLabelText("预设名称"), "GitHub");
+  await user.type(screen.getByLabelText("预设网址"), "https://github.com/");
+  await user.click(screen.getByRole("button", { name: "保存预设" }));
+  await waitFor(() => expect(homepageInput).toHaveValue("https://github.com/"));
+  expect(screen.getByRole("button", { name: "GitHub" })).toBeInTheDocument();
+
+  await user.click(screen.getByRole("button", { name: "删除主页预设 GitHub" }));
+  await waitFor(() => expect(screen.queryByRole("button", { name: "GitHub" })).not.toBeInTheDocument());
+});
+
+it("preserves concurrent draft edits, respects manual homepage changes, and never reopens a cancelled dialog when homepage preset save resolves late", async () => {
+  const user = userEvent.setup();
+  let resolvePresetAdd: ((value: unknown) => void) | undefined;
+  tauri.onMethod("temporaryWindows.addHomepagePreset", () => new Promise((resolve) => {
+    resolvePresetAdd = resolve;
+  }));
+
+  render(<TemporaryWindowsPage />);
+
+  // 1. Editing note while addHomepagePreset is in flight must not lose the note.
+  await user.click(screen.getByRole("button", { name: "新增窗口" }));
+  await user.click(screen.getByRole("button", { name: "添加预设" }));
+  await user.click(screen.getByLabelText("预设名称"));
+  await user.paste("Docs");
+  await user.click(screen.getByLabelText("预设网址"));
+  await user.paste("https://docs.example.com/");
+  await user.click(screen.getByRole("button", { name: "保存预设" }));
+  await user.click(screen.getByLabelText("备注"));
+  await user.paste("并行输入的新备注");
+  await act(async () => {
+    resolvePresetAdd?.([
+      { id: "hp_docs", label: "Docs", url: "https://docs.example.com/", createdAt: "2026-11-01T00:00:00Z" },
+    ]);
+  });
+  await waitFor(() => expect(screen.getByLabelText("默认主页")).toHaveValue("https://docs.example.com/"));
+  expect(screen.getByLabelText("备注")).toHaveValue("并行输入的新备注");
+
+  // 2. Switching homepage manually (even toggling away and back to empty) while addHomepagePreset is in flight must not be overwritten on resolve.
+  await user.click(screen.getByRole("button", { name: "新标签页（留空）" }));
+  expect(screen.getByLabelText("默认主页")).toHaveValue("");
+  await user.click(screen.getByRole("button", { name: "添加预设" }));
+  await user.click(screen.getByLabelText("预设名称"));
+  await user.paste("Blog");
+  await user.click(screen.getByLabelText("预设网址"));
+  await user.paste("https://blog.example.com/");
+  await user.click(screen.getByRole("button", { name: "保存预设" }));
+  await user.click(screen.getByRole("button", { name: "Google" }));
+  await user.click(screen.getByRole("button", { name: "新标签页（留空）" }));
+  expect(screen.getByLabelText("默认主页")).toHaveValue("");
+  await act(async () => {
+    resolvePresetAdd?.([
+      { id: "hp_docs", label: "Docs", url: "https://docs.example.com/", createdAt: "2026-11-01T00:00:00Z" },
+      { id: "hp_blog", label: "Blog", url: "https://blog.example.com/", createdAt: "2026-11-01T00:00:00Z" },
+    ]);
+  });
+  expect(screen.getByLabelText("默认主页")).toHaveValue("");
+
+  // 3. Cancelling dialog while addHomepagePreset is in flight must not reopen the dialog.
+  await user.click(screen.getByRole("button", { name: "添加预设" }));
+  await user.click(screen.getByLabelText("预设名称"));
+  await user.paste("News");
+  await user.click(screen.getByLabelText("预设网址"));
+  await user.paste("https://news.example.com/");
+  await user.click(screen.getByRole("button", { name: "保存预设" }));
+  await user.click(screen.getAllByRole("button", { name: "取消" }).at(-1)!);
+  expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  await act(async () => {
+    resolvePresetAdd?.([
+      { id: "hp_docs", label: "Docs", url: "https://docs.example.com/", createdAt: "2026-11-01T00:00:00Z" },
+      { id: "hp_blog", label: "Blog", url: "https://blog.example.com/", createdAt: "2026-11-01T00:00:00Z" },
+      { id: "hp_news", label: "News", url: "https://news.example.com/", createdAt: "2026-11-01T00:00:00Z" },
+    ]);
+  });
+  expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+});
+
+it("resets Chrome import homepage after cancel, ignores stale preset response across reopen, and prompts proxy reassignment when restoring a missing node", async () => {
+  const user = userEvent.setup();
+  let resolveImportPresetAdd: ((value: unknown) => void) | undefined;
+  tauri.onMethod("temporaryWindows.addHomepagePreset", () => new Promise((resolve) => {
+    resolveImportPresetAdd = resolve;
+  }));
+  const missingNode = { ...node, id: "missing_sub_node", name: "已失效订阅节点", enabled: false, missing: true };
+  const trashedWithMissingNode: TemporaryWindowTrashItem = {
+    id: "tmp_trash_missing",
+    name: "订阅节点失效窗口",
+    note: "",
+    homepage: "",
+    proxyId: "missing_sub_node",
+    timezoneMode: "auto",
+    localeMode: "auto",
+    linkedAccounts: [],
+    pendingProxyExtensionCheck: false,
+    createdAt: "2026-10-19T00:00:00Z",
+    updatedAt: "2026-10-19T00:00:00Z",
+    deletedAt: "2026-11-01T00:00:00Z",
+    timezone: null,
+    locale: null,
+    exitIp: null,
+    detectedAt: null,
+    proxyName: "已失效订阅节点",
+    proxyExists: false,
+    proxyUnavailable: true,
+  };
+  useKeeperStore.setState((state) => ({
+    proxies: { ...state.proxies, nodes: [node, missingNode] },
+    temporaryWindowsTrash: [trashedWithMissingNode],
+  }));
+  tauri.onMethod("temporaryWindows.scanChromeProfiles", () =>
+    makeOperation({
+      kind: "temporary-window-scanChromeProfiles",
+      state: "succeeded",
+      result: {
+        userDataDir: "C:\\Users\\Test\\AppData\\Local\\Google\\Chrome\\User Data",
+        exists: true,
+        hasLocalState: true,
+        hasOsCrypt: true,
+        hasDpapiKey: true,
+        hasAppBoundEncryption: false,
+        chromeRunning: false,
+        lockReason: null,
+        availableBytes: 50 * 1024 ** 3,
+        profiles: [
+          {
+            directory: "Default",
+            displayName: "默认",
+            email: null,
+            gaiaName: null,
+            totalBytes: 1024,
+            withoutCacheBytes: 1024,
+            cacheBytes: 0,
+            hasCookies: true,
+            hasSync: false,
+            syncState: "disabled",
+            proxyExtensions: [],
+            alreadyImportedCount: 0,
+          },
+        ],
+      },
+    })
+  );
+
+  render(<TemporaryWindowsPage />);
+
+  await user.click(screen.getByRole("button", { name: "从 Chrome 导入" }));
+  await waitFor(() => expect(screen.getByLabelText("默认主页")).toHaveValue(""));
+  await user.click(screen.getByRole("button", { name: "添加预设" }));
+  await user.click(screen.getByLabelText("预设名称"));
+  await user.paste("Stale");
+  await user.click(screen.getByLabelText("预设网址"));
+  await user.paste("https://stale.example.com/");
+  await user.click(screen.getByRole("button", { name: "保存预设" }));
+  await user.click(screen.getAllByRole("button", { name: "取消" }).at(-1)!);
+  await user.click(screen.getByRole("button", { name: "从 Chrome 导入" }));
+  await waitFor(() => expect(screen.getByLabelText("默认主页")).toHaveValue(""));
+  await act(async () => {
+    resolveImportPresetAdd?.([
+      { id: "hp_stale", label: "Stale", url: "https://stale.example.com/", createdAt: "2026-11-01T00:00:00Z" },
+    ]);
+  });
+  expect(screen.getByLabelText("默认主页")).toHaveValue("");
+  await user.click(screen.getByRole("button", { name: "取消" }));
+
+  await user.click(screen.getByRole("button", { name: /回收站/ }));
+  const card = within(screen.getByRole("article", { name: "回收站临时窗口 订阅节点失效窗口" }));
+  expect(card.getByText("恢复时需重选节点")).toBeInTheDocument();
+  await user.click(card.getByRole("button", { name: "恢复" }));
+  expect(screen.getByRole("dialog")).toHaveTextContent("选择出口节点以恢复窗口");
 });

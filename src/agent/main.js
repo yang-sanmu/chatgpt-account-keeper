@@ -341,6 +341,8 @@ async function main() {
     acquireChrome: (request) => background.acquireInteractiveChrome(request),
     browserRuns: background.browserRuns,
     onChanged: (windows) => agent.services.events.publish("temporaryWindows.changed", windows),
+    onTrashChanged: (items) => agent.services.events.publish("temporaryWindowsTrash.changed", items),
+    onHomepagePresetsChanged: (presets) => agent.services.events.publish("temporaryWindowsHomepagePresets.changed", presets),
   });
   agent.services.runtime.temporaryWindows = temporaryWindows;
   agent.services.runtime.icloud = new IcloudManager({

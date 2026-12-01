@@ -453,6 +453,19 @@ test("1.16 connections omit linkedAccounts and pendingProxyExtensionCheck includ
   const bootOp16 = boot16.operations.find((entry) => entry.id === op.id);
   assert.deepEqual(bootOp16.result, v16Window);
   assert.deepEqual(boot16.temporaryWindows, [v16Window]);
+  assert.equal("temporaryWindowsTrash" in boot16, false);
+  assert.equal("temporaryWindowHomepagePresets" in boot16, false);
+
+  const boot17 = await call(c17, "b17", "system.bootstrap", {});
+  assert.equal("temporaryWindowsTrash" in boot17, false);
+  assert.equal("temporaryWindowHomepagePresets" in boot17, false);
+
+  const c18 = await connect(server.endpoint);
+  t.after(() => c18.socket.destroy());
+  await call(c18, "h18", "system.hello", { protocol: { major: 1, minor: 18 }, clientVersion: "test", capabilities: [] });
+  const boot18 = await call(c18, "b18", "system.bootstrap", {});
+  assert.deepEqual(boot18.temporaryWindowsTrash, []);
+  assert.deepEqual(boot18.temporaryWindowHomepagePresets, []);
 });
 
 test("temporaryWindows.scanChromeProfiles returns Operation immediately without blocking subsequent requests on the same IPC connection", { timeout: 5000 }, async (t) => {

@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 
-export const SCHEMA_VERSION = 18;
+export const SCHEMA_VERSION = 19;
 
 const SCHEMA_V1 = String.raw`
 CREATE TABLE IF NOT EXISTS command_receipts (
@@ -557,6 +557,27 @@ const SCHEMA_V18 = String.raw`
 ALTER TABLE proxy_nodes ADD COLUMN direct_outbound INTEGER NOT NULL DEFAULT 0 CHECK (direct_outbound IN (0, 1));
 `;
 
+// 临时窗口回收站刻意不加 proxy_id 外键约束，避免已进回收站的窗口阻塞代理节点删除或订阅更新；
+// 恢复时再校验或重新选择出口节点。主页自定义预设独立落库，随数据目录持久保存。
+const SCHEMA_V19 = String.raw`
+CREATE TABLE temporary_windows_trash (
+  id TEXT PRIMARY KEY,
+  deleted_at TEXT NOT NULL,
+  proxy_name_snapshot TEXT,
+  config_json TEXT NOT NULL
+);
+CREATE INDEX idx_temporary_windows_trash_deleted ON temporary_windows_trash(deleted_at DESC);
+
+CREATE TABLE temporary_window_homepage_presets (
+  id TEXT PRIMARY KEY,
+  label TEXT NOT NULL,
+  url TEXT NOT NULL,
+  sort_order INTEGER NOT NULL,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX idx_temporary_window_homepage_presets_order ON temporary_window_homepage_presets(sort_order, created_at);
+`;
+
 export const MIGRATIONS = Object.freeze([
   Object.freeze({
     version: 1,
@@ -596,6 +617,7 @@ export const MIGRATIONS = Object.freeze([
   Object.freeze({ version: 16, name: "mail-settings-and-account-credentials", sql: SCHEMA_V16, checksum: createHash("sha256").update(SCHEMA_V16).digest("hex") }),
   Object.freeze({ version: 17, name: "proxy-node-custom-names", sql: SCHEMA_V17, checksum: createHash("sha256").update(SCHEMA_V17).digest("hex") }),
   Object.freeze({ version: 18, name: "proxy-node-direct-outbound", sql: SCHEMA_V18, checksum: createHash("sha256").update(SCHEMA_V18).digest("hex") }),
+  Object.freeze({ version: 19, name: "temporary-windows-trash-and-homepage-presets", sql: SCHEMA_V19, checksum: createHash("sha256").update(SCHEMA_V19).digest("hex") }),
 ]);
 
 export const MIGRATION_LEDGER_SQL = String.raw`

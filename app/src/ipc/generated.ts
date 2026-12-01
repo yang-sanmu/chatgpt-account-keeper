@@ -13,6 +13,16 @@
 export type TemporaryWindowArray = TemporaryWindowResult[];
 /**
  * This interface was referenced by `KeeperIPCV1GeneratedSchema`'s JSON-Schema
+ * via the `definition` "temporaryWindowTrashArray".
+ */
+export type TemporaryWindowTrashArray = TemporaryWindowTrashItem[];
+/**
+ * This interface was referenced by `KeeperIPCV1GeneratedSchema`'s JSON-Schema
+ * via the `definition` "temporaryWindowHomepagePresetArray".
+ */
+export type TemporaryWindowHomepagePresetArray = TemporaryWindowHomepagePreset[];
+/**
+ * This interface was referenced by `KeeperIPCV1GeneratedSchema`'s JSON-Schema
  * via the `definition` "historyEntryArray".
  */
 export type HistoryEntryArray = HistoryEntryResult[];
@@ -84,6 +94,13 @@ export type Method =
   | "temporaryWindows.clearData"
   | "temporaryWindows.scanChromeProfiles"
   | "temporaryWindows.importChromeProfiles"
+  | "temporaryWindows.listTrash"
+  | "temporaryWindows.restore"
+  | "temporaryWindows.purgeTrash"
+  | "temporaryWindows.emptyTrash"
+  | "temporaryWindows.listHomepagePresets"
+  | "temporaryWindows.addHomepagePreset"
+  | "temporaryWindows.removeHomepagePreset"
   | "environments.get"
   | "environments.update"
   | "environments.reset"
@@ -172,6 +189,8 @@ export type Method =
 export type EventName =
   | "icloud.changed"
   | "temporaryWindows.changed"
+  | "temporaryWindowsTrash.changed"
+  | "temporaryWindowsHomepagePresets.changed"
   | "account.changed"
   | "account.removed"
   | "accountStatus.changed"
@@ -264,6 +283,14 @@ export type Event =
       payload: TemporaryWindowArray;
     })
   | (EventBase & {
+      event: "temporaryWindowsTrash.changed";
+      payload: TemporaryWindowTrashArray;
+    })
+  | (EventBase & {
+      event: "temporaryWindowsHomepagePresets.changed";
+      payload: TemporaryWindowHomepagePresetArray;
+    })
+  | (EventBase & {
       event: "operation.changed";
       payload: Operation;
     })
@@ -320,6 +347,12 @@ export interface KeeperIPCV1GeneratedSchema {
   temporaryWindowSaveParams?: TemporaryWindowSaveParams;
   temporaryWindowResult?: TemporaryWindowResult;
   temporaryWindowArray?: TemporaryWindowArray;
+  temporaryWindowTrashItem?: TemporaryWindowTrashItem;
+  temporaryWindowTrashArray?: TemporaryWindowTrashArray;
+  temporaryWindowRestoreParams?: TemporaryWindowRestoreParams;
+  temporaryWindowHomepagePreset?: TemporaryWindowHomepagePreset;
+  temporaryWindowHomepagePresetArray?: TemporaryWindowHomepagePresetArray;
+  temporaryWindowHomepagePresetAddParams?: TemporaryWindowHomepagePresetAddParams;
   networkConfigParams?: NetworkConfigParams;
   networkConfigResult?: NetworkConfigResult;
   environmentUpdateParams?: EnvironmentUpdateParams;
@@ -651,6 +684,60 @@ export interface TemporaryWindowResult {
   proxyUnavailable: boolean;
   state: "closed" | "busy" | "open" | "close_failed";
   openedAt: string | null;
+}
+/**
+ * This interface was referenced by `KeeperIPCV1GeneratedSchema`'s JSON-Schema
+ * via the `definition` "temporaryWindowTrashItem".
+ */
+export interface TemporaryWindowTrashItem {
+  id: string;
+  name: string;
+  note: string;
+  homepage: string;
+  proxyId: string;
+  timezoneMode: "auto" | "fixed";
+  localeMode: "auto" | "fixed";
+  /**
+   * @maxItems 50
+   */
+  linkedAccounts: TemporaryWindowSiteAccounts[];
+  pendingProxyExtensionCheck: boolean;
+  createdAt: string;
+  updatedAt: string;
+  deletedAt: string;
+  timezone: string | null;
+  locale: string | null;
+  exitIp: string | null;
+  detectedAt: string | null;
+  proxyName: string | null;
+  proxyExists: boolean;
+  proxyUnavailable: boolean;
+}
+/**
+ * This interface was referenced by `KeeperIPCV1GeneratedSchema`'s JSON-Schema
+ * via the `definition` "temporaryWindowRestoreParams".
+ */
+export interface TemporaryWindowRestoreParams {
+  id: string;
+  proxyId?: string | null;
+}
+/**
+ * This interface was referenced by `KeeperIPCV1GeneratedSchema`'s JSON-Schema
+ * via the `definition` "temporaryWindowHomepagePreset".
+ */
+export interface TemporaryWindowHomepagePreset {
+  id: string;
+  label: string;
+  url: string;
+  createdAt: string;
+}
+/**
+ * This interface was referenced by `KeeperIPCV1GeneratedSchema`'s JSON-Schema
+ * via the `definition` "temporaryWindowHomepagePresetAddParams".
+ */
+export interface TemporaryWindowHomepagePresetAddParams {
+  label?: string;
+  url: string;
 }
 /**
  * This interface was referenced by `KeeperIPCV1GeneratedSchema`'s JSON-Schema
@@ -1449,6 +1536,8 @@ export interface BootstrapResult {
   };
   openPages: OpenPageMap;
   temporaryWindows?: TemporaryWindowArray;
+  temporaryWindowsTrash?: TemporaryWindowTrashArray;
+  temporaryWindowHomepagePresets?: TemporaryWindowHomepagePresetArray;
   icloud?: IcloudState;
   groups: GroupArray;
   proxies: ProxyStateResult;
@@ -1949,6 +2038,13 @@ export interface IpcMethodContracts {
   "temporaryWindows.detectRegion": { params: IdParams; result: Operation };
   "temporaryWindows.scanChromeProfiles": { params: ChromeProfileScanParams; result: Operation };
   "temporaryWindows.importChromeProfiles": { params: ChromeProfileImportParams; result: Operation };
+  "temporaryWindows.listTrash": { params: Record<string, never>; result: TemporaryWindowTrashArray };
+  "temporaryWindows.restore": { params: TemporaryWindowRestoreParams; result: Operation };
+  "temporaryWindows.purgeTrash": { params: IdParams; result: Operation };
+  "temporaryWindows.emptyTrash": { params: Record<string, never>; result: Operation };
+  "temporaryWindows.listHomepagePresets": { params: Record<string, never>; result: TemporaryWindowHomepagePresetArray };
+  "temporaryWindows.addHomepagePreset": { params: TemporaryWindowHomepagePresetAddParams; result: TemporaryWindowHomepagePresetArray };
+  "temporaryWindows.removeHomepagePreset": { params: IdParams; result: TemporaryWindowHomepagePresetArray };
   "environments.get": { params: AccountIdParams; result: EnvironmentStateResult };
   "environments.update": { params: EnvironmentUpdateParams; result: EnvironmentStateResult };
   "environments.reset": { params: EnvironmentResetParams; result: EnvironmentStateResult };
@@ -2050,6 +2146,9 @@ export const OPERATION_METHODS = [
   "temporaryWindows.detectRegion",
   "temporaryWindows.scanChromeProfiles",
   "temporaryWindows.importChromeProfiles",
+  "temporaryWindows.restore",
+  "temporaryWindows.purgeTrash",
+  "temporaryWindows.emptyTrash",
   "accounts.refreshStatus",
   "accounts.inspect",
   "accounts.relogin",

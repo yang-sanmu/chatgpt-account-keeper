@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import http from "node:http";
@@ -106,7 +107,7 @@ test("open uses the selected node, detected region and homepage; closing preserv
   assert.equal(manager.list()[0].state, "closed");
 });
 
-test("clear data affects only the selected profile and preserves settings; remove deletes both", async t => {
+test("clear data affects only the selected profile and preserves settings; remove moves to recycle bin until purged", async t => {
   const { manager, root, store } = await fixture(t);
   const first = manager.save(config); const second = manager.save({ ...config, name: "另一窗口" });
   const paths = [first, second].map(value => path.join(root, "temporary-windows", value.id));
@@ -119,7 +120,13 @@ test("clear data affects only the selected profile and preserves settings; remov
   assert.deepEqual(store.get(first.id), unchanged);
   await manager.remove(second.id);
   assert.equal(fs.existsSync(paths[1]), false); assert.equal(store.get(second.id), null);
+  assert.equal(fs.readFileSync(path.join(root, "temporary-windows-trash", second.id, "Cookies"), "utf8"), "private");
+  assert.equal(manager.listTrash().length, 1);
+  assert.equal(manager.listTrash()[0].id, second.id);
   assert.ok(store.get(first.id));
+  await manager.purgeTrash(second.id);
+  assert.equal(fs.existsSync(path.join(root, "temporary-windows-trash", second.id)), false);
+  assert.equal(manager.listTrash().length, 0);
 });
 
 test("failed and unavailable probes never launch Chrome and can be retried", async t => {
@@ -241,11 +248,20 @@ test("temporary IPC validates commands, receipts, bootstrap, events and update b
   assert.equal((await services.operations.waitForTerminal(operation.id)).state, "succeeded");
 });
 
-test("homepage validation rejects local files, script URLs and embedded credentials", () => {
+test("homepage validation rejects local files, script URLs and embedded credentials, and allows empty default", () => {
   for (const homepage of ["javascript:alert(1)", "file:///C:/private", "https://user:secret@example.com", "broken"]) {
     assert.throws(() => normalizeTemporaryWindow({ ...config, homepage }), { code: "VALIDATION_FAILED" });
   }
-  assert.equal(normalizeTemporaryWindow({ name: " test ", proxyId: "x" }).homepage, "https://chatgpt.com/");
+  assert.equal(normalizeTemporaryWindow({ name: " test ", proxyId: "x" }).homepage, "");
+  assert.equal(normalizeTemporaryWindow({ name: " test ", proxyId: "x", homepage: "   " }).homepage, "");
+  assert.equal(
+    normalizeTemporaryWindow({ name: " test ", proxyId: "x" }, { homepage: "https://google.com/" }).homepage,
+    "https://google.com/"
+  );
+  assert.equal(
+    normalizeTemporaryWindow({ name: " test ", proxyId: "x", homepage: "" }, { homepage: "https://google.com/" }).homepage,
+    ""
+  );
   assert.throws(() => normalizeTemporaryWindow({ ...config, proxyId: "" }), { code: "VALIDATION_FAILED" });
 });
 
@@ -545,4 +561,236 @@ test("linked accounts normalize, merge duplicate sites, deduplicate accounts, su
     { code: "RESOURCE_BUSY" }
   );
   await liveManager.close(w.id);
+});
+
+test("empty homepage opens chrome://newtab/ and navigation failures never close or fail the temporary window", async t => {
+  let failNextGoto = false;
+  let releasedCount = 0;
+  const { manager, launched, runs, registry } = await fixture(t, {
+    acquireChrome: async request => {
+      const context = new EventEmitter();
+      const run = { browserRunId: randomUUID(), accountId: request.accountId, state: "running" };
+      runs.set(run.browserRunId, run);
+      const value = {
+        request,
+        context,
+        page: {
+          goto: async url => {
+            value.url = url;
+            if (failNextGoto) throw new Error("页面导航失败：net::ERR_CONNECTION_TIMED_OUT");
+          },
+          bringToFront: async () => { value.focused = true; },
+        },
+        release: async () => {
+          releasedCount += 1;
+          context.emit("close");
+          return registry.close(run.browserRunId);
+        },
+      };
+      launched.push(value);
+      return value;
+    },
+  });
+
+  const blank = manager.save({ name: "新标签页窗口", proxyId: "custom_tokyo" });
+  assert.equal(blank.homepage, "");
+  await manager.open(blank.id);
+  assert.equal(launched[0].url, "chrome://newtab/");
+  assert.equal(launched[0].focused, true);
+  assert.equal(manager.list()[0].state, "open");
+  await manager.close(blank.id); await tick();
+  assert.equal(releasedCount, 1);
+
+  const unreachable = manager.save({ name: "不可达网址窗口", proxyId: "custom_tokyo", homepage: "https://unreachable.invalid/" });
+  failNextGoto = true;
+  const result = await manager.open(unreachable.id);
+  assert.deepEqual(result, { ok: true });
+  assert.equal(launched[1].url, "https://unreachable.invalid/");
+  assert.equal(manager.list().find(item => item.id === unreachable.id).state, "open");
+  assert.equal(releasedCount, 1, "navigation failure must not close the opened Chrome window");
+  await manager.close(unreachable.id); await tick();
+});
+
+test("recycle bin preserves data across restarts, does not block proxy deletion, supports proxy reassignment on restore, and empties safely", async t => {
+  const pushedWindows = [];
+  const { root, manager, repository } = await fixture(t, {
+    onChanged: (windows) => pushedWindows.push(windows),
+  });
+  const w1 = manager.save({
+    ...config,
+    name: "重要窗口一",
+    homepage: "",
+    timezoneMode: "fixed",
+    localeMode: "auto",
+    timezone: "Asia/Tokyo",
+    linkedAccounts: [{ site: "Google", accounts: ["keep@gmail.com"] }],
+  });
+  const w2 = manager.save({ ...config, name: "重要窗口二", proxyId: "custom_berlin" });
+  const dir1 = path.join(root, "temporary-windows", w1.id);
+  const dir2 = path.join(root, "temporary-windows", w2.id);
+  fs.mkdirSync(dir1, { recursive: true });
+  fs.writeFileSync(path.join(dir1, "Cookies"), "important-cookie-1");
+  fs.mkdirSync(dir2, { recursive: true });
+  fs.writeFileSync(path.join(dir2, "Cookies"), "important-cookie-2");
+
+  // Moving to recycle bin releases proxy references so the proxy node can be deleted cleanly.
+  await manager.remove(w1.id);
+  assert.deepEqual(manager.proxyIds(), ["custom_berlin"]);
+  repository.replaceProxyNodes([nodes[1]]); // deletes custom_tokyo completely since nothing active references it
+  assert.equal(repository.getProxyState().nodes.some(node => node.id === "custom_tokyo"), false);
+
+  // Trash survives reopening DB.
+  const reopened = await openKeeperRepository({ filePath: path.join(root, "keeper.db") });
+  try {
+    const persistedTrash = new SqliteTemporaryWindowStore(reopened).listTrash();
+    assert.equal(persistedTrash.length, 1);
+    assert.equal(persistedTrash[0].id, w1.id);
+    assert.equal(persistedTrash[0].proxyNameSnapshot, "tokyo");
+  } finally {
+    reopened.close();
+  }
+
+  const [trashed] = manager.listTrash();
+  assert.equal(trashed.proxyExists, false);
+  assert.equal(trashed.proxyName, "tokyo");
+  assert.deepEqual(trashed.linkedAccounts, [{ site: "Google", accounts: ["keep@gmail.com"] }]);
+
+  // Restoring without choosing a replacement proxy fails when original proxy was deleted.
+  await assert.rejects(manager.restore(w1.id), { code: "PROXY_UNAVAILABLE" });
+
+  // Restoring with a replacement proxy succeeds, returns closed state (never stuck busy), and pushes closed snapshot.
+  const restored = await manager.restore(w1.id, { proxyId: "custom_berlin" });
+  assert.equal(restored.id, w1.id);
+  assert.equal(restored.state, "closed");
+  const lastBroadcast = pushedWindows.at(-1);
+  assert.equal(lastBroadcast.find(item => item.id === w1.id)?.state, "closed");
+  assert.equal(restored.proxyId, "custom_berlin");
+  assert.equal(restored.timezone, "Asia/Tokyo");
+  assert.equal(restored.locale, null);
+  assert.deepEqual(restored.linkedAccounts, [{ site: "Google", accounts: ["keep@gmail.com"] }]);
+  assert.equal(fs.readFileSync(path.join(dir1, "Cookies"), "utf8"), "important-cookie-1");
+  assert.equal(manager.listTrash().length, 0);
+
+  // A proxy retained as missing:true (because another active window references it) also requires proxy reassignment on restore.
+  await manager.remove(w2.id);
+  repository.replaceProxyNodes([nodes[0]]); // custom_berlin becomes missing:true because w1 still references it
+  assert.equal(repository.getProxyState().nodes.find(node => node.id === "custom_berlin")?.missing, true);
+  assert.equal(manager.listTrash().find(item => item.id === w2.id)?.proxyExists, false);
+  await assert.rejects(manager.restore(w2.id), { code: "PROXY_UNAVAILABLE" });
+  const restoredW2 = await manager.restore(w2.id, { proxyId: "custom_tokyo" });
+  assert.equal(restoredW2.state, "closed");
+  assert.equal(restoredW2.proxyId, "custom_tokyo");
+
+  // Empty trash permanently purges all trashed items and their profile folders.
+  await manager.remove(w1.id);
+  await manager.remove(w2.id);
+  assert.equal(manager.listTrash().length, 2);
+  const emptied = await manager.emptyTrash();
+  assert.deepEqual(emptied, { ok: true, purgedCount: 2 });
+  assert.equal(manager.listTrash().length, 0);
+  assert.equal(fs.existsSync(path.join(root, "temporary-windows-trash", w1.id)), false);
+  assert.equal(fs.existsSync(path.join(root, "temporary-windows-trash", w2.id)), false);
+});
+
+test("homepage presets validate, deduplicate against builtins, persist across DB reopens, and pass IPC v1.18 contracts", async t => {
+  const { root, manager, repository } = await fixture(t);
+  const adapters = createSqliteRuntimeAdapters(repository);
+  const services = new ApplicationServices({
+    receiptStore: adapters.receiptStore,
+    runtime: { store: adapters.store, temporaryWindows: manager, proxies: { getNodes: () => nodes, status: () => ({ running: false }) } },
+  });
+  t.after(() => services.dispose());
+  manager.onTrashChanged = items => assertOutgoingContract(services.events.publish("temporaryWindowsTrash.changed", items));
+  manager.onHomepagePresetsChanged = presets => assertOutgoingContract(services.events.publish("temporaryWindowsHomepagePresets.changed", presets));
+
+  // Builtin duplicates and invalid URLs rejected.
+  assert.throws(() => manager.addHomepagePreset({ url: "https://chatgpt.com" }), { code: "VALIDATION_FAILED" });
+  assert.throws(() => manager.addHomepagePreset({ url: "https://www.google.com/" }), { code: "VALIDATION_FAILED" });
+  assert.throws(() => manager.addHomepagePreset({ url: "https://claude.ai" }), { code: "VALIDATION_FAILED" });
+  assert.throws(() => manager.addHomepagePreset({ url: "javascript:alert(1)" }), { code: "VALIDATION_FAILED" });
+
+  // Add via IPC with auto-derived label and explicit label.
+  const addReq = { id: "add-1", method: "temporaryWindows.addHomepagePreset", params: { url: "https://github.com" }, commandId: randomUUID() };
+  assertRequestContract(addReq);
+  const afterFirst = await services.execute(addReq);
+  assertMethodResultContract("temporaryWindows.addHomepagePreset", afterFirst);
+  assert.equal(afterFirst.length, 1);
+  assert.equal(afterFirst[0].label, "github.com");
+  assert.equal(afterFirst[0].url, "https://github.com/");
+
+  const afterSecond = await services.execute({
+    id: "add-2",
+    method: "temporaryWindows.addHomepagePreset",
+    params: { label: "Gemini", url: "https://gemini.google.com/" },
+    commandId: randomUUID(),
+  });
+  assert.equal(afterSecond.length, 2);
+  assert.equal(afterSecond[1].label, "Gemini");
+
+  // Duplicate custom URL rejected.
+  assert.throws(() => manager.addHomepagePreset({ label: "GH2", url: "https://GITHUB.COM/" }), { code: "VALIDATION_FAILED" });
+
+  // Persists across DB reopen.
+  const reopened = await openKeeperRepository({ filePath: path.join(root, "keeper.db") });
+  try {
+    assert.equal(new SqliteTemporaryWindowStore(reopened).listHomepagePresets().length, 2);
+  } finally {
+    reopened.close();
+  }
+
+  // Bootstrap includes trash & presets; remove works cleanly.
+  const boot = await services.invoke("system.bootstrap");
+  assert.equal(boot.temporaryWindowHomepagePresets.length, 2);
+  assert.deepEqual(boot.temporaryWindowsTrash, []);
+
+  const afterRemove = await services.execute({
+    id: "rm-1",
+    method: "temporaryWindows.removeHomepagePreset",
+    params: { id: afterFirst[0].id },
+    commandId: randomUUID(),
+  });
+  assertMethodResultContract("temporaryWindows.removeHomepagePreset", afterRemove);
+  assert.equal(afterRemove.length, 1);
+  assert.equal(afterRemove[0].label, "Gemini");
+});
+
+test("failed purgeTrash or emptyTrash marks the trash entry as purging, blocks restore, and still allows retry purge", async t => {
+  const { root, manager } = await fixture(t);
+  const w1 = manager.save({ ...config, name: "清理失败窗口一" });
+  const w2 = manager.save({ ...config, name: "清理失败窗口二" });
+  for (const w of [w1, w2]) {
+    const dir = path.join(root, "temporary-windows", w.id);
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, "Cookies"), "cookie");
+    fs.writeFileSync(path.join(dir, "Preferences"), "{}");
+    await manager.remove(w.id);
+  }
+
+  let failRm = true;
+  const realRm = fsp.rm.bind(fsp);
+  t.mock.method(fsp, "rm", async (target, options) => {
+    if (failRm) {
+      fs.rmSync(path.join(target, "Cookies"), { force: true });
+      const err = new Error("EBUSY: resource busy or locked");
+      err.code = "EBUSY";
+      throw err;
+    }
+    return realRm(target, options);
+  });
+
+  // 1. Single purgeTrash fails midway -> restore must be rejected, retry purgeTrash succeeds after unlock.
+  await assert.rejects(manager.purgeTrash(w1.id), { code: "EBUSY" });
+  await assert.rejects(manager.restore(w1.id), { code: "VALIDATION_FAILED" });
+  failRm = false;
+  await manager.purgeTrash(w1.id);
+  assert.equal(manager.listTrash().some(item => item.id === w1.id), false);
+
+  // 2. emptyTrash fails midway -> restore must be rejected, retry emptyTrash succeeds after unlock.
+  failRm = true;
+  await assert.rejects(manager.emptyTrash(), { code: "EBUSY" });
+  await assert.rejects(manager.restore(w2.id), { code: "VALIDATION_FAILED" });
+  failRm = false;
+  const emptied = await manager.emptyTrash();
+  assert.deepEqual(emptied, { ok: true, purgedCount: 1 });
+  assert.equal(manager.listTrash().length, 0);
 });

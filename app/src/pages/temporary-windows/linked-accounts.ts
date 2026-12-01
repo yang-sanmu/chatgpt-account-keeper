@@ -1,4 +1,9 @@
-import type { TemporaryWindowResult, TemporaryWindowSiteAccounts } from "@/ipc/generated";
+import type { TemporaryWindowSiteAccounts } from "@/ipc/generated";
+
+export interface WindowWithLinkedAccounts {
+  id: string;
+  linkedAccounts?: TemporaryWindowSiteAccounts[];
+}
 
 export const SITE_FILTER_ALL = "__all__";
 export const SITE_FILTER_UNLINKED = "__unlinked__";
@@ -28,7 +33,7 @@ export interface SelectOption {
   searchText?: string;
 }
 
-export function windowLinkedAccounts(window: TemporaryWindowResult): TemporaryWindowSiteAccounts[] {
+export function windowLinkedAccounts(window: { linkedAccounts?: TemporaryWindowSiteAccounts[] }): TemporaryWindowSiteAccounts[] {
   return Array.isArray(window.linkedAccounts) ? window.linkedAccounts : [];
 }
 
@@ -118,7 +123,7 @@ export function buildLinkedAccountsPayload(drafts: readonly LinkedAccountDraftGr
   };
 }
 
-export function collectKnownSiteNames(windows: readonly TemporaryWindowResult[]): string[] {
+export function collectKnownSiteNames(windows: readonly WindowWithLinkedAccounts[]): string[] {
   const seen = new Map<string, string>();
   for (const win of windows) {
     for (const entry of windowLinkedAccounts(win)) {
@@ -143,7 +148,7 @@ export function decodeSiteAccountFilter(
   return { siteKey: body.slice(0, sep), accountKey: body.slice(sep + 1) };
 }
 
-export function collectSiteFilterOptions(windows: readonly TemporaryWindowResult[]): SelectOption[] {
+export function collectSiteFilterOptions(windows: readonly WindowWithLinkedAccounts[]): SelectOption[] {
   const bySite = new Map<string, { label: string; windowIds: Set<string> }>();
   let unlinkedCount = 0;
   for (const win of windows) {
@@ -186,7 +191,7 @@ export function collectSiteFilterOptions(windows: readonly TemporaryWindowResult
 }
 
 export function collectAccountFilterOptions(
-  windows: readonly TemporaryWindowResult[],
+  windows: readonly WindowWithLinkedAccounts[],
   siteFilter: string
 ): SelectOption[] {
   if (siteFilter === SITE_FILTER_UNLINKED) {
@@ -248,7 +253,7 @@ export function collectAccountFilterOptions(
 }
 
 export function matchesLinkedAccountFilters(
-  window: TemporaryWindowResult,
+  window: WindowWithLinkedAccounts,
   siteFilter: string,
   accountFilter: string
 ): boolean {

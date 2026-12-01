@@ -1,7 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import {
-  ChevronDown,
-  ChevronUp,
+  AlertTriangle,
   Copy,
   Download,
   Eraser,
@@ -12,11 +11,11 @@ import {
   Pencil,
   Plus,
   RefreshCw,
+  RotateCcw,
   Search,
   SearchX,
   Square,
   Trash2,
-  Users,
   X,
 } from "lucide-react";
 import { Page, PageHeader, PageBody } from "@/components/layout/page";
@@ -29,6 +28,7 @@ import { Badge, type BadgeProps } from "@/components/ui/badge";
 import { EmptyState } from "@/components/ui/empty-state";
 import { RelativeTime } from "@/components/ui/relative-time";
 import { SearchableSelect } from "@/components/ui/searchable-select";
+import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { proxyNodeLabels, proxyNodeOptions } from "@/lib/proxy-node-labels";
 import { StatusDot, type StatusDotProps } from "@/components/ui/status-dot";
 import {
@@ -49,7 +49,11 @@ import {
   AlertDialogCancel,
 } from "@/components/ui/alert-dialog";
 import { agentCall, newCommandId } from "@/ipc/bridge";
-import type { TemporaryWindowResult, TemporaryWindowSaveParams } from "@/ipc/generated";
+import type {
+  TemporaryWindowResult,
+  TemporaryWindowSaveParams,
+  TemporaryWindowTrashItem,
+} from "@/ipc/generated";
 import { formatDateTime } from "@/lib/format";
 import { notify } from "@/lib/notify";
 import { cn } from "@/lib/utils";
@@ -63,21 +67,35 @@ import {
   collectKnownSiteNames,
   collectSiteFilterOptions,
   decodeSiteAccountFilter,
-  isAccountHighlighted,
-  isSiteHighlighted,
   matchesLinkedAccountFilters,
   toLinkedAccountDrafts,
   windowLinkedAccounts,
   type LinkedAccountDraftGroup,
 } from "./linked-accounts";
 import { LinkedAccountsEditor } from "./linked-accounts-editor";
+import { LinkedAccountsSlot } from "./linked-accounts-slot";
+import { HomepagePresetPicker, isValidOptionalHomepage } from "./homepage-preset-picker";
 import { ChromeImportDialog } from "./chrome-import-dialog";
 
-type WindowAction = "open" | "close" | "detectRegion" | "clearData" | "remove";
-type StatusFilter = "all" | "open" | "closed" | "issue";
+type WindowAction =
+  | "open"
+  | "close"
+  | "detectRegion"
+  | "clearData"
+  | "remove"
+  | "restore"
+  | "purgeTrash";
+type StatusFilter = "all" | "open" | "closed" | "issue" | "trash";
 type RegionMode = "auto" | "fixed";
 
+type ConfirmationState =
+  | { action: "remove"; window: TemporaryWindowResult }
+  | { action: "clearData"; window: TemporaryWindowResult }
+  | { action: "purgeTrash"; trashItem: TemporaryWindowTrashItem }
+  | { action: "emptyTrash" };
+
 interface TemporaryWindowDraft {
+  sessionKey: number;
   id?: string;
   name: string;
   note: string;
@@ -91,6 +109,8 @@ interface TemporaryWindowDraft {
   hadLinkedAccounts: boolean;
   liveEditOnly: boolean;
 }
+
+let draftSessionSeq = 0;
 
 const REGION_PRESETS: readonly { label: string; timezone: string; locale: string }[] = [
   { label: "美西 · en-US", timezone: "America/Los_Angeles", locale: "en-US" },
@@ -137,11 +157,13 @@ function isValidLocaleInput(value: string): boolean {
 }
 
 function createDraft(window?: TemporaryWindowResult): TemporaryWindowDraft {
+  const sessionKey = ++draftSessionSeq;
   if (!window) {
     return {
+      sessionKey,
       name: "",
       note: "",
-      homepage: "https://chatgpt.com/",
+      homepage: "",
       proxyId: "",
       timezoneMode: "auto",
       localeMode: "auto",
@@ -154,6 +176,7 @@ function createDraft(window?: TemporaryWindowResult): TemporaryWindowDraft {
   }
   const linked = windowLinkedAccounts(window);
   return {
+    sessionKey,
     id: window.id,
     name: window.name,
     note: window.note,
@@ -169,7 +192,7 @@ function createDraft(window?: TemporaryWindowResult): TemporaryWindowDraft {
   };
 }
 
-function windowRegionMeta(window: TemporaryWindowResult) {
+function windowRegionMeta(window: { timezoneMode?: RegionMode; localeMode?: RegionMode }) {
   const timezoneMode: RegionMode = window.timezoneMode ?? "auto";
   const localeMode: RegionMode = window.localeMode ?? "auto";
   const fullyFixed = timezoneMode === "fixed" && localeMode === "fixed";
@@ -189,7 +212,9 @@ const ACTION_LABELS: Record<WindowAction, string> = {
   close: "关闭窗口",
   detectRegion: "探测时区",
   clearData: "清理浏览数据",
-  remove: "删除窗口",
+  remove: "移入回收站",
+  restore: "恢复窗口",
+  purgeTrash: "彻底删除",
 };
 
 const STATE_LABELS: Record<TemporaryWindowResult["state"], string> = {
@@ -251,6 +276,8 @@ function formatLatencyBadge(ms: number | null, ok: boolean | null) {
 
 export function TemporaryWindowsPage() {
   const windows = useKeeperStore((state) => state.temporaryWindows);
+  const trashItems = useKeeperStore((state) => state.temporaryWindowsTrash);
+  const homepagePresets = useKeeperStore((state) => state.temporaryWindowHomepagePresets);
   const proxies = useKeeperStore((state) => state.proxies);
   const connection = useKeeperStore((state) => state.connection);
   const draining = useKeeperStore((state) => state.draining);
@@ -261,31 +288,39 @@ export function TemporaryWindowsPage() {
   const [statusFilter, setStatusFilter] = useState<StatusFilter>("all");
   const [siteFilter, setSiteFilter] = useState<string>(SITE_FILTER_ALL);
   const [accountFilter, setAccountFilter] = useState<string>(ACCOUNT_FILTER_ALL);
-  const [expandedCards, setExpandedCards] = useState<Set<string>>(new Set());
   const [loading, setLoading] = useState(false);
   const [loadError, setLoadError] = useState(false);
   const [draft, setDraft] = useState<TemporaryWindowDraft | null>(null);
   const [saving, setSaving] = useState(false);
   const [pending, setPending] = useState<Map<string, WindowAction>>(new Map());
-  const [confirmation, setConfirmation] = useState<{
-    window: TemporaryWindowResult;
-    action: "remove" | "clearData";
-  } | null>(null);
+  const [emptyingTrash, setEmptyingTrash] = useState(false);
+  const [confirmation, setConfirmation] = useState<ConfirmationState | null>(null);
   const [clearLinkedAccounts, setClearLinkedAccounts] = useState(false);
+  const [dangerConfirmed, setDangerConfirmed] = useState(false);
+  const [restoreTarget, setRestoreTarget] = useState<{
+    item: TemporaryWindowTrashItem;
+    proxyId: string;
+  } | null>(null);
   const [chromeImportOpen, setChromeImportOpen] = useState(false);
 
   const disabled = !connection.connected || draining;
+  const isTrashView = statusFilter === "trash";
   const usableNodes = proxies.nodes.filter((node) => node.enabled && !node.missing);
   const nodeLabels = proxyNodeLabels(proxies);
-  const knownSites = useMemo(() => collectKnownSiteNames(windows), [windows]);
-  const siteFilterOptions = useMemo(() => collectSiteFilterOptions(windows), [windows]);
+
+  const filterSource = isTrashView ? trashItems : windows;
+  const knownSites = useMemo(
+    () => collectKnownSiteNames([...windows, ...trashItems]),
+    [windows, trashItems]
+  );
+  const siteFilterOptions = useMemo(() => collectSiteFilterOptions(filterSource), [filterSource]);
   const accountFilterOptions = useMemo(
-    () => collectAccountFilterOptions(windows, siteFilter),
-    [windows, siteFilter]
+    () => collectAccountFilterOptions(filterSource, siteFilter),
+    [filterSource, siteFilter]
   );
   const hasAnyLinkedAccounts = useMemo(
-    () => windows.some((win) => windowLinkedAccounts(win).length > 0),
-    [windows]
+    () => filterSource.some((win) => windowLinkedAccounts(win).length > 0),
+    [filterSource]
   );
 
   useEffect(() => {
@@ -310,6 +345,9 @@ export function TemporaryWindowsPage() {
   const busy = (window: TemporaryWindowResult) =>
     pending.has(window.id) || window.state === "busy" || Boolean(activeOp(window.id));
 
+  const trashBusy = (id: string) =>
+    emptyingTrash || pending.has(id) || Boolean(activeOp(id));
+
   const isProbing = (window: TemporaryWindowResult) =>
     pending.get(window.id) === "detectRegion" ||
     activeOp(window.id)?.kind === "temporary-window-detectRegion";
@@ -327,8 +365,16 @@ export function TemporaryWindowsPage() {
   const refresh = async () => {
     setLoading(true);
     try {
-      const result = await agentCall("temporaryWindows.list", {});
-      useKeeperStore.setState({ temporaryWindows: result });
+      const [listResult, trashResult, presetsResult] = await Promise.all([
+        agentCall("temporaryWindows.list", {}),
+        agentCall("temporaryWindows.listTrash", {}).catch(() => null),
+        agentCall("temporaryWindows.listHomepagePresets", {}).catch(() => null),
+      ]);
+      useKeeperStore.setState((state) => ({
+        temporaryWindows: Array.isArray(listResult) ? listResult : state.temporaryWindows,
+        ...(Array.isArray(trashResult) ? { temporaryWindowsTrash: trashResult } : {}),
+        ...(Array.isArray(presetsResult) ? { temporaryWindowHomepagePresets: presetsResult } : {}),
+      }));
       setLoadError(false);
     } catch (error) {
       setLoadError(true);
@@ -342,8 +388,14 @@ export function TemporaryWindowsPage() {
     if (connection.connected) void refresh();
   }, [connection.connected]);
 
+  const closeConfirmation = () => {
+    setConfirmation(null);
+    setClearLinkedAccounts(false);
+    setDangerConfirmed(false);
+  };
+
   const perform = async (
-    action: WindowAction,
+    action: "open" | "close" | "detectRegion" | "clearData" | "remove",
     window: TemporaryWindowResult,
     options?: { clearLinkedAccounts?: boolean }
   ) => {
@@ -359,10 +411,20 @@ export function TemporaryWindowsPage() {
       } else {
         await runOperation(`temporaryWindows.${action}`, { id: window.id });
       }
-      notify.success(`${ACTION_LABELS[action]}成功`);
+      if (action === "remove") {
+        notify.success("已移入回收站", "配置与浏览器数据已保留，可在「回收站」标签页恢复");
+      } else {
+        notify.success(`${ACTION_LABELS[action]}成功`);
+      }
       setConfirmation((current) => {
-        if (current?.window.id === window.id && current.action === action) {
+        if (
+          current &&
+          (current.action === "remove" || current.action === "clearData") &&
+          current.window.id === window.id &&
+          current.action === action
+        ) {
           setClearLinkedAccounts(false);
+          setDangerConfirmed(false);
           return null;
         }
         return current;
@@ -378,6 +440,107 @@ export function TemporaryWindowsPage() {
     }
   };
 
+  const performRestore = async (item: TemporaryWindowTrashItem, proxyId?: string) => {
+    setPending((current) => new Map(current).set(item.id, "restore"));
+    try {
+      await runOperation(
+        "temporaryWindows.restore",
+        proxyId ? { id: item.id, proxyId } : { id: item.id }
+      );
+      notify.success("临时窗口已恢复", `「${item.name}」已回到窗口列表`);
+      setRestoreTarget((current) => (current?.item.id === item.id ? null : current));
+    } catch (error) {
+      notify.error("恢复窗口失败", error);
+    } finally {
+      setPending((current) => {
+        const next = new Map(current);
+        next.delete(item.id);
+        return next;
+      });
+    }
+  };
+
+  const handleRestoreClick = (item: TemporaryWindowTrashItem) => {
+    const nodeExists = proxies.nodes.some((node) => node.id === item.proxyId && !node.missing);
+    if (nodeExists) {
+      void performRestore(item);
+    } else {
+      setRestoreTarget({
+        item,
+        proxyId: usableNodes[0]?.id ?? "",
+      });
+    }
+  };
+
+  const performPurgeTrash = async (item: TemporaryWindowTrashItem) => {
+    setPending((current) => new Map(current).set(item.id, "purgeTrash"));
+    try {
+      await runOperation("temporaryWindows.purgeTrash", { id: item.id });
+      notify.success("已彻底删除临时窗口", `「${item.name}」及其浏览器数据已永久清除`);
+      setConfirmation((current) => {
+        if (current?.action === "purgeTrash" && current.trashItem.id === item.id) {
+          setDangerConfirmed(false);
+          return null;
+        }
+        return current;
+      });
+    } catch (error) {
+      notify.error("彻底删除失败", error);
+    } finally {
+      setPending((current) => {
+        const next = new Map(current);
+        next.delete(item.id);
+        return next;
+      });
+    }
+  };
+
+  const performEmptyTrash = async () => {
+    setEmptyingTrash(true);
+    try {
+      await runOperation("temporaryWindows.emptyTrash", {});
+      notify.success("已清空回收站");
+      closeConfirmation();
+    } catch (error) {
+      notify.error("清空回收站失败", error);
+    } finally {
+      setEmptyingTrash(false);
+    }
+  };
+
+  const handleAddHomepagePreset = async (input: { label?: string; url: string }) => {
+    try {
+      const updated = await agentCall(
+        "temporaryWindows.addHomepagePreset",
+        input,
+        await newCommandId()
+      );
+      if (Array.isArray(updated)) {
+        useKeeperStore.setState({ temporaryWindowHomepagePresets: updated });
+      }
+      notify.success("已添加主页预设");
+    } catch (error) {
+      notify.error("添加主页预设失败", error);
+      throw error;
+    }
+  };
+
+  const handleRemoveHomepagePreset = async (id: string) => {
+    try {
+      const updated = await agentCall(
+        "temporaryWindows.removeHomepagePreset",
+        { id },
+        await newCommandId()
+      );
+      if (Array.isArray(updated)) {
+        useKeeperStore.setState({ temporaryWindowHomepagePresets: updated });
+      }
+      notify.success("已删除主页预设");
+    } catch (error) {
+      notify.error("删除主页预设失败", error);
+    }
+  };
+
   const linkedAccountsResult = useMemo(
     () =>
       draft
@@ -386,9 +549,11 @@ export function TemporaryWindowsPage() {
     [draft]
   );
 
+  const homepageValid = draft === null || isValidOptionalHomepage(draft.homepage);
+
   const save = async (event: React.FormEvent) => {
     event.preventDefault();
-    if (!draft || saving || linkedAccountsResult.error) return;
+    if (!draft || saving || linkedAccountsResult.error || !homepageValid) return;
     setSaving(true);
     try {
       const includeLinkedAccounts =
@@ -397,7 +562,7 @@ export function TemporaryWindowsPage() {
         ...(draft.id ? { id: draft.id } : {}),
         name: draft.name,
         note: draft.note,
-        homepage: draft.homepage,
+        homepage: draft.homepage.trim(),
         proxyId: draft.proxyId,
         timezoneMode: draft.timezoneMode,
         localeMode: draft.localeMode,
@@ -457,18 +622,9 @@ export function TemporaryWindowsPage() {
 
   const resetAllFilters = () => {
     setQuery("");
-    setStatusFilter("all");
+    if (!isTrashView) setStatusFilter("all");
     setSiteFilter(SITE_FILTER_ALL);
     setAccountFilter(ACCOUNT_FILTER_ALL);
-  };
-
-  const toggleCardExpanded = (windowId: string) => {
-    setExpandedCards((current) => {
-      const next = new Set(current);
-      if (next.has(windowId)) next.delete(windowId);
-      else next.add(windowId);
-      return next;
-    });
   };
 
   const openCount = windows.filter(isWindowOpen).length;
@@ -478,19 +634,49 @@ export function TemporaryWindowsPage() {
   ).length;
 
   const normalizedQuery = query.trim().toLocaleLowerCase();
-  const hasActiveFilter =
-    normalizedQuery.length > 0 ||
-    statusFilter !== "all" ||
-    siteFilter !== SITE_FILTER_ALL ||
-    accountFilter !== ACCOUNT_FILTER_ALL;
+  const hasActiveFilter = isTrashView
+    ? normalizedQuery.length > 0 ||
+      siteFilter !== SITE_FILTER_ALL ||
+      accountFilter !== ACCOUNT_FILTER_ALL
+    : normalizedQuery.length > 0 ||
+      statusFilter !== "all" ||
+      siteFilter !== SITE_FILTER_ALL ||
+      accountFilter !== ACCOUNT_FILTER_ALL;
+
+  const matchesSearchQuery = (item: {
+    name: string;
+    note: string;
+    homepage: string;
+    proxyId: string;
+    proxyName: string | null;
+    timezone: string | null;
+    locale: string | null;
+    exitIp: string | null;
+    linkedAccounts?: TemporaryWindowResult["linkedAccounts"];
+  }) => {
+    if (!normalizedQuery) return true;
+    const nodeName = nodeLabels.get(item.proxyId) ?? item.proxyName ?? "";
+    const linkedSearchText = windowLinkedAccounts(item)
+      .flatMap((entry) => [entry.site, ...entry.accounts])
+      .join(" ");
+    return [
+      item.name,
+      item.note,
+      item.homepage,
+      item.timezone ?? "",
+      item.locale ?? "",
+      item.exitIp ?? "",
+      nodeName,
+      linkedSearchText,
+    ]
+      .join(" ")
+      .toLocaleLowerCase()
+      .includes(normalizedQuery);
+  };
 
   const filtered = windows.filter((window) => {
-    if (statusFilter === "open" && !isWindowOpen(window)) {
-      return false;
-    }
-    if (statusFilter === "closed" && isWindowOpen(window)) {
-      return false;
-    }
+    if (statusFilter === "open" && !isWindowOpen(window)) return false;
+    if (statusFilter === "closed" && isWindowOpen(window)) return false;
     if (
       statusFilter === "issue" &&
       window.state !== "close_failed" &&
@@ -498,30 +684,13 @@ export function TemporaryWindowsPage() {
     ) {
       return false;
     }
-    if (!matchesLinkedAccountFilters(window, siteFilter, accountFilter)) {
-      return false;
-    }
-    if (!normalizedQuery) return true;
-    const nodeName =
-      nodeLabels.get(window.proxyId) ??
-      window.proxyName ??
-      "";
-    const linkedSearchText = windowLinkedAccounts(window)
-      .flatMap((entry) => [entry.site, ...entry.accounts])
-      .join(" ");
-    return [
-      window.name,
-      window.note,
-      window.homepage,
-      window.timezone ?? "",
-      window.locale ?? "",
-      window.exitIp ?? "",
-      nodeName,
-      linkedSearchText,
-    ]
-      .join(" ")
-      .toLocaleLowerCase()
-      .includes(normalizedQuery);
+    if (!matchesLinkedAccountFilters(window, siteFilter, accountFilter)) return false;
+    return matchesSearchQuery(window);
+  });
+
+  const filteredTrash = trashItems.filter((item) => {
+    if (!matchesLinkedAccountFilters(item, siteFilter, accountFilter)) return false;
+    return matchesSearchQuery(item);
   });
 
   const timezoneInvalid =
@@ -543,20 +712,38 @@ export function TemporaryWindowsPage() {
     draft.localeMode === "fixed" &&
     draft.locale.trim().length === 0;
 
-  const filterTabs: { id: StatusFilter; label: string; count: number; dot?: StatusDotProps["status"] }[] = [
+  const filterTabs: {
+    id: StatusFilter;
+    label: string;
+    count: number;
+    dot?: StatusDotProps["status"];
+  }[] = [
     { id: "all", label: "全部", count: windows.length },
     { id: "open", label: "运行中", count: openCount, dot: openCount > 0 ? "ok" : undefined },
     { id: "closed", label: "已关闭", count: closedCount },
     ...(issueCount > 0 || statusFilter === "issue"
       ? [{ id: "issue" as const, label: "异常", count: issueCount, dot: "failed" as const }]
       : []),
+    { id: "trash", label: "回收站", count: trashItems.length },
   ];
+
+  const confirmationBusy = (() => {
+    if (!confirmation) return false;
+    if (confirmation.action === "emptyTrash") return emptyingTrash;
+    if (confirmation.action === "purgeTrash") return pending.has(confirmation.trashItem.id);
+    return pending.has(confirmation.window.id);
+  })();
+
+  const requiresCheckboxConfirm =
+    confirmation?.action === "clearData" ||
+    confirmation?.action === "purgeTrash" ||
+    confirmation?.action === "emptyTrash";
 
   return (
     <Page>
       <PageHeader
         title="临时窗口"
-        description="独立选择出口节点，支持多网站关联账号筛选，按出口 IP 自动推测或固定设置时区与语言。关闭后保留浏览数据。"
+        description="独立选择出口节点，支持多网站关联账号筛选与回收站恢复，按出口 IP 自动推测或固定设置时区与语言。"
         actions={
           <>
             <Button
@@ -658,7 +845,7 @@ export function TemporaryWindowsPage() {
           value={siteFilter}
           onValueChange={handleSiteFilterChange}
           options={siteFilterOptions}
-          disabled={windows.length === 0}
+          disabled={filterSource.length === 0}
           className="h-8 w-40 justify-between px-2.5 text-xs font-normal"
         />
 
@@ -688,9 +875,13 @@ export function TemporaryWindowsPage() {
           <span>可用节点 {usableNodes.length}</span>
           <span className="text-subtle">·</span>
           <span>
-            {hasActiveFilter
-              ? `${filtered.length} / ${windows.length} 个窗口`
-              : `${windows.length} 个窗口`}
+            {isTrashView
+              ? hasActiveFilter
+                ? `${filteredTrash.length} / ${trashItems.length} 个已删除`
+                : `${trashItems.length} 个已删除`
+              : hasActiveFilter
+                ? `${filtered.length} / ${windows.length} 个窗口`
+                : `${windows.length} 个窗口`}
           </span>
         </div>
       </div>
@@ -705,437 +896,584 @@ export function TemporaryWindowsPage() {
           </div>
         )}
 
-        {!loading && filtered.length === 0 && (
-          <EmptyState
-            icon={hasActiveFilter ? <SearchX /> : <PanelsTopLeft />}
-            title={hasActiveFilter ? "没有匹配的临时窗口" : "还没有临时窗口"}
-            description={
-              hasActiveFilter
-                ? "当前搜索、状态或关联账号筛选下没有匹配的窗口，请尝试放宽条件。"
-                : "每个临时窗口拥有独立的浏览器 Profile 与出口节点，可关联多个网站的多个账号，也支持从本机 Chrome 直接迁移。"
-            }
-            action={
-              hasActiveFilter ? (
-                <Button
-                  size="sm"
-                  variant="outline"
-                  onClick={resetAllFilters}
-                >
-                  清除筛选
-                </Button>
-              ) : (
-                <div className="flex items-center gap-2">
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    disabled={disabled}
-                    onClick={() => setChromeImportOpen(true)}
-                  >
-                    <Download className="size-3.5" />
-                    从 Chrome 导入
-                  </Button>
-                  <Button
-                    size="sm"
-                    disabled={disabled}
-                    onClick={() => setDraft(createDraft())}
-                  >
-                    <Plus className="size-3.5" />
-                    创建第一个窗口
-                  </Button>
-                </div>
-              )
-            }
-          />
-        )}
+        {isTrashView ? (
+          <>
+            <div className="mb-4 flex flex-wrap items-center justify-between gap-2 rounded-panel border border-subtle bg-panel px-3.5 py-2.5 text-xs">
+              <p className="text-secondary">
+                回收站中的临时窗口完整保留配置、关联账号与全部 Chrome 浏览器数据，不会自动清理；可随时恢复，或手动彻底删除释放磁盘空间。
+              </p>
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={disabled || trashItems.length === 0 || emptyingTrash}
+                onClick={() => {
+                  setDangerConfirmed(false);
+                  setConfirmation({ action: "emptyTrash" });
+                }}
+                className="h-7 shrink-0 px-2.5 text-xs gap-1.5 text-danger hover:bg-danger hover:text-danger-content"
+              >
+                {emptyingTrash ? (
+                  <Loader2 className="size-3.5 animate-spin" />
+                ) : (
+                  <Trash2 className="size-3.5" />
+                )}
+                清空回收站
+              </Button>
+            </div>
 
-        {filtered.length > 0 && (
-          // 紧凑标签式卡片网格：限制单卡最大宽度 350px，避免在常规窗口下被拉成宽幅横条。
-          <div className="grid grid-cols-[repeat(auto-fill,minmax(min(300px,100%),350px))] items-start justify-start gap-3.5">
-            {filtered.map((window) => {
-              const node = proxies.nodes.find((item) => item.id === window.proxyId);
-              const nodeDisplayName = nodeLabels.get(window.proxyId) ?? `${window.proxyName || "节点已丢失"}（不可用）`;
-              const unavailable = !node || node.missing || !node.enabled;
-              const isBusy = busy(window);
-              const probing = isProbing(window);
-              const isClosed = window.state === "closed";
-              const canLiveEdit = window.state === "open";
-              const statusMeta = getWindowStatusMeta(window, isBusy);
-              const region = windowRegionMeta(window);
-              const linkedAccounts = windowLinkedAccounts(window);
-              const expanded = expandedCards.has(window.id);
-              const totalLinkedAccounts = linkedAccounts.reduce(
-                (sum, group) => sum + group.accounts.length,
-                0
-              );
-              const hasAccountFilterOrQuery =
-                siteFilter !== SITE_FILTER_ALL ||
-                accountFilter !== ACCOUNT_FILTER_ALL ||
-                normalizedQuery.length > 0;
-              const visibleGroups =
-                expanded || hasAccountFilterOrQuery
-                  ? linkedAccounts
-                  : linkedAccounts.slice(0, 2);
-              const hiddenGroupCount = linkedAccounts.length - visibleGroups.length;
-              const hasOverflowAccounts =
-                hiddenGroupCount > 0 ||
-                (!expanded &&
-                  !hasAccountFilterOrQuery &&
-                  linkedAccounts.some((group) => group.accounts.length > 2));
-
-              return (
-                <article
-                  key={window.id}
-                  aria-label={`临时窗口 ${window.name}`}
-                  className={cn(
-                    "flex flex-col rounded-panel border bg-panel shadow-panel transition-colors",
-                    statusMeta.cardBorderClass
-                  )}
-                >
-                  {/* 卡头：紧凑名称 + 精致微标签 */}
-                  <div className="flex items-start justify-between gap-2.5 px-3.5 pt-3 pb-2">
-                    <div className="min-w-0 flex-1">
-                      <h2
-                        className="truncate text-base font-semibold leading-snug text-primary"
-                        title={window.name}
-                      >
-                        {window.name}
-                      </h2>
-                      <p
-                        className="mt-0.5 truncate text-xs text-muted"
-                        title={window.note || undefined}
-                      >
-                        {window.note || "未填写备注"}
-                      </p>
-                    </div>
-                    <Badge
-                      variant={statusMeta.badgeVariant}
-                      className="shrink-0 gap-1.5 px-1.5 py-0.5 text-2xs font-medium leading-none"
+            {!loading && filteredTrash.length === 0 && (
+              <EmptyState
+                icon={hasActiveFilter ? <SearchX /> : <Trash2 />}
+                title={hasActiveFilter ? "回收站中没有匹配的临时窗口" : "回收站为空"}
+                description={
+                  hasActiveFilter
+                    ? "当前搜索或关联账号筛选下没有匹配的回收站记录。"
+                    : "删除的临时窗口会先移入回收站，完整保留配置与 Chrome 浏览器数据，可随时在此恢复。"
+                }
+                action={
+                  hasActiveFilter ? (
+                    <Button size="sm" variant="outline" onClick={resetAllFilters}>
+                      清除筛选
+                    </Button>
+                  ) : (
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      onClick={() => setStatusFilter("all")}
                     >
-                      <StatusDot status={statusMeta.dot} className="size-1.5" />
-                      {statusMeta.label}
-                    </Badge>
-                  </div>
+                      返回全部窗口
+                    </Button>
+                  )
+                }
+              />
+            )}
 
-                  {/* 卡身：节点、主页、关联账号与环境探测面板 */}
-                  <div className="flex flex-col gap-2 px-3.5 pb-2.5 text-xs">
-                    <div className="space-y-1.5">
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="shrink-0 text-muted">出口节点</span>
-                        <div className="flex min-w-0 items-center gap-1.5">
-                          {!unavailable &&
-                            node &&
-                            formatLatencyBadge(node.latencyMs, node.latencyOk)}
-                          <span
-                            className={cn(
-                              "truncate font-medium",
-                              unavailable ? "text-danger" : "text-primary"
-                            )}
-                            title={nodeDisplayName}
+            {filteredTrash.length > 0 && (
+              <div className="grid grid-cols-[repeat(auto-fill,minmax(min(300px,100%),350px))] items-stretch justify-start gap-3.5">
+                {filteredTrash.map((item) => {
+                  const node = proxies.nodes.find((candidate) => candidate.id === item.proxyId);
+                  const nodeExists = Boolean(node && !node.missing);
+                  const nodeUnavailable = !node || node.missing || !node.enabled;
+                  const nodeDisplayName = nodeExists && node
+                    ? nodeLabels.get(item.proxyId) ?? node.name
+                    : `${item.proxyName || node?.name || "原节点"}（已失效）`;
+                  const isItemBusy = trashBusy(item.id);
+                  const region = windowRegionMeta(item);
+                  const linkedAccounts = windowLinkedAccounts(item);
+
+                  return (
+                    <article
+                      key={item.id}
+                      aria-label={`回收站临时窗口 ${item.name}`}
+                      className="flex flex-col rounded-panel border border-subtle bg-panel shadow-panel transition-colors hover:border-line"
+                    >
+                      <div className="flex items-start justify-between gap-2.5 px-3.5 pt-3 pb-2">
+                        <div className="min-w-0 flex-1">
+                          <h2
+                            className="truncate text-base font-semibold leading-snug text-primary"
+                            title={item.name}
                           >
-                            {nodeDisplayName}
-                          </span>
+                            {item.name}
+                          </h2>
+                          <p
+                            className="mt-0.5 truncate text-xs text-muted"
+                            title={item.note || undefined}
+                          >
+                            {item.note || "未填写备注"}
+                          </p>
                         </div>
-                      </div>
-
-                      <div className="flex items-center justify-between gap-3">
-                        <span className="shrink-0 text-muted">默认主页</span>
-                        <span
-                          className="truncate font-mono text-2xs text-secondary"
-                          title={window.homepage}
+                        <Badge
+                          variant="neutral"
+                          className="shrink-0 gap-1 px-1.5 py-0.5 text-2xs font-medium leading-none"
                         >
-                          {window.homepage}
-                        </span>
+                          已删除
+                        </Badge>
                       </div>
-                    </div>
 
-                    {linkedAccounts.length > 0 && (
-                      <div className="rounded-control border border-subtle/70 bg-sunken/40 px-2.5 py-1.5 space-y-1.5">
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="inline-flex items-center gap-1 text-2xs text-muted">
-                            <Users className="size-3" />
-                            关联账号
-                            <span className="tabular">
-                              {linkedAccounts.length} 站 · {totalLinkedAccounts} 号
-                            </span>
-                          </span>
-                          {(hasOverflowAccounts || expanded) && (
-                            <button
-                              type="button"
-                              onClick={() => toggleCardExpanded(window.id)}
-                              className="inline-flex items-center gap-0.5 text-2xs text-accent hover:underline"
-                            >
-                              {expanded ? (
-                                <>
-                                  收起
-                                  <ChevronUp className="size-3" />
-                                </>
-                              ) : (
-                                <>
-                                  展开全部
-                                  <ChevronDown className="size-3" />
-                                </>
+                      <div className="flex flex-1 flex-col gap-2 px-3.5 pb-2.5 text-xs">
+                        <div className="space-y-1.5">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="shrink-0 text-muted">原出口节点</span>
+                            <span
+                              className={cn(
+                                "truncate font-medium",
+                                !nodeExists
+                                  ? "text-warn"
+                                  : nodeUnavailable
+                                    ? "text-danger"
+                                    : "text-primary"
                               )}
-                            </button>
-                          )}
-                        </div>
-                        <div className="space-y-1">
-                          {visibleGroups.map((group) => {
-                            const siteMatched = isSiteHighlighted(
-                              group.site,
-                              siteFilter,
-                              accountFilter,
-                              normalizedQuery
-                            );
-                            const visibleAccounts =
-                              expanded || hasAccountFilterOrQuery
-                                ? group.accounts
-                                : group.accounts.slice(0, 2);
-                            const hiddenAccountCount =
-                              group.accounts.length - visibleAccounts.length;
-                            return (
-                              <div key={group.site} className="flex flex-wrap items-center gap-1">
-                                <span
-                                  className={cn(
-                                    "shrink-0 rounded-sm border px-1.5 py-px text-2xs font-medium leading-tight",
-                                    siteMatched
-                                      ? "border-accent/50 bg-accent-soft text-accent"
-                                      : "border-subtle bg-panel text-secondary"
-                                  )}
-                                >
-                                  {group.site}
-                                </span>
-                                {visibleAccounts.map((account) => {
-                                  const accountMatched = isAccountHighlighted(
-                                    group.site,
-                                    account,
-                                    accountFilter,
-                                    normalizedQuery
-                                  );
-                                  return (
-                                    <button
-                                      key={account}
-                                      type="button"
-                                      onClick={() => void handleCopyText("关联账号", account)}
-                                      title={`${group.site}: ${account} (点击复制)`}
-                                      className={cn(
-                                        "max-w-[190px] truncate rounded-chip border px-1.5 py-px font-mono text-2xs transition-colors",
-                                        accountMatched
-                                          ? "border-accent bg-accent-soft text-accent font-medium"
-                                          : "border-subtle/80 bg-panel/80 text-primary hover:border-accent/40 hover:text-accent"
-                                      )}
-                                    >
-                                      {account}
-                                    </button>
-                                  );
-                                })}
-                                {hiddenAccountCount > 0 && (
-                                  <button
-                                    type="button"
-                                    onClick={() => toggleCardExpanded(window.id)}
-                                    className="rounded-chip border border-subtle bg-panel px-1.5 py-px text-2xs text-muted hover:text-primary"
-                                  >
-                                    +{hiddenAccountCount}
-                                  </button>
-                                )}
-                              </div>
-                            );
-                          })}
-                          {hiddenGroupCount > 0 && (
-                            <button
-                              type="button"
-                              onClick={() => toggleCardExpanded(window.id)}
-                              className="text-2xs text-muted hover:text-accent"
+                              title={nodeDisplayName}
                             >
-                              还有 {hiddenGroupCount} 个网站…
-                            </button>
-                          )}
-                        </div>
-                      </div>
-                    )}
-
-                    {window.pendingProxyExtensionCheck && (
-                      <div className="rounded-control border border-warn/50 bg-warn-soft/40 px-2.5 py-1.5 text-2xs text-warn">
-                        检测到代理扩展：停用代理扩展前打开将仅进入 chrome://extensions，停用并关闭窗口后再访问主页。
-                      </div>
-                    )}
-
-                    {/* 凹陷环境快照区 */}
-                    <div className="rounded-control border border-subtle/70 bg-sunken/70 px-2.5 py-2 space-y-1">
-                      <div className="flex items-center justify-between gap-2">
-                        <div className="flex shrink-0 items-center gap-1.5">
-                          <span className="text-2xs text-muted">时区环境</span>
-                          <span
-                            className={cn(
-                              "rounded-sm border px-1 py-px text-2xs leading-none",
-                              region.fullyAuto
-                                ? "border-subtle bg-panel text-muted"
-                                : "border-accent/30 bg-accent-soft text-accent"
-                            )}
-                          >
-                            {region.modeLabel}
-                          </span>
-                        </div>
-                        <div className="flex min-w-0 items-center gap-1.5">
-                          <span className="truncate font-mono text-2xs text-primary">
-                            {window.timezone || (region.timezoneMode === "auto" ? "待探测" : "未设置")}
-                          </span>
-                          {window.locale && (
-                            <span className="shrink-0 rounded-sm bg-panel px-1 py-px font-mono text-2xs text-muted border border-subtle">
-                              {window.locale}
+                              {nodeDisplayName}
                             </span>
-                          )}
+                          </div>
+
+                          <div className="flex items-center justify-between gap-3">
+                            <span className="shrink-0 text-muted">默认主页</span>
+                            {item.homepage ? (
+                              <span
+                                className="truncate font-mono text-2xs text-secondary"
+                                title={item.homepage}
+                              >
+                                {item.homepage}
+                              </span>
+                            ) : (
+                              <span className="truncate text-2xs text-muted">新标签页（留空）</span>
+                            )}
+                          </div>
+                        </div>
+
+                        <LinkedAccountsSlot
+                          windowName={item.name}
+                          linkedAccounts={linkedAccounts}
+                          siteFilter={siteFilter}
+                          accountFilter={accountFilter}
+                          normalizedQuery={normalizedQuery}
+                          canEdit={false}
+                          onCopyAccount={(account) => void handleCopyText("关联账号", account)}
+                          onCopyAllAccounts={(text) => void handleCopyText("全部关联账号", text)}
+                        />
+
+                        <div className="rounded-control border border-subtle/70 bg-sunken/70 px-2.5 py-2 space-y-1">
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="flex shrink-0 items-center gap-1.5">
+                              <span className="text-2xs text-muted">时区环境</span>
+                              <span
+                                className={cn(
+                                  "rounded-sm border px-1 py-px text-2xs leading-none",
+                                  region.fullyAuto
+                                    ? "border-subtle bg-panel text-muted"
+                                    : "border-accent/30 bg-accent-soft text-accent"
+                                )}
+                              >
+                                {region.modeLabel}
+                              </span>
+                            </div>
+                            <div className="flex min-w-0 items-center gap-1.5">
+                              <span className="truncate font-mono text-2xs text-primary">
+                                {item.timezone || (region.timezoneMode === "auto" ? "待探测" : "未设置")}
+                              </span>
+                              {item.locale && (
+                                <span className="shrink-0 rounded-sm bg-panel px-1 py-px font-mono text-2xs text-muted border border-subtle">
+                                  {item.locale}
+                                </span>
+                              )}
+                            </div>
+                          </div>
+
+                          <div className="flex items-center justify-between gap-2 border-t border-subtle/60 pt-1 text-2xs text-muted">
+                            <span
+                              className="truncate"
+                              title={`移入回收站时间：${formatDateTime(item.deletedAt, { seconds: true })}`}
+                            >
+                              删除于 <RelativeTime value={item.deletedAt} />
+                            </span>
+                            {!nodeExists && (
+                              <span className="shrink-0 text-warn">恢复时需重选节点</span>
+                            )}
+                          </div>
                         </div>
                       </div>
 
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="shrink-0 text-2xs text-muted">出口 IP</span>
-                        {window.exitIp ? (
-                          <button
-                            type="button"
-                            onClick={() => void handleCopyText("出口 IP", window.exitIp!)}
-                            title={`${window.exitIp} (点击复制)`}
-                            className="group inline-flex items-center gap-1 font-mono text-2xs tabular text-secondary hover:text-accent transition-colors"
-                          >
-                            <span>{window.exitIp}</span>
-                            <Copy className="size-2.5 opacity-0 transition-opacity group-hover:opacity-70" />
-                          </button>
-                        ) : (
-                          <span className="font-mono text-2xs text-muted">—</span>
-                        )}
-                      </div>
-
-                      <div className="flex items-center justify-between gap-2 border-t border-subtle/60 pt-1 text-2xs text-muted">
-                        <span
-                          className="truncate"
-                          title={
-                            !region.fullyFixed && window.detectedAt
-                              ? `上次探测：${formatDateTime(window.detectedAt, { seconds: true })}`
-                              : undefined
-                          }
+                      <div className="mt-auto flex items-center justify-between gap-1.5 border-t border-subtle bg-sunken/40 px-2.5 py-1.5">
+                        <Button
+                          size="sm"
+                          className="h-7 px-2.5 text-xs gap-1.5"
+                          disabled={disabled || isItemBusy}
+                          onClick={() => handleRestoreClick(item)}
                         >
-                          {region.fullyFixed ? (
-                            "固定时区与语言，打开时不探测"
-                          ) : window.detectedAt ? (
-                            <>
-                              探测于 <RelativeTime value={window.detectedAt} />
-                            </>
-                          ) : region.fullyAuto ? (
-                            "保存及打开时自动探测"
-                          ) : region.timezoneMode === "auto" ? (
-                            "保存及打开时探测时区"
+                          {pending.get(item.id) === "restore" ? (
+                            <Loader2 className="size-3.5 animate-spin" />
                           ) : (
-                            "保存及打开时探测语言"
+                            <RotateCcw className="size-3.5" />
                           )}
-                        </span>
-                        {!isClosed && (
-                          <span
-                            className="shrink-0 text-warn"
-                            title={
-                              canLiveEdit
-                                ? "运行中可编辑名称、备注与关联账号；修改节点、环境、清理或删除需先关闭窗口"
-                                : "关闭窗口后可编辑、清理浏览数据或删除"
-                            }
-                          >
-                            {canLiveEdit ? "可改关联账号" : "关闭后可改配"}
-                          </span>
-                        )}
+                          恢复
+                        </Button>
+
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          className="h-7 px-2 text-xs gap-1 text-danger hover:bg-danger hover:text-danger-content"
+                          disabled={disabled || isItemBusy}
+                          onClick={() => {
+                            setDangerConfirmed(false);
+                            setConfirmation({ action: "purgeTrash", trashItem: item });
+                          }}
+                        >
+                          {pending.get(item.id) === "purgeTrash" ? (
+                            <Loader2 className="size-3.5 animate-spin" />
+                          ) : (
+                            <Trash2 className="size-3.5" />
+                          )}
+                          彻底删除
+                        </Button>
                       </div>
-                    </div>
-                  </div>
-
-                  {/* 卡底操作栏：左侧主操作，右侧紧凑图标工具条 */}
-                  <div className="mt-auto flex items-center justify-between gap-1.5 border-t border-subtle bg-sunken/40 px-2.5 py-1.5">
-                    {isClosed ? (
+                    </article>
+                  );
+                })}
+              </div>
+            )}
+          </>
+        ) : (
+          <>
+            {!loading && filtered.length === 0 && (
+              <EmptyState
+                icon={hasActiveFilter ? <SearchX /> : <PanelsTopLeft />}
+                title={hasActiveFilter ? "没有匹配的临时窗口" : "还没有临时窗口"}
+                description={
+                  hasActiveFilter
+                    ? "当前搜索、状态或关联账号筛选下没有匹配的窗口，请尝试放宽条件。"
+                    : "每个临时窗口拥有独立的浏览器 Profile 与出口节点，可关联多个网站的多个账号，也支持从本机 Chrome 直接迁移。"
+                }
+                action={
+                  hasActiveFilter ? (
+                    <Button size="sm" variant="outline" onClick={resetAllFilters}>
+                      清除筛选
+                    </Button>
+                  ) : (
+                    <div className="flex items-center gap-2">
                       <Button
                         size="sm"
-                        className="h-7 px-2.5 text-xs gap-1.5"
-                        disabled={disabled || isBusy || unavailable}
-                        onClick={() => void perform("open", window)}
+                        variant="outline"
+                        disabled={disabled}
+                        onClick={() => setChromeImportOpen(true)}
                       >
-                        {isBusy && !probing ? (
-                          <Loader2 className="size-3.5 animate-spin" />
-                        ) : (
-                          <ExternalLink className="size-3.5" />
-                        )}
-                        打开
+                        <Download className="size-3.5" />
+                        从 Chrome 导入
                       </Button>
-                    ) : (
                       <Button
                         size="sm"
-                        variant={window.state === "close_failed" ? "danger" : "outline"}
-                        className="h-7 px-2.5 text-xs gap-1.5"
-                        disabled={!connection.connected || isBusy}
-                        onClick={() => void perform("close", window)}
+                        disabled={disabled}
+                        onClick={() => setDraft(createDraft())}
                       >
-                        {isBusy ? (
-                          <Loader2 className="size-3.5 animate-spin" />
-                        ) : (
-                          <Square className="size-3" />
-                        )}
-                        {window.state === "close_failed" ? "重试关闭" : "关闭"}
-                      </Button>
-                    )}
-
-                    <div className="flex items-center gap-0.5">
-                      <Button
-                        size="icon-sm"
-                        variant="ghost"
-                        className="size-7"
-                        aria-label="探测时区"
-                        title={region.fullyFixed ? "当前已固定时区与语言，无需探测" : "探测时区与语言"}
-                        disabled={disabled || isBusy || !isClosed || unavailable || region.fullyFixed}
-                        onClick={() => void perform("detectRegion", window)}
-                      >
-                        <Globe className={cn("size-3.5", probing && "animate-spin text-accent")} />
-                      </Button>
-
-                      <Button
-                        size="icon-sm"
-                        variant="ghost"
-                        className="size-7"
-                        aria-label="编辑"
-                        title={canLiveEdit ? "编辑名称、备注与关联账号（运行中）" : "编辑配置"}
-                        disabled={disabled || isBusy || (!isClosed && !canLiveEdit)}
-                        onClick={() => setDraft(createDraft(window))}
-                      >
-                        <Pencil className="size-3.5" />
-                      </Button>
-
-                      <Button
-                        size="icon-sm"
-                        variant="ghost"
-                        className="size-7"
-                        aria-label="清理浏览数据"
-                        title="清理浏览数据"
-                        disabled={disabled || isBusy || !isClosed}
-                        onClick={() => {
-                          setClearLinkedAccounts(false);
-                          setConfirmation({ window, action: "clearData" });
-                        }}
-                      >
-                        <Eraser className="size-3.5" />
-                      </Button>
-
-                      <Button
-                        size="icon-sm"
-                        variant="ghost"
-                        className="size-7 text-danger hover:bg-danger hover:text-danger-content"
-                        aria-label="删除"
-                        title="删除窗口"
-                        disabled={disabled || isBusy || !isClosed}
-                        onClick={() => setConfirmation({ window, action: "remove" })}
-                      >
-                        <Trash2 className="size-3.5" />
+                        <Plus className="size-3.5" />
+                        创建第一个窗口
                       </Button>
                     </div>
-                  </div>
-                </article>
-              );
-            })}
-          </div>
+                  )
+                }
+              />
+            )}
+
+            {filtered.length > 0 && (
+              // 等高卡片网格（items-stretch）：配合固定单行关联账号槽位，保证全页所有卡片高度一致。
+              <div className="grid grid-cols-[repeat(auto-fill,minmax(min(300px,100%),350px))] items-stretch justify-start gap-3.5">
+                {filtered.map((window) => {
+                  const node = proxies.nodes.find((item) => item.id === window.proxyId);
+                  const nodeDisplayName =
+                    nodeLabels.get(window.proxyId) ??
+                    `${window.proxyName || "节点已丢失"}（不可用）`;
+                  const unavailable = !node || node.missing || !node.enabled;
+                  const isBusy = busy(window);
+                  const probing = isProbing(window);
+                  const isClosed = window.state === "closed";
+                  const canLiveEdit = window.state === "open";
+                  const canEdit = !disabled && !isBusy && (isClosed || canLiveEdit);
+                  const statusMeta = getWindowStatusMeta(window, isBusy);
+                  const region = windowRegionMeta(window);
+                  const linkedAccounts = windowLinkedAccounts(window);
+
+                  return (
+                    <article
+                      key={window.id}
+                      aria-label={`临时窗口 ${window.name}`}
+                      className={cn(
+                        "flex flex-col rounded-panel border bg-panel shadow-panel transition-colors",
+                        statusMeta.cardBorderClass
+                      )}
+                    >
+                      {/* 卡头：紧凑名称 + 代理扩展提醒图标 + 状态微标签 */}
+                      <div className="flex items-start justify-between gap-2 px-3.5 pt-3 pb-2">
+                        <div className="min-w-0 flex-1">
+                          <h2
+                            className="truncate text-base font-semibold leading-snug text-primary"
+                            title={window.name}
+                          >
+                            {window.name}
+                          </h2>
+                          <p
+                            className="mt-0.5 truncate text-xs text-muted"
+                            title={window.note || undefined}
+                          >
+                            {window.note || "未填写备注"}
+                          </p>
+                        </div>
+                        <div className="flex shrink-0 items-center gap-1">
+                          {window.pendingProxyExtensionCheck && (
+                            <TooltipProvider>
+                              <Tooltip>
+                                <TooltipTrigger asChild>
+                                  <span
+                                    role="img"
+                                    aria-label="检测到代理扩展，首次打开将仅进入 chrome://extensions"
+                                    title="检测到代理扩展：停用代理扩展前打开将仅进入 chrome://extensions，停用并关闭窗口后再访问主页。"
+                                    className="inline-flex size-5 items-center justify-center rounded-chip border border-warn/50 bg-warn-soft/60 text-warn"
+                                  >
+                                    <AlertTriangle className="size-3" />
+                                  </span>
+                                </TooltipTrigger>
+                                <TooltipContent className="max-w-xs text-xs leading-relaxed">
+                                  检测到代理扩展：停用代理扩展前打开将仅进入 chrome://extensions，停用并关闭窗口后再访问主页。
+                                </TooltipContent>
+                              </Tooltip>
+                            </TooltipProvider>
+                          )}
+                          <Badge
+                            variant={statusMeta.badgeVariant}
+                            className="shrink-0 gap-1.5 px-1.5 py-0.5 text-2xs font-medium leading-none"
+                          >
+                            <StatusDot status={statusMeta.dot} className="size-1.5" />
+                            {statusMeta.label}
+                          </Badge>
+                        </div>
+                      </div>
+
+                      {/* 卡身：节点、主页、定高关联账号槽与环境快照面板 */}
+                      <div className="flex flex-1 flex-col gap-2 px-3.5 pb-2.5 text-xs">
+                        <div className="space-y-1.5">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="shrink-0 text-muted">出口节点</span>
+                            <div className="flex min-w-0 items-center gap-1.5">
+                              {!unavailable &&
+                                node &&
+                                formatLatencyBadge(node.latencyMs, node.latencyOk)}
+                              <span
+                                className={cn(
+                                  "truncate font-medium",
+                                  unavailable ? "text-danger" : "text-primary"
+                                )}
+                                title={nodeDisplayName}
+                              >
+                                {nodeDisplayName}
+                              </span>
+                            </div>
+                          </div>
+
+                          <div className="flex items-center justify-between gap-3">
+                            <span className="shrink-0 text-muted">默认主页</span>
+                            {window.homepage ? (
+                              <span
+                                className="truncate font-mono text-2xs text-secondary"
+                                title={window.homepage}
+                              >
+                                {window.homepage}
+                              </span>
+                            ) : (
+                              <span className="truncate text-2xs text-muted">
+                                新标签页（留空）
+                              </span>
+                            )}
+                          </div>
+                        </div>
+
+                        <LinkedAccountsSlot
+                          windowName={window.name}
+                          linkedAccounts={linkedAccounts}
+                          siteFilter={siteFilter}
+                          accountFilter={accountFilter}
+                          normalizedQuery={normalizedQuery}
+                          canEdit={canEdit}
+                          onEdit={() => setDraft(createDraft(window))}
+                          onCopyAccount={(account) => void handleCopyText("关联账号", account)}
+                          onCopyAllAccounts={(text) => void handleCopyText("全部关联账号", text)}
+                        />
+
+                        {/* 凹陷环境快照区 */}
+                        <div className="rounded-control border border-subtle/70 bg-sunken/70 px-2.5 py-2 space-y-1">
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="flex shrink-0 items-center gap-1.5">
+                              <span className="text-2xs text-muted">时区环境</span>
+                              <span
+                                className={cn(
+                                  "rounded-sm border px-1 py-px text-2xs leading-none",
+                                  region.fullyAuto
+                                    ? "border-subtle bg-panel text-muted"
+                                    : "border-accent/30 bg-accent-soft text-accent"
+                                )}
+                              >
+                                {region.modeLabel}
+                              </span>
+                            </div>
+                            <div className="flex min-w-0 items-center gap-1.5">
+                              <span className="truncate font-mono text-2xs text-primary">
+                                {window.timezone ||
+                                  (region.timezoneMode === "auto" ? "待探测" : "未设置")}
+                              </span>
+                              {window.locale && (
+                                <span className="shrink-0 rounded-sm bg-panel px-1 py-px font-mono text-2xs text-muted border border-subtle">
+                                  {window.locale}
+                                </span>
+                              )}
+                            </div>
+                          </div>
+
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="shrink-0 text-2xs text-muted">出口 IP</span>
+                            {window.exitIp ? (
+                              <button
+                                type="button"
+                                onClick={() => void handleCopyText("出口 IP", window.exitIp!)}
+                                title={`${window.exitIp} (点击复制)`}
+                                className="group inline-flex items-center gap-1 font-mono text-2xs tabular text-secondary hover:text-accent transition-colors"
+                              >
+                                <span>{window.exitIp}</span>
+                                <Copy className="size-2.5 opacity-0 transition-opacity group-hover:opacity-70" />
+                              </button>
+                            ) : (
+                              <span className="font-mono text-2xs text-muted">—</span>
+                            )}
+                          </div>
+
+                          <div className="flex items-center justify-between gap-2 border-t border-subtle/60 pt-1 text-2xs text-muted">
+                            <span
+                              className="truncate"
+                              title={
+                                !region.fullyFixed && window.detectedAt
+                                  ? `上次探测：${formatDateTime(window.detectedAt, { seconds: true })}`
+                                  : undefined
+                              }
+                            >
+                              {region.fullyFixed ? (
+                                "固定时区与语言，打开时不探测"
+                              ) : window.detectedAt ? (
+                                <>
+                                  探测于 <RelativeTime value={window.detectedAt} />
+                                </>
+                              ) : region.fullyAuto ? (
+                                "保存及打开时自动探测"
+                              ) : region.timezoneMode === "auto" ? (
+                                "保存及打开时探测时区"
+                              ) : (
+                                "保存及打开时探测语言"
+                              )}
+                            </span>
+                            {!isClosed && (
+                              <span
+                                className="shrink-0 text-warn"
+                                title={
+                                  canLiveEdit
+                                    ? "运行中可编辑名称、备注与关联账号；修改节点、环境、清理或删除需先关闭窗口"
+                                    : "关闭窗口后可编辑、清理浏览数据或删除"
+                                }
+                              >
+                                {canLiveEdit ? "可改关联账号" : "关闭后可改配"}
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                      </div>
+
+                      {/* 卡底操作栏：左侧主操作，右侧紧凑图标工具条 */}
+                      <div className="mt-auto flex items-center justify-between gap-1.5 border-t border-subtle bg-sunken/40 px-2.5 py-1.5">
+                        {isClosed ? (
+                          <Button
+                            size="sm"
+                            className="h-7 px-2.5 text-xs gap-1.5"
+                            disabled={disabled || isBusy || unavailable}
+                            onClick={() => void perform("open", window)}
+                          >
+                            {isBusy && !probing ? (
+                              <Loader2 className="size-3.5 animate-spin" />
+                            ) : (
+                              <ExternalLink className="size-3.5" />
+                            )}
+                            打开
+                          </Button>
+                        ) : (
+                          <Button
+                            size="sm"
+                            variant={window.state === "close_failed" ? "danger" : "outline"}
+                            className="h-7 px-2.5 text-xs gap-1.5"
+                            disabled={!connection.connected || isBusy}
+                            onClick={() => void perform("close", window)}
+                          >
+                            {isBusy ? (
+                              <Loader2 className="size-3.5 animate-spin" />
+                            ) : (
+                              <Square className="size-3" />
+                            )}
+                            {window.state === "close_failed" ? "重试关闭" : "关闭"}
+                          </Button>
+                        )}
+
+                        <div className="flex items-center gap-0.5">
+                          <Button
+                            size="icon-sm"
+                            variant="ghost"
+                            className="size-7"
+                            aria-label="探测时区"
+                            title={
+                              region.fullyFixed
+                                ? "当前已固定时区与语言，无需探测"
+                                : "探测时区与语言"
+                            }
+                            disabled={
+                              disabled || isBusy || !isClosed || unavailable || region.fullyFixed
+                            }
+                            onClick={() => void perform("detectRegion", window)}
+                          >
+                            <Globe
+                              className={cn("size-3.5", probing && "animate-spin text-accent")}
+                            />
+                          </Button>
+
+                          <Button
+                            size="icon-sm"
+                            variant="ghost"
+                            className="size-7"
+                            aria-label="编辑"
+                            title={
+                              canLiveEdit ? "编辑名称、备注与关联账号（运行中）" : "编辑配置"
+                            }
+                            disabled={!canEdit}
+                            onClick={() => setDraft(createDraft(window))}
+                          >
+                            <Pencil className="size-3.5" />
+                          </Button>
+
+                          <Button
+                            size="icon-sm"
+                            variant="ghost"
+                            className="size-7"
+                            aria-label="清理浏览数据"
+                            title="清理浏览数据"
+                            disabled={disabled || isBusy || !isClosed}
+                            onClick={() => {
+                              setClearLinkedAccounts(false);
+                              setDangerConfirmed(false);
+                              setConfirmation({ window, action: "clearData" });
+                            }}
+                          >
+                            <Eraser className="size-3.5" />
+                          </Button>
+
+                          <Button
+                            size="icon-sm"
+                            variant="ghost"
+                            className="size-7 text-danger hover:bg-danger hover:text-danger-content"
+                            aria-label="删除"
+                            title="移入回收站"
+                            disabled={disabled || isBusy || !isClosed}
+                            onClick={() => {
+                              setDangerConfirmed(false);
+                              setConfirmation({ window, action: "remove" });
+                            }}
+                          >
+                            <Trash2 className="size-3.5" />
+                          </Button>
+                        </div>
+                      </div>
+                    </article>
+                  );
+                })}
+              </div>
+            )}
+          </>
         )}
       </PageBody>
 
+      {/* 新增/编辑窗口弹窗 */}
       <Dialog
         open={draft !== null}
         onOpenChange={(open) => {
@@ -1235,7 +1573,9 @@ export function TemporaryWindowsPage() {
                       <button
                         type="button"
                         disabled={draft.liveEditOnly}
-                        aria-pressed={draft.timezoneMode === "fixed" || draft.localeMode === "fixed"}
+                        aria-pressed={
+                          draft.timezoneMode === "fixed" || draft.localeMode === "fixed"
+                        }
                         onClick={() =>
                           setDraft({
                             ...draft,
@@ -1405,9 +1745,7 @@ export function TemporaryWindowsPage() {
                                   key={presetLocale}
                                   type="button"
                                   disabled={draft.liveEditOnly}
-                                  onClick={() =>
-                                    setDraft({ ...draft, locale: presetLocale })
-                                  }
+                                  onClick={() => setDraft({ ...draft, locale: presetLocale })}
                                   className={cn(
                                     "rounded-chip border px-2 py-0.5 font-mono text-2xs transition-colors disabled:opacity-50",
                                     active
@@ -1426,20 +1764,24 @@ export function TemporaryWindowsPage() {
                   )}
                 </div>
 
-                <div className="space-y-1.5">
-                  <Label htmlFor="temporary-homepage">默认主页</Label>
-                  <Input
-                    id="temporary-homepage"
-                    type="url"
-                    disabled={draft.liveEditOnly}
-                    maxLength={4096}
-                    value={draft.homepage || ""}
-                    onChange={(event) =>
-                      setDraft({ ...draft, homepage: event.target.value })
-                    }
-                    placeholder="https://chatgpt.com/"
-                  />
-                </div>
+                <HomepagePresetPicker
+                  key={draft.sessionKey}
+                  id="temporary-homepage"
+                  label="默认主页"
+                  value={draft.homepage}
+                  onChange={(homepage) => {
+                    const sessionKey = draft.sessionKey;
+                    setDraft((current) =>
+                      current && current.sessionKey === sessionKey
+                        ? { ...current, homepage }
+                        : current
+                    );
+                  }}
+                  customPresets={homepagePresets}
+                  onAddPreset={handleAddHomepagePreset}
+                  onRemovePreset={handleRemoveHomepagePreset}
+                  disabled={draft.liveEditOnly || saving}
+                />
 
                 <LinkedAccountsEditor
                   value={draft.linkedAccounts}
@@ -1480,6 +1822,7 @@ export function TemporaryWindowsPage() {
                 !draft?.name.trim() ||
                 (!draft?.liveEditOnly &&
                   !usableNodes.some((node) => node.id === draft?.proxyId)) ||
+                !homepageValid ||
                 timezoneMissing ||
                 timezoneInvalid ||
                 localeMissing ||
@@ -1494,36 +1837,149 @@ export function TemporaryWindowsPage() {
         </DialogContent>
       </Dialog>
 
+      {/* 恢复时原节点已删除：引导选择新节点 */}
+      <Dialog
+        open={restoreTarget !== null}
+        onOpenChange={(open) => {
+          if (!open && (!restoreTarget || !pending.has(restoreTarget.item.id))) {
+            setRestoreTarget(null);
+          }
+        }}
+      >
+        <DialogContent className="max-w-md">
+          <DialogHeader>
+            <DialogTitle>选择出口节点以恢复窗口</DialogTitle>
+            <DialogDescription>
+              “{restoreTarget?.item.name}”原绑定的出口节点（
+              {restoreTarget?.item.proxyName || restoreTarget?.item.proxyId}
+              ）已删除或失效，请重新选择一个可用出口节点以恢复窗口及全部浏览器数据。
+            </DialogDescription>
+          </DialogHeader>
+          {restoreTarget && (
+            <div className="space-y-2 py-1">
+              <Label htmlFor="restore-window-proxy">出口节点</Label>
+              <SearchableSelect
+                id="restore-window-proxy"
+                label="选择恢复后的出口节点"
+                value={restoreTarget.proxyId}
+                onValueChange={(proxyId) =>
+                  setRestoreTarget({ ...restoreTarget, proxyId })
+                }
+                options={proxyNodeOptions(proxies, restoreTarget.proxyId)}
+              />
+              {usableNodes.length === 0 && (
+                <p className="text-xs text-warn">
+                  暂无可用节点，请先在“分组与代理”页面导入并启用节点。
+                </p>
+              )}
+            </div>
+          )}
+          <DialogFooter>
+            <Button
+              variant="ghost"
+              disabled={Boolean(restoreTarget && pending.has(restoreTarget.item.id))}
+              onClick={() => setRestoreTarget(null)}
+            >
+              取消
+            </Button>
+            <Button
+              disabled={
+                disabled ||
+                !restoreTarget ||
+                pending.has(restoreTarget.item.id) ||
+                !usableNodes.some((node) => node.id === restoreTarget.proxyId)
+              }
+              onClick={() => {
+                if (restoreTarget) {
+                  void performRestore(restoreTarget.item, restoreTarget.proxyId);
+                }
+              }}
+            >
+              {restoreTarget && pending.has(restoreTarget.item.id) && (
+                <Loader2 className="size-4 animate-spin" />
+              )}
+              确认恢复
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
       <ChromeImportDialog
         open={chromeImportOpen}
         onOpenChange={setChromeImportOpen}
         proxies={proxies}
+        homepagePresets={homepagePresets}
+        onAddHomepagePreset={handleAddHomepagePreset}
+        onRemoveHomepagePreset={handleRemoveHomepagePreset}
         disabled={disabled}
         onImported={refresh}
       />
 
+      {/* 删除（移入回收站）/ 清理浏览数据 / 彻底删除 / 清空回收站 确认框 */}
       <AlertDialog
         open={confirmation !== null}
         onOpenChange={(open) => {
-          if (!open && confirmation && !pending.has(confirmation.window.id)) {
-            setConfirmation(null);
-            setClearLinkedAccounts(false);
-          }
+          if (!open && !confirmationBusy) closeConfirmation();
         }}
       >
         <AlertDialogContent>
           <AlertDialogHeader>
             <AlertDialogTitle>
-              {confirmation?.action === "remove" ? "删除临时窗口" : "清理浏览数据"}
+              {confirmation?.action === "remove"
+                ? "移入回收站"
+                : confirmation?.action === "clearData"
+                  ? "清理浏览数据"
+                  : confirmation?.action === "purgeTrash"
+                    ? "彻底删除临时窗口"
+                    : "清空回收站"}
             </AlertDialogTitle>
             <AlertDialogDescription>
-              将重置“{confirmation?.window.name}
-              ”的全部浏览器数据，包括 Cookie、登录态、缓存、历史记录、书签及扩展设置，此操作无法撤销。
-              {confirmation?.action === "remove"
-                ? "窗口配置也会删除。"
-                : "名称、备注、默认主页和出口节点配置将保留。"}
+              {confirmation?.action === "remove" && (
+                <>
+                  确认将临时窗口“{confirmation.window.name}”移入回收站吗？窗口配置、关联账号与全部
+                  Chrome 浏览器数据（Cookie、登录态、书签、扩展）将完整保留，可随时在“回收站”标签页恢复。
+                </>
+              )}
+              {confirmation?.action === "clearData" && (
+                <>
+                  将永久清除“{confirmation.window.name}
+                  ”的全部浏览器数据，包括 Cookie、登录态、缓存、历史记录、书签及扩展设置，此操作无法撤销。名称、备注、默认主页和出口节点配置将保留。
+                </>
+              )}
+              {confirmation?.action === "purgeTrash" && (
+                <>
+                  将永久删除“{confirmation.trashItem.name}
+                  ”的窗口配置、关联账号以及全部 Chrome Profile 磁盘数据，此操作无法撤销。
+                </>
+              )}
+              {confirmation?.action === "emptyTrash" && (
+                <>
+                  将永久删除回收站中的全部 {trashItems.length} 个临时窗口及其所有 Chrome
+                  浏览器数据，此操作无法撤销。
+                </>
+              )}
             </AlertDialogDescription>
           </AlertDialogHeader>
+
+          {confirmation?.action === "remove" && (() => {
+            const linked = windowLinkedAccounts(confirmation.window);
+            const totalAcc = linked.reduce((sum, g) => sum + g.accounts.length, 0);
+            const nodeName =
+              nodeLabels.get(confirmation.window.proxyId) ??
+              confirmation.window.proxyName ??
+              "未知节点";
+            return (
+              <div className="rounded-control border border-subtle bg-sunken/50 px-3 py-2 text-xs text-secondary space-y-1">
+                <div>出口节点：{nodeName}</div>
+                {linked.length > 0 && (
+                  <div>
+                    关联账号：{linked.length} 个网站 · {totalAcc} 个账号（移入回收站后会一并保留）
+                  </div>
+                )}
+              </div>
+            );
+          })()}
+
           {confirmation?.action === "clearData" &&
             windowLinkedAccounts(confirmation.window).length > 0 && (
               <label className="flex cursor-pointer items-center gap-2 rounded-control border border-subtle bg-sunken/50 px-3 py-2 text-xs text-primary">
@@ -1534,33 +1990,55 @@ export function TemporaryWindowsPage() {
                 <span>同时清空关联账号记录（默认保留）</span>
               </label>
             )}
+
+          {requiresCheckboxConfirm && (
+            <label className="flex cursor-pointer items-start gap-2 rounded-control border border-danger/40 bg-danger-soft/40 px-3 py-2 text-xs text-danger">
+              <Checkbox
+                checked={dangerConfirmed}
+                onCheckedChange={(checked) => setDangerConfirmed(checked === true)}
+                className="mt-0.5"
+              />
+              <span>
+                {confirmation?.action === "clearData"
+                  ? `我确认永久清理「${confirmation.window.name}」的全部浏览器数据，此操作无法恢复`
+                  : confirmation?.action === "purgeTrash"
+                    ? `我确认永久删除「${confirmation.trashItem.name}」及其全部浏览器数据，此操作无法恢复`
+                    : `我确认永久删除全部 ${trashItems.length} 个临时窗口，此操作无法恢复`}
+              </span>
+            </label>
+          )}
+
           <AlertDialogFooter>
-            <AlertDialogCancel
-              disabled={!!confirmation && pending.has(confirmation.window.id)}
-            >
-              取消
-            </AlertDialogCancel>
+            <AlertDialogCancel disabled={confirmationBusy}>取消</AlertDialogCancel>
             <Button
               variant="danger"
               disabled={
-                disabled || !confirmation || pending.has(confirmation.window.id)
+                disabled ||
+                !confirmation ||
+                confirmationBusy ||
+                (requiresCheckboxConfirm && !dangerConfirmed)
               }
               onClick={() => {
-                if (confirmation) {
-                  void perform(
-                    confirmation.action,
-                    confirmation.window,
-                    confirmation.action === "clearData"
-                      ? { clearLinkedAccounts }
-                      : undefined
-                  );
+                if (!confirmation) return;
+                if (confirmation.action === "remove") {
+                  void perform("remove", confirmation.window);
+                } else if (confirmation.action === "clearData") {
+                  void perform("clearData", confirmation.window, { clearLinkedAccounts });
+                } else if (confirmation.action === "purgeTrash") {
+                  void performPurgeTrash(confirmation.trashItem);
+                } else {
+                  void performEmptyTrash();
                 }
               }}
             >
-              {confirmation && pending.has(confirmation.window.id) && (
-                <Loader2 className="size-4 animate-spin" />
-              )}
-              确认{confirmation?.action === "remove" ? "删除" : "清理"}
+              {confirmationBusy && <Loader2 className="size-4 animate-spin" />}
+              {confirmation?.action === "remove"
+                ? "确认移入回收站"
+                : confirmation?.action === "clearData"
+                  ? "确认清理"
+                  : confirmation?.action === "purgeTrash"
+                    ? "永久删除"
+                    : "确认清空"}
             </Button>
           </AlertDialogFooter>
         </AlertDialogContent>
@@ -1568,4 +2046,3 @@ export function TemporaryWindowsPage() {
     </Page>
   );
 }
-

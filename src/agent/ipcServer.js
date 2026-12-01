@@ -39,7 +39,7 @@ function omitWindowV17Fields(window) {
 
 function adaptWindowOperation(operation, adapt) {
   if (
-    operation?.kind === "temporary-window-detectRegion"
+    (operation?.kind === "temporary-window-detectRegion" || operation?.kind === "temporary-window-restore")
     && operation.result
     && typeof operation.result === "object"
   ) {
@@ -81,6 +81,10 @@ function writeEnvelope(client, envelope, maxFrameBytes, method) {
     }
     if (protocolMinor !== null && protocolMinor < 17) {
       adaptWindowPayload(jsonEnvelope, method, omitWindowV17Fields);
+    }
+    if (protocolMinor !== null && protocolMinor < 18 && method === "system.bootstrap" && jsonEnvelope.result) {
+      delete jsonEnvelope.result.temporaryWindowsTrash;
+      delete jsonEnvelope.result.temporaryWindowHomepagePresets;
     }
     assertOutgoingContract(jsonEnvelope);
     return socket.write(encodeFrame(jsonEnvelope, { maxFrameBytes }));

@@ -8,6 +8,7 @@ import { randomUUID } from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { FrameDecoder, encodeFrame, decodeJsonFrame } from "../src/agent/framing.js";
+import { PROTOCOL_VERSION } from "../src/application/services.js";
 import { resolveBrokerExecutable } from "../src/chromeLauncherBroker.js";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -193,7 +194,7 @@ test(
       clientVersion: "wiring-test",
       capabilities: ["events"],
     });
-    assert.equal(hello.protocol.maxMinor, 16, output());
+    assert.equal(hello.protocol.maxMinor, PROTOCOL_VERSION.minor, output());
 
     // 新方法必须真的接在服务上，而不只是写进契约。
     const inspection = await client.call("accounts.inspect", { ids: ["missing-fixture"] }, randomUUID());

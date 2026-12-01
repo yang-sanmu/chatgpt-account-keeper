@@ -460,6 +460,8 @@ export class KeeperRepository {
     // any durable data. Everything else must still match a genuinely pristine DB.
     const tables = [
       "temporary_windows",
+      "temporary_windows_trash",
+      "temporary_window_homepage_presets",
       "accounts",
       "account_credentials",
       "groups",

@@ -67,14 +67,16 @@ import { getStrictNetworkCapabilities } from "../network/strictConfig.js";
 import { createPlanClient } from "../accountPlan.js";
 import { cancellableSleep, raceSignal, throwIfCancelled } from "../cancellation.js";
 
-// Minor 17 adds temporary window linked accounts, live metadata editing, clearLinkedAccounts option, and Chrome profile scan/import.
-export const PROTOCOL_VERSION = Object.freeze({ major: 1, minor: 17 });
+// Minor 18 adds temporary window recycle bin (trash/restore/purge/empty), custom homepage presets, empty homepage support, and non-fatal initial navigation.
+export const PROTOCOL_VERSION = Object.freeze({ major: 1, minor: 18 });
 
 export const MUTATING_METHODS = new Set([
   "icloud.saveConfig", "icloud.open", "icloud.close", "icloud.sync", "icloud.create", "icloud.runNow", "icloud.delete", "icloud.cancelDelete", "icloud.stop", "icloud.updateLocal", "icloud.acknowledge",
   "temporaryWindows.save", "temporaryWindows.remove", "temporaryWindows.open",
   "temporaryWindows.close", "temporaryWindows.detectRegion", "temporaryWindows.clearData",
   "temporaryWindows.scanChromeProfiles", "temporaryWindows.importChromeProfiles",
+  "temporaryWindows.restore", "temporaryWindows.purgeTrash", "temporaryWindows.emptyTrash",
+  "temporaryWindows.addHomepagePreset", "temporaryWindows.removeHomepagePreset",
   "network.updateConfig",
   "environments.update",
   "environments.reset",
@@ -667,6 +669,35 @@ export class ApplicationServices {
     };
     add("temporaryWindows.list", () => windows().list());
     add("temporaryWindows.save", (params) => windows().save(params));
+    add("temporaryWindows.listTrash", () => windows().listTrash());
+    add("temporaryWindows.restore", (params) => {
+      const id = requireId(params);
+      windows().requireTrash(id);
+      return this.operations.create(
+        "temporary-window-restore",
+        () => windows().restore(id, { proxyId: params?.proxyId ?? null }),
+        { resourceId: id, blocksUpdate: true }
+      );
+    });
+    add("temporaryWindows.purgeTrash", (params) => {
+      const id = requireId(params);
+      windows().requireTrash(id);
+      return this.operations.create(
+        "temporary-window-purgeTrash",
+        () => windows().purgeTrash(id),
+        { resourceId: id, blocksUpdate: true }
+      );
+    });
+    add("temporaryWindows.emptyTrash", () =>
+      this.operations.create(
+        "temporary-window-emptyTrash",
+        () => windows().emptyTrash(),
+        { resourceId: null, blocksUpdate: true }
+      )
+    );
+    add("temporaryWindows.listHomepagePresets", () => windows().listHomepagePresets());
+    add("temporaryWindows.addHomepagePreset", (params) => windows().addHomepagePreset(params));
+    add("temporaryWindows.removeHomepagePreset", (params) => windows().removeHomepagePreset(requireId(params)));
     add("temporaryWindows.scanChromeProfiles", (params) =>
       this.operations.create(
         "temporary-window-scanChromeProfiles",
@@ -923,6 +954,8 @@ export class ApplicationServices {
       statuses: this.runtime.getAllCachedStatus(),
       openPages: this.runtime.getOpenPages(),
       temporaryWindows: this.runtime.temporaryWindows?.list() ?? [],
+      temporaryWindowsTrash: this.runtime.temporaryWindows?.listTrash?.() ?? [],
+      temporaryWindowHomepagePresets: this.runtime.temporaryWindows?.listHomepagePresets?.() ?? [],
       ...(this.runtime.icloud ? { icloud: this.runtime.icloud.state() } : {}),
       groups: this._groupsList(),
       proxies: this._proxiesGetState(),
@@ -1990,6 +2023,9 @@ export class ApplicationServices {
     const windows = this.runtime.temporaryWindows;
     if (windows && typeof windows.list === "function" && windows.list().some((window) => ids.has(window.proxyId))) {
       windows.changed?.();
+    }
+    if (windows && typeof windows.listTrash === "function" && windows.listTrash().some((window) => ids.has(window.proxyId))) {
+      windows.trashChanged?.();
     }
   }
 

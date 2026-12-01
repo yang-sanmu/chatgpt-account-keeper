@@ -33,8 +33,10 @@ import type {
   ChromeProfileImportItem,
   ChromeProfileScanResult,
   ProxyStateResult,
+  TemporaryWindowHomepagePreset,
 } from "@/ipc/generated";
 import { useKeeperStore } from "@/store/keeperStore";
+import { HomepagePresetPicker, isValidOptionalHomepage } from "./homepage-preset-picker";
 
 interface ChromeImportRowDraft {
   directory: string;
@@ -71,6 +73,9 @@ interface ChromeImportDialogProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   proxies: ProxyStateResult;
+  homepagePresets: readonly TemporaryWindowHomepagePreset[];
+  onAddHomepagePreset: (input: { label?: string; url: string }) => Promise<void>;
+  onRemoveHomepagePreset: (id: string) => Promise<void>;
   disabled: boolean;
   onImported: () => Promise<void>;
 }
@@ -78,22 +83,6 @@ interface ChromeImportDialogProps {
 function defaultWindowName(profile: ChromeProfileCandidate): string {
   const base = profile.displayName.trim() || profile.directory;
   return base.slice(0, 100);
-}
-
-function isValidHomepage(value: string): boolean {
-  const trimmed = value.trim();
-  if (!trimmed) return true;
-  try {
-    const url = new URL(trimmed);
-    return (
-      ["http:", "https:"].includes(url.protocol) &&
-      !url.username &&
-      !url.password &&
-      url.href.length <= 4096
-    );
-  } catch {
-    return false;
-  }
 }
 
 function parseImportSummary(raw: unknown): ChromeImportSummary | null {
@@ -107,6 +96,9 @@ export function ChromeImportDialog({
   open,
   onOpenChange,
   proxies,
+  homepagePresets,
+  onAddHomepagePreset,
+  onRemoveHomepagePreset,
   disabled,
   onImported,
 }: ChromeImportDialogProps) {
@@ -119,7 +111,7 @@ export function ChromeImportDialog({
   const [customDir, setCustomDir] = useState<string | null>(null);
 
   const [defaultProxyId, setDefaultProxyId] = useState("");
-  const [defaultHomepage, setDefaultHomepage] = useState("https://chatgpt.com/");
+  const [defaultHomepage, setDefaultHomepage] = useState("");
   const [skipCache, setSkipCache] = useState(true);
   const [clearSessions, setClearSessions] = useState(true);
   const [autoLinkGoogle, setAutoLinkGoogle] = useState(true);
@@ -198,6 +190,7 @@ export function ChromeImportDialog({
   useEffect(() => {
     if (!open) {
       scanSeqRef.current += 1;
+      setDefaultHomepage("");
       return;
     }
     setSummary(null);
@@ -268,7 +261,7 @@ export function ChromeImportDialog({
     estimatedBytes > 0 &&
     scan.availableBytes < estimatedBytes + Math.max(1024 ** 3, Math.ceil(estimatedBytes * 0.1));
 
-  const homepageValid = isValidHomepage(defaultHomepage);
+  const homepageValid = isValidOptionalHomepage(defaultHomepage);
 
   const missingProxyRows = selectedRows.filter(
     (row) => !usableNodes.some((node) => node.id === row.proxyId)
@@ -292,7 +285,7 @@ export function ChromeImportDialog({
 
   const handleStartImport = async () => {
     if (!canStartImport || !scan?.userDataDir) return;
-    const homepage = defaultHomepage.trim() || "https://chatgpt.com/";
+    const homepage = defaultHomepage.trim();
     const items: ChromeProfileImportItem[] = selectedRows.map((row) => {
       const profile = profileByDir.get(row.directory);
       const linkedAccounts: ChromeProfileImportItem["linkedAccounts"] =
@@ -590,24 +583,17 @@ export function ChromeImportDialog({
                         </div>
                       </div>
 
-                      <div className="space-y-1">
-                        <Label htmlFor="chrome-import-homepage" className="text-xs">
-                          默认主页
-                        </Label>
-                        <Input
-                          id="chrome-import-homepage"
-                          type="url"
-                          value={defaultHomepage}
-                          onChange={(event) => setDefaultHomepage(event.target.value)}
-                          placeholder="https://chatgpt.com/"
-                          className="h-8 text-xs font-mono"
-                        />
-                        {!homepageValid && (
-                          <p role="alert" className="text-2xs text-danger">
-                            请输入有效的 HTTP/HTTPS 网址
-                          </p>
-                        )}
-                      </div>
+                      <HomepagePresetPicker
+                        id="chrome-import-homepage"
+                        label="默认主页"
+                        compact
+                        disabled={disabled}
+                        value={defaultHomepage}
+                        onChange={setDefaultHomepage}
+                        customPresets={homepagePresets}
+                        onAddPreset={onAddHomepagePreset}
+                        onRemovePreset={onRemoveHomepagePreset}
+                      />
                     </div>
 
                     <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 pt-0.5 text-xs">

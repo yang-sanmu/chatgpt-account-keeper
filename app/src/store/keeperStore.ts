@@ -196,6 +196,8 @@ interface KeeperState {
 
   groups: Group[];
   temporaryWindows: import("@/ipc/generated").TemporaryWindowResult[];
+  temporaryWindowsTrash: import("@/ipc/generated").TemporaryWindowTrashItem[];
+  temporaryWindowHomepagePresets: import("@/ipc/generated").TemporaryWindowHomepagePreset[];
   icloud: IcloudState | null;
   dismissedIcloudDeleteOpId: string | null;
   proxies: ProxyState;
@@ -323,6 +325,8 @@ const INITIAL_STATE: KeeperState = {
 
   groups: [],
   temporaryWindows: [],
+  temporaryWindowsTrash: [],
+  temporaryWindowHomepagePresets: [],
   icloud: null,
   dismissedIcloudDeleteOpId: null,
   proxies: DEFAULT_PROXY_STATE,
@@ -584,6 +588,8 @@ export const useKeeperStore = create<KeeperStore>()((set, get) => {
         selectedAccountIds: selected,
         groups: snapshot.groups ?? state.groups,
         temporaryWindows: snapshot.temporaryWindows ?? [],
+        temporaryWindowsTrash: snapshot.temporaryWindowsTrash ?? [],
+        temporaryWindowHomepagePresets: snapshot.temporaryWindowHomepagePresets ?? [],
         icloud: snapshot.icloud ?? null,
         proxies: snapshot.proxies ?? state.proxies,
         conversations: snapshot.conversations ?? state.conversations,
@@ -776,6 +782,14 @@ export const useKeeperStore = create<KeeperStore>()((set, get) => {
       }
       case "temporaryWindows.changed": {
         set({ temporaryWindows: envelope.payload });
+        break;
+      }
+      case "temporaryWindowsTrash.changed": {
+        set({ temporaryWindowsTrash: envelope.payload });
+        break;
+      }
+      case "temporaryWindowsHomepagePresets.changed": {
+        set({ temporaryWindowHomepagePresets: envelope.payload });
         break;
       }
       case "group.changed": {

@@ -555,6 +555,199 @@
         "$ref": "#/$defs/temporaryWindowResult"
       }
     },
+    "temporaryWindowTrashItem": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "name",
+        "note",
+        "homepage",
+        "proxyId",
+        "timezoneMode",
+        "localeMode",
+        "linkedAccounts",
+        "pendingProxyExtensionCheck",
+        "createdAt",
+        "updatedAt",
+        "deletedAt",
+        "timezone",
+        "locale",
+        "exitIp",
+        "detectedAt",
+        "proxyName",
+        "proxyExists",
+        "proxyUnavailable"
+      ],
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "note": {
+          "type": "string",
+          "maxLength": 2000
+        },
+        "homepage": {
+          "type": "string",
+          "maxLength": 4096
+        },
+        "proxyId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "timezoneMode": {
+          "enum": [
+            "auto",
+            "fixed"
+          ]
+        },
+        "localeMode": {
+          "enum": [
+            "auto",
+            "fixed"
+          ]
+        },
+        "linkedAccounts": {
+          "type": "array",
+          "maxItems": 50,
+          "items": {
+            "$ref": "#/$defs/temporaryWindowSiteAccounts"
+          }
+        },
+        "pendingProxyExtensionCheck": {
+          "type": "boolean"
+        },
+        "createdAt": {
+          "type": "string"
+        },
+        "updatedAt": {
+          "type": "string"
+        },
+        "deletedAt": {
+          "type": "string"
+        },
+        "timezone": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "locale": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "exitIp": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "detectedAt": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "proxyName": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "proxyExists": {
+          "type": "boolean"
+        },
+        "proxyUnavailable": {
+          "type": "boolean"
+        }
+      }
+    },
+    "temporaryWindowTrashArray": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/temporaryWindowTrashItem"
+      }
+    },
+    "temporaryWindowRestoreParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "proxyId": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1
+        }
+      }
+    },
+    "temporaryWindowHomepagePreset": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "label",
+        "url",
+        "createdAt"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "label": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40
+        },
+        "url": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096
+        },
+        "createdAt": {
+          "type": "string"
+        }
+      }
+    },
+    "temporaryWindowHomepagePresetArray": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/temporaryWindowHomepagePreset"
+      }
+    },
+    "temporaryWindowHomepagePresetAddParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "url"
+      ],
+      "properties": {
+        "label": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "url": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096
+        }
+      }
+    },
     "networkConfigParams": {
       "type": "object",
       "additionalProperties": false,
@@ -1635,6 +1828,8 @@
         },
         "openPages": { "$ref": "#/$defs/openPageMap" },
         "temporaryWindows": { "$ref": "#/$defs/temporaryWindowArray" },
+        "temporaryWindowsTrash": { "$ref": "#/$defs/temporaryWindowTrashArray" },
+        "temporaryWindowHomepagePresets": { "$ref": "#/$defs/temporaryWindowHomepagePresetArray" },
         "icloud": { "$ref": "#/$defs/icloudState" },
         "groups": { "$ref": "#/$defs/groupArray" },
         "proxies": { "$ref": "#/$defs/proxyStateResult" },

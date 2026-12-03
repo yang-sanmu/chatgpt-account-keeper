@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import * as log from "../logger.js";
 import { IcloudError, parseIcloudList, classifyIcloudFailure } from "./model.js";
 
 export const ICLOUD_HOME = "https://www.icloud.com.cn/icloudplus/";
@@ -17,7 +18,8 @@ export class IcloudBrowser {
   constructor({ acquireChrome, onList = () => {}, onClosed = () => {}, signal }) {
     Object.assign(this, { acquireChrome, onList, onClosed, signal });
     this.launched = null; this.sequence = 0; this.syncSince = 0; this.latest = null; this.failure = null; this.responseTasks = new Set(); this.closing = false;
-    this.managementRequested = false;
+    this.managementRequestedAt = 0;
+    this.submittedCandidate = null; this.reservedCandidate = null;
   }
   async launch(config, { headed = false, operationId = null } = {}) {
     this.launched = await this.acquireChrome({ accountId: ICLOUD_RESOURCE, account: { id: ICLOUD_RESOURCE, profileDir: ICLOUD_PROFILE },
@@ -37,32 +39,60 @@ export class IcloudBrowser {
     return this;
   }
   rejectResponse(response, failure) {
-    // Only a rejection of this exact submitted address can clear durable intent.
-    // A concurrent list request failing does not prove creation was rejected.
+    // Only an explicit non-5xx rejection of this exact submitted address can clear durable intent.
+    // A concurrent list request failing or a 5xx response does not prove creation was rejected.
     try {
       const request = response.request();
-      if (this.submittedCandidate && request.method() === "POST" && request.postDataJSON()?.hme === this.submittedCandidate) failure.creationRejected = true;
+      if (response.status() < 500 && this.submittedCandidate && request.method() === "POST"
+        && request.postDataJSON()?.hme?.toLowerCase() === this.submittedCandidate.toLowerCase()) {
+        failure.creationRejected = true;
+      }
     } catch { /* Unknown request shape keeps the result uncertain. */ }
     this.failure = failure;
   }
   async readResponse(response, url, sequence) {
     if (this.closing) return;
     const isList = /\/hme\/list\/?$/.test(url.pathname);
+    const isReserve = /\/hme\/reserve\/?$/.test(url.pathname);
     const status = response.status(); const retryAfter = response.headers()["retry-after"];
     // Set explicit status failures before awaiting the body. Otherwise the UI's
     // generic error can win the race and hide a verified rejection of the POST.
     if ([401, 403, 421, 429, 450].includes(status)) {
-      this.rejectResponse(response, classifyIcloudFailure({ status, retryAfter })); return;
+      const failure = classifyIcloudFailure({ status, retryAfter });
+      this.rejectResponse(response, failure);
+      if (isReserve) log.warn(`[iCloud] reserve 失败: status=${status} kind=${failure.kind} rejected=${Boolean(failure.creationRejected)}`);
+      return;
     }
     let body = null;
     try { body = await response.json(); } catch { /* status still detects auth/rate limiting */ }
     if (this.closing) return;
-    // Navigating for a new sync can abort a previous list's body. That old
+    // Navigating for a new sync can abort a previous response's body. That old
     // response must not fail the fresh sync or replace a newer list snapshot.
-    if (isList && (sequence <= this.syncSince || sequence < (this.latest?.sequence ?? 0))) return;
+    if (sequence <= this.syncSince && (!this.submittedCandidate || isList)) return;
+    if (isList && sequence < (this.latest?.sequence ?? 0)) return;
     const failure = classifyIcloudFailure({ status, body, retryAfter });
     if (failure) {
-      this.rejectResponse(response, failure); return;
+      this.rejectResponse(response, failure);
+      if (isReserve) {
+        const code = body?.error?.errorCode ?? body?.errorCode ?? body?.error?.reason ?? body?.reason ?? "";
+        log.warn(`[iCloud] reserve 失败: status=${status} kind=${failure.kind} code=${String(code).slice(0, 64)} rejected=${Boolean(failure.creationRejected)}`);
+      }
+      return;
+    }
+    if (isReserve) {
+      try {
+        const request = response.request?.();
+        if (this.submittedCandidate && request?.method() === "POST"
+          && request.postDataJSON()?.hme?.toLowerCase() === this.submittedCandidate.toLowerCase()) {
+          if (body?.success === true) {
+            this.reservedCandidate = this.submittedCandidate;
+          } else {
+            log.warn(`[iCloud] reserve 响应异常: status=${status} success=${String(body?.success)}`);
+            this.failure = new IcloudError("uncertain", "未收到明确的创建结果，请同步列表核对");
+          }
+        }
+      } catch { /* Unknown request shape keeps list/timeout fallback active. */ }
+      return;
     }
     if (!isList) return;
     const dsid = url.searchParams.get("dsid");
@@ -113,21 +143,21 @@ export class IcloudBrowser {
   }
   async requestManagement() {
     // Sync can receive the landing card's list before the clicked dialog has
-    // loaded. Share the click state until the next navigation.
-    if (this.managementRequested || this.frame()) return;
+    // loaded. Share the click state briefly, but allow retrying if the dialog did not open.
+    if (this.frame()) return;
+    if (this.managementRequestedAt && Date.now() - this.managementRequestedAt < 5_000) return;
     const entry = await this.managementEntry();
     if (!entry || this.frame()) return;
     try {
-      await entry.click({ timeout: 10_000 });
-      this.managementRequested = true;
-    } catch (error) {
-      if (this.frame()) return;
-      const reason = /detached/.test(error.message) ? "页面正在切换" : "入口无法点击";
-      throw new IcloudError("format", `未能打开隐藏邮件地址：${reason}，未提交操作`);
+      await entry.click({ timeout: 5_000 });
+      this.managementRequestedAt = Date.now();
+    } catch {
+      // Transient detach/overlay re-render on the landing page: let waitFor retry
+      // rather than escalating a transient click race into a fatal format error.
     }
   }
   async openLogin() {
-    this.managementRequested = false;
+    this.managementRequestedAt = 0;
     try { await this.page.goto(ICLOUD_HOME, { waitUntil: "domcontentloaded", timeout: 45_000 }); }
     catch (error) {
       if (this.signal?.aborted || this.closing || this.page.isClosed()) throw new IcloudError("cancelled", "iCloud 操作已停止");
@@ -139,16 +169,17 @@ export class IcloudBrowser {
   async sync() {
     this.failure = null;
     this.submittedCandidate = null;
+    this.reservedCandidate = null;
     const since = this.syncSince = this.sequence;
     await this.openLogin();
     let loginVisibleSince = null;
     const list = await this.waitFor(async () => {
       if (this.latest && this.latest.sequence > since) return this.latest;
-      // The public landing page can flash while iCloud restores its session.
-      // Require a stable signed-out view instead of cancelling that restoration.
+      // The public landing page can stay visible while iCloud restores its session
+      // over slower direct links. Require a stable signed-out view before failing auth.
       if (await this.page.getByRole("button", { name: /^(登录|Sign In)$/ }).isVisible().catch(() => false)) {
         loginVisibleSince ??= Date.now();
-        if (Date.now() - loginVisibleSince >= 5000) throw new IcloudError("auth", "请打开 iCloud 浏览器手动登录，选择保持登录后同步列表");
+        if (Date.now() - loginVisibleSince >= 12_000) throw new IcloudError("auth", "请打开 iCloud 浏览器手动登录，选择保持登录后同步列表");
       } else loginVisibleSince = null;
       await this.requestManagement();
       return null;
@@ -191,16 +222,17 @@ export class IcloudBrowser {
       throw new IcloudError("format", "页面未完整保留固定标签或备注，未提交创建，请检查长度限制");
     }
     const submit = frame.getByRole("button", { name: /^(创建电子邮件地址|Create email address)$/i });
-    if (!await submit.isEnabled()) throw new IcloudError("format", "创建按钮不可用，请检查标签配置");
+    await this.waitFor(() => submit.isEnabled(), 5_000, "创建按钮不可用，请检查标签配置");
     // Durable intent BEFORE submission; a lost acknowledgement must never cause another create.
+    this.reservedCandidate = null;
     beforeSubmit(candidate);
     this.submittedCandidate = candidate;
     await submit.click({ timeout: 10_000 });
     await this.waitFor(async () => {
-      const body = await frame.locator("body").innerText({ timeout: 5000 });
-      if (/已创建电子邮件地址|(?:email address|address).{0,80}(?:created|ready to use)|created.{0,80}(?:email address|address)/i.test(body) && body.includes(candidate)) return true;
+      if (this.reservedCandidate === candidate) return true;
+      if (this.latest?.emails.some(row => row.email.toLowerCase() === candidate.toLowerCase())) return true;
       return false;
-    }, 30_000, "未收到创建完成提示，请同步列表核对结果");
+    }, 30_000, "未收到创建完成响应，请同步列表核对结果");
     return candidate;
   }
   async assertDetailEmail(frame, email) {

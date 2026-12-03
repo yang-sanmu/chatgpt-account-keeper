@@ -412,3 +412,55 @@ it("stops background batch deletion and offers one-click retry for remaining ema
   await user.click(screen.getByRole("button", { name: "继续删除剩余 1 个" }));
   expect(screen.getByLabelText("待删除邮箱（每行一个）")).toHaveValue("mail1@example.com");
 });
+
+it("shows reconciliation status and lets user sync directly from the pending banner", async () => {
+  const user = userEvent.setup();
+  const uncertainState: IcloudState = {
+    ...initial,
+    config: { ...initial.config, enabled: true, mode: "until_limit", intervalMinutes: 61 },
+    status: "uncertain",
+    pendingEmail: "shoals_worth_0q@icloud.com",
+    cooldownUntil: null,
+    nextRunAt: null,
+    lastMessage: "上次创建结果待核对：shoals_worth_0q@icloud.com，请先同步列表",
+  };
+  useKeeperStore.setState({ icloud: uncertainState });
+  tauri.onMethod("icloud.sync", () => {
+    const resolved: IcloudState = {
+      ...uncertainState,
+      status: "idle",
+      pendingEmail: null,
+      cooldownUntil: null,
+      nextRunAt: "2027-01-01T00:00:00Z",
+      lastMessage: "已同步 2 个 iCloud 邮箱；云端未找到待核对地址 shoals_worth_0q@icloud.com，已清除待核对标记",
+    };
+    tauri.emitAgentEvent("icloud.changed", resolved);
+    return makeOperation({ kind: "icloud-sync", state: "succeeded" });
+  });
+
+  render(<IcloudPage />);
+  expect(screen.getByText(/^下次自动申请：/)).toHaveTextContent("等待核对结果");
+  expect(screen.getByText("shoals_worth_0q@icloud.com")).toBeInTheDocument();
+
+  await user.click(screen.getByRole("button", { name: "同步列表核对" }));
+  await waitFor(() => expect(tauri.methodSequence()).toContain("icloud.sync"));
+  await waitFor(() => expect(screen.queryByText(/待核对地址：/)).not.toBeInTheDocument());
+  expect(screen.getByRole("status")).toHaveTextContent("已清除待核对标记");
+});
+
+it("shows scheduled auto-reconcile time when uncertain state has nextRunAt", () => {
+  const scheduledUncertain: IcloudState = {
+    ...initial,
+    config: { ...initial.config, enabled: true, mode: "until_limit", intervalMinutes: 61 },
+    status: "uncertain",
+    pendingEmail: "senders-guesses1u@icloud.com",
+    cooldownUntil: null,
+    nextRunAt: "2027-01-01T00:05:00Z",
+    lastMessage: "自动同步后尚未确认 senders-guesses1u@icloud.com，将自动重试核对，期间不会重复创建",
+  };
+  useKeeperStore.setState({ icloud: scheduledUncertain });
+
+  render(<IcloudPage />);
+  expect(screen.getByText(/^下次自动核对：/)).toBeInTheDocument();
+  expect(screen.getByText(/自动同步核对，期间不会重复创建/)).toBeInTheDocument();
+});

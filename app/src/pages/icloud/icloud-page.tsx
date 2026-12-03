@@ -506,8 +506,22 @@ export function IcloudPage() {
                   <span>调度计划</span>
                 </div>
                 <div className="flex flex-col gap-0.5 text-secondary">
-                  <span>下次自动申请：{state.config.enabled && needsLogin ? "等待登录" : time(state.nextRunAt)}</span>
-                  {state.cooldownUntil && <span className="text-warn">冷却至：{time(state.cooldownUntil)}</span>}
+                  <span>{
+                    state.config.enabled && state.status === "uncertain" && state.nextRunAt
+                      ? `下次自动核对：${time(state.nextRunAt)}`
+                      : `下次自动申请：${
+                        state.config.enabled && needsLogin
+                          ? "等待登录"
+                          : state.config.enabled && state.status === "uncertain"
+                          ? "等待核对结果"
+                          : state.config.enabled && state.status === "paused"
+                          ? "已暂停，待核对"
+                          : time(state.nextRunAt)
+                      }`
+                  }</span>
+                  {state.cooldownUntil && (
+                    <span className="text-warn">冷却至：{time(state.cooldownUntil)}</span>
+                  )}
                 </div>
               </div>
 
@@ -545,9 +559,27 @@ export function IcloudPage() {
       </div>}
 
       {state?.pendingEmail && <div className="flex flex-wrap items-center justify-between gap-3 rounded-panel border border-warn bg-warn-soft px-4 py-2.5 text-xs text-warn">
-        <p>待核对地址：<strong className="font-mono">{state.pendingEmail}</strong>。{state.busy ? "正在处理，完成后自动同步确认结果…" : "自动同步未能确认结果，请检查登录或网络后重试同步。"}</p>
-        <Button size="sm" variant="outline" className="h-7 text-xs" disabled={disabled || busy} onClick={() => setAcknowledge(true)}>我已在 iCloud 核对结果</Button>
+        <p>待核对地址：<strong className="font-mono">{state.pendingEmail}</strong>。{state.busy
+          ? "正在处理，完成后自动同步确认结果…"
+          : state.nextRunAt
+          ? `将于 ${time(state.nextRunAt)} 自动同步核对，期间不会重复创建；也可立即点击“同步列表核对”。`
+          : "请点击“同步列表核对”与 iCloud 核对；若云端未找到该地址，同步后将自动清除待核对标记。"}</p>
+        <div className="flex flex-wrap items-center gap-2">
+          <Button size="sm" variant="outline" className="h-7 text-xs" disabled={disabled || busy} onClick={() => void perform("sync")}>
+            <RefreshCw className={cn("size-3.5", activeAction === "sync" && "animate-spin")} />同步列表核对
+          </Button>
+          <Button size="sm" variant="outline" className="h-7 text-xs" disabled={disabled || busy} onClick={() => setAcknowledge(true)}>我已在 iCloud 核对结果</Button>
+        </div>
       </div>}
+
+      {state?.config.enabled && state.status === "paused" && !needsLogin && !state.pendingEmail && (
+        <div role="alert" className="flex flex-wrap items-center justify-between gap-3 rounded-panel border border-warn bg-warn-soft px-4 py-2.5 text-xs text-warn">
+          <p>自动申请已因页面或列表格式异常暂停，请打开 iCloud 检查页面后点击“同步列表”恢复。</p>
+          <Button size="sm" variant="outline" className="h-7 text-xs" disabled={disabled || busy} onClick={() => void perform("sync")}>
+            <RefreshCw className={cn("size-3.5", activeAction === "sync" && "animate-spin")} />同步列表
+          </Button>
+        </div>
+      )}
 
       {showDeleteRecovery && latestDeleteOp && latestDeleteProgress && (
         <div
@@ -860,7 +892,7 @@ export function IcloudPage() {
       <DialogFooter><Button disabled={working || disabled} onClick={async () => { if (!edit) return; setWorking(true); try { await update([edit.id], { localNote: edit.note }); setEdit(null); } catch (error) { notify.error("保存本地备注失败", error); } finally { setWorking(false); } }}>保存本地备注</Button></DialogFooter>
     </DialogContent></Dialog>
 
-    <AlertDialog open={acknowledge} onOpenChange={setAcknowledge}><AlertDialogContent><AlertDialogHeader><AlertDialogTitle>确认已核对创建结果</AlertDialogTitle><AlertDialogDescription>请先在 iCloud 中查找待核对地址。若已创建，建议先同步列表；继续会清除本地待核对标记，允许下一次申请。自动申请仍保持关闭。</AlertDialogDescription></AlertDialogHeader><AlertDialogFooter><AlertDialogCancel disabled={working}>返回</AlertDialogCancel><Button disabled={working} onClick={async () => { setWorking(true); try { setSnapshot(await agentCall("icloud.acknowledge", {}, await newCommandId())); setAcknowledge(false); } catch (error) { notify.error("确认失败", error); } finally { setWorking(false); } }}>已核对，允许继续</Button></AlertDialogFooter></AlertDialogContent></AlertDialog>
+    <AlertDialog open={acknowledge} onOpenChange={setAcknowledge}><AlertDialogContent><AlertDialogHeader><AlertDialogTitle>确认已核对创建结果</AlertDialogTitle><AlertDialogDescription>请先在 iCloud 中查找待核对地址，或直接点击“同步列表核对”。继续会清除本地待核对标记，允许下一次申请；若此前已开启自动申请，将在设定间隔后恢复调度。</AlertDialogDescription></AlertDialogHeader><AlertDialogFooter><AlertDialogCancel disabled={working}>返回</AlertDialogCancel><Button disabled={working} onClick={async () => { setWorking(true); try { setSnapshot(await agentCall("icloud.acknowledge", {}, await newCommandId())); setAcknowledge(false); } catch (error) { notify.error("确认失败", error); } finally { setWorking(false); } }}>已核对，允许继续</Button></AlertDialogFooter></AlertDialogContent></AlertDialog>
   </Page>;
 }
 

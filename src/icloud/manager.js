@@ -1,5 +1,6 @@
 import fs from "node:fs/promises";
 import path from "node:path";
+import * as log from "../logger.js";
 import { ApplicationError, ERROR_CODES } from "../application/errors.js";
 import { IcloudBrowser, ICLOUD_PROFILE, ICLOUD_RESOURCE } from "./browser.js";
 import { HOUR, IcloudError, validateIcloudConfig, validateDeleteEmails, mergeIcloudEmails, nextAllowedCreate } from "./model.js";
@@ -15,25 +16,38 @@ export class IcloudManager {
     // Existing settings retain the original one-address-per-interval behavior.
     this.data.config = validateIcloudConfig({ mode: "single", ...this.data.config });
     this.controller = new AbortController();
+    const wasWaitingForLogin = this.needsLogin();
+    this.clearExpiredCooldown(now());
     if (this.data.pendingDelete) {
-      this.data.status = "uncertain"; this.data.config.enabled = false;
+      this.data.status = "uncertain";
+      this.data.nextRunAt = null;
       this.data.lastMessage = `上次删除结果待核对：${this.data.pendingDelete.email}，请先同步列表`;
     } else if (this.data.pendingCreate) {
-      this.data.status = "uncertain"; this.data.config.enabled = false;
-      this.data.lastMessage = "上次创建结果待核对，请先同步列表";
+      this.data.status = "uncertain";
+      if (this.data.config.enabled && !wasWaitingForLogin) {
+        if ((this.data.nextRunAt ?? 0) <= now()) this.data.nextRunAt = this.nextReconcileAt(now());
+        this.data.lastMessage = `上次创建结果待核对：${this.data.pendingCreate.email}，将自动同步核对，期间不会重复创建`;
+      } else {
+        this.data.nextRunAt = null;
+        this.data.lastMessage = `上次创建结果待核对：${this.data.pendingCreate.email}，请先同步列表`;
+      }
     } else if (["running", "deleting"].includes(this.data.status)) {
       this.data.status = "idle";
     }
-    if (this.needsLogin()) this.data.nextRunAt = null;
-    else if (this.data.config.enabled && (this.data.nextRunAt ?? 0) <= now()) this.data.nextRunAt = Math.max(now() + this.data.config.intervalMinutes * 60_000, this.data.cooldownUntil ?? 0);
+    if (!this.canAutoSchedule() && !this.canAutoReconcile()) this.data.nextRunAt = null;
+    else if (this.canAutoSchedule() && (this.data.nextRunAt ?? 0) <= now()) {
+      this.data.nextRunAt = Math.max(now() + this.data.config.intervalMinutes * 60_000, this.data.cooldownUntil ?? 0);
+    }
     this.store.save(this.data);
   }
   state() {
     const d = this.data;
+    const now = this.now();
+    const cooldownUntil = d.cooldownUntil && d.cooldownUntil > now ? iso(d.cooldownUntil) : null;
     return { config: { ...d.config }, status: d.status, busy: !!this.pending,
       browserOpen: !!this.manual || !!this.browserRuns?.listActive().some(run => run.accountId === ICLOUD_RESOURCE),
-      bound: !!d.accountKey, nextRunAt: d.config.enabled ? iso(d.nextRunAt) : null,
-      cooldownUntil: iso(d.cooldownUntil), lastSyncAt: iso(d.lastSyncAt), lastMessage: d.lastMessage,
+      bound: !!d.accountKey, nextRunAt: (this.canAutoSchedule() || this.canAutoReconcile()) ? iso(d.nextRunAt) : null,
+      cooldownUntil, lastSyncAt: iso(d.lastSyncAt), lastMessage: d.lastMessage,
       pendingEmail: d.pendingCreate?.email ?? null, emails: d.emails, history: d.history };
   }
   persist() { this.store.save(this.data); this.onChanged(this.state()); }
@@ -43,19 +57,47 @@ export class IcloudManager {
   }
   active() { return !!this.pending || !!this.manual || !!this.browserRuns?.listActive().some(run => run.accountId === ICLOUD_RESOURCE); }
   needsLogin() { return !this.data.accountKey || ["needs_login", "not_logged_in"].includes(this.data.status); }
+  hasPendingReconcile() { return !!(this.data.pendingCreate || this.data.pendingDelete); }
+  clearExpiredCooldown(now = this.now()) {
+    if (this.data.cooldownUntil && this.data.cooldownUntil <= now) {
+      this.data.cooldownUntil = null;
+      if (this.data.status === "cooldown") this.data.status = "idle";
+    }
+  }
+  canAutoReconcile() {
+    return this.data.config.enabled && !this.needsLogin() && !this.data.pendingDelete && !!this.data.pendingCreate && this.data.nextRunAt != null;
+  }
+  canAutoSchedule() {
+    return this.data.config.enabled && !this.needsLogin() && !this.hasPendingReconcile() && this.data.status !== "paused";
+  }
+  nextReconcileAt(now = this.now()) {
+    const retryMinutes = Math.min(this.data.config.intervalMinutes, 5 * 2 ** Math.min(Math.max(this.data.failures, 1) - 1, 3));
+    return Math.max(this.data.cooldownUntil ?? 0, now + retryMinutes * 60_000);
+  }
+  nextScheduleAt(now = this.now()) {
+    return Math.max(now + this.data.config.intervalMinutes * 60_000, nextAllowedCreate(this.data, now));
+  }
   schedule() {
     if (this.timer) this.clearTimer(this.timer);
     this.timer = null;
-    if (this.stopping || !this.data.config.enabled || this.needsLogin()) return;
+    if (this.stopping || (!this.canAutoSchedule() && !this.canAutoReconcile())) return;
     const delay = Math.max(1000, (this.data.nextRunAt ?? this.now() + 60_000) - this.now());
     this.timer = this.setTimer(() => { this.timer = null; void this.tick().catch(() => {}); }, Math.min(delay, 2_147_483_647));
     this.timer?.unref?.();
   }
   async tick() {
-    if (this.stopping || !this.data.config.enabled || this.needsLogin()) return;
-    if (this.pending || this.manual || !this.canRun()) {
-      this.data.nextRunAt = this.now() + 60_000;
+    if (this.stopping || (!this.canAutoSchedule() && !this.canAutoReconcile())) return;
+    this.clearExpiredCooldown();
+    if (this.active() || !this.canRun()) {
+      this.data.nextRunAt = Math.max(this.data.cooldownUntil ?? 0, this.now() + 60_000);
       this.persist(); this.schedule(); return;
+    }
+    if (this.data.pendingCreate) {
+      if (this.data.nextRunAt > this.now()) {
+        this.schedule(); return;
+      }
+      try { await this.sync(); } catch { /* outcome is persisted by exclusive */ }
+      this.schedule(); return;
     }
     try { await this.create({ automatic: true }); } catch { /* outcome is persisted by exclusive */ }
     this.schedule();
@@ -68,13 +110,19 @@ export class IcloudManager {
     if (!Object.hasOwn(input, "batchSize")) config.batchSize = this.data.config.batchSize;
     if (this.pending) throw busyError();
     if (config.networkMode !== this.data.config.networkMode && this.active()) throw new IcloudError("validation", "请先关闭 iCloud 浏览器，再修改网络模式");
-    if (config.enabled && (this.data.pendingCreate || this.data.pendingDelete)) {
+    const wasEnabled = this.data.config.enabled;
+    if (config.enabled && !wasEnabled && this.hasPendingReconcile()) {
       throw new IcloudError("validation", "请先同步列表，完成待核对结果后再启用自动申请");
     }
-    const wasEnabled = this.data.config.enabled;
+    this.clearExpiredCooldown();
     this.data.config = config;
-    this.data.nextRunAt = config.enabled && !this.needsLogin() ? Math.max(this.now() + config.intervalMinutes * 60_000, nextAllowedCreate(this.data, this.now())) : null;
-    if (config.enabled && !this.needsLogin()) this.data.status = this.data.cooldownUntil > this.now() ? "cooldown" : "idle";
+    if (config.enabled && !this.needsLogin() && !this.hasPendingReconcile()) {
+      this.data.status = this.data.cooldownUntil > this.now() ? "cooldown" : "idle";
+      this.data.failures = 0;
+    }
+    this.data.nextRunAt = this.canAutoSchedule()
+      ? this.nextScheduleAt()
+      : (this.canAutoReconcile() ? this.data.nextRunAt : null);
     if (wasEnabled !== config.enabled) this.record("settings", "ok", config.enabled ? "已开启持续申请" : "已停止自动申请");
     this.persist(); this.schedule(); return this.state();
   }
@@ -114,13 +162,20 @@ export class IcloudManager {
   acknowledge() {
     if (this.pending) throw busyError();
     if (this.data.pendingDelete) throw new IcloudError("validation", "删除结果待核对，请同步列表确认");
-    this.data.pendingCreate = null; this.data.config.enabled = false; this.data.status = this.data.accountKey ? "idle" : "not_logged_in";
-    this.record("reconcile", "ok", "已手动确认待核对结果，自动申请保持关闭"); this.persist(); return this.state();
+    this.clearExpiredCooldown();
+    this.data.pendingCreate = null;
+    this.data.status = !this.data.accountKey ? "not_logged_in" : (this.data.cooldownUntil > this.now() ? "cooldown" : "idle");
+    this.data.nextRunAt = this.canAutoSchedule() ? this.nextScheduleAt() : null;
+    this.record("reconcile", "ok", this.data.config.enabled
+      ? "已手动确认待核对结果，自动申请将在设定间隔后继续"
+      : "已手动确认待核对结果，自动申请保持关闭");
+    this.persist(); this.schedule(); return this.state();
   }
   acceptList({ accountKey, emails }) {
     if (this.stopping) return;
     if (this.data.accountKey && this.data.accountKey !== accountKey) throw new IcloudError("account", "此 Profile 登录了不同的 Apple 账号，请登录原账号后再同步");
     const wasWaitingForLogin = this.needsLogin();
+    const wasBlocked = wasWaitingForLogin || ["uncertain", "paused"].includes(this.data.status);
     const pending = this.data.pendingCreate;
     const created = pending && emails.some(row => row.email.toLowerCase() === pending.email.toLowerCase());
     const merged = mergeIcloudEmails(this.data.emails, emails, created ? pending.email : null);
@@ -135,10 +190,16 @@ export class IcloudManager {
       this.data.pendingCreate = null;
       this.record("create", "ok", `创建成功：${pending.email}`);
     }
-    if (!this.data.pendingCreate && !this.data.pendingDelete && (wasWaitingForLogin || this.data.status === "uncertain")) this.data.status = "idle";
-    if (wasWaitingForLogin && this.data.config.enabled) {
-      this.data.nextRunAt = Math.max(this.now() + this.data.config.intervalMinutes * 60_000, nextAllowedCreate(this.data, this.now()));
+    this.clearExpiredCooldown();
+    if (!this.hasPendingReconcile() && wasBlocked) {
+      this.data.status = !wasWaitingForLogin && this.data.cooldownUntil > this.now() ? "cooldown" : "idle";
+    }
+    if (this.canAutoSchedule() && (wasBlocked || (!this.pending && this.data.nextRunAt == null))) {
+      this.data.nextRunAt = this.nextScheduleAt();
       if (!this.pending) this.schedule();
+    } else if (!this.pending && this.data.pendingCreate && !this.data.pendingDelete && this.data.config.enabled && this.data.nextRunAt == null) {
+      this.data.nextRunAt = this.nextReconcileAt();
+      this.schedule();
     }
     this.persist();
   }
@@ -200,35 +261,70 @@ export class IcloudManager {
   failed(action, error) {
     const d = this.data; const now = this.now();
     const wasWaitingForLogin = this.needsLogin();
+    const wasPaused = d.status === "paused";
     const kind = error.kind ?? "service";
-    if (["rate_limit", "limit"].includes(kind) && error.creationRejected === true && !d.pendingCreate?.confirmed) d.pendingCreate = null;
+    if (error.creationRejected === true && !d.pendingCreate?.confirmed) d.pendingCreate = null;
     // Reconciliation must not discard a server cooldown received after submit.
     this.rememberCooldown(error);
+    const detail = error instanceof IcloudError ? error.message : "iCloud 操作失败，请检查网络或打开官方页面确认";
     if (d.pendingDelete) {
-      d.status = "uncertain"; d.config.enabled = false; d.nextRunAt = null;
-      this.record("delete", "uncertain", `删除结果待核对：${d.pendingDelete.email}，已停止批量删除；请同步列表确认`); return;
+      d.status = "uncertain"; d.nextRunAt = null;
+      if (kind === "account") d.config.enabled = false;
+      const message = action === "sync"
+        ? `删除结果待核对（${d.pendingDelete.email}），同步失败：${detail}`
+        : `删除结果待核对：${d.pendingDelete.email}，已停止批量删除；请同步列表确认`;
+      this.record(action === "sync" ? "sync" : "delete", "uncertain", message); return;
     }
     if (d.pendingCreate) {
-      d.status = "uncertain"; d.config.enabled = false; d.nextRunAt = null;
-      this.record(action, "uncertain", "自动同步后仍无法确认创建结果，已暂停；请检查登录或网络后重试同步"); return;
+      d.status = "uncertain";
+      if (kind === "account") d.config.enabled = false;
+      const autoRetry = d.config.enabled && !wasWaitingForLogin && !["auth", "account", "format"].includes(kind);
+      if (autoRetry) {
+        d.failures += 1;
+        d.nextRunAt = this.nextReconcileAt(now);
+      } else {
+        d.nextRunAt = null;
+      }
+      const message = action === "sync"
+        ? (autoRetry
+          ? `待核对地址 ${d.pendingCreate.email} 同步失败（${detail}），将自动重试核对`
+          : `待核对地址 ${d.pendingCreate.email} 仍未确认：${detail}`)
+        : ["auth", "account"].includes(kind)
+        ? `待核对地址 ${d.pendingCreate.email} 尚未确认（${detail}），请先登录并同步列表`
+        : autoRetry
+        ? `自动同步后尚未确认 ${d.pendingCreate.email}，将自动重试核对，期间不会重复创建`
+        : `自动同步后仍无法确认 ${d.pendingCreate.email} 的创建结果，已暂停自动申请；请同步列表核对`;
+      this.record(action, "uncertain", message); return;
     }
-    d.failures += 1;
     if (["rate_limit", "limit"].includes(kind)) {
       d.status = "cooldown";
       d.failures = 0;
       d.nextRunAt = d.config.enabled ? Math.max(d.cooldownUntil, now + d.config.intervalMinutes * 60_000) : null;
-    } else if (["auth", "account"].includes(kind)) {
-      d.status = "needs_login"; d.config.enabled = false; d.nextRunAt = null;
-    } else if (["format", "close"].includes(kind) || d.failures >= 3) {
-      d.status = "paused"; d.config.enabled = false; d.nextRunAt = null;
+    } else if (kind === "account") {
+      d.status = "needs_login"; d.config.enabled = false; d.nextRunAt = null; d.failures = 0;
+    } else if (kind === "auth") {
+      d.status = "needs_login"; d.nextRunAt = null; d.failures = 0;
+    } else if (kind === "format") {
+      d.status = "paused"; d.nextRunAt = null; d.failures += 1;
     } else {
-      d.status = "idle"; d.nextRunAt = now + Math.max(d.config.intervalMinutes, Math.min(60, 5 * 2 ** (d.failures - 1))) * 60_000;
+      d.status = d.cooldownUntil > now ? "cooldown" : "idle";
+      if (action === "create") {
+        d.failures += 1;
+        const backoffMinutes = Math.max(d.config.intervalMinutes, Math.min(60, 5 * 2 ** Math.min(d.failures - 1, 4)));
+        d.nextRunAt = this.canAutoSchedule() ? Math.max(d.cooldownUntil ?? 0, now + backoffMinutes * 60_000) : null;
+      } else if (!this.canAutoSchedule()) {
+        d.nextRunAt = null;
+      } else if (d.nextRunAt == null) {
+        d.nextRunAt = this.nextScheduleAt(now);
+      }
     }
-    if (wasWaitingForLogin && d.config.enabled) {
+    if (wasWaitingForLogin) {
       d.status = d.accountKey ? "needs_login" : "not_logged_in"; d.nextRunAt = null;
+    } else if (wasPaused && !["auth", "account"].includes(kind)) {
+      d.status = "paused"; d.nextRunAt = null;
     }
     // Do not expose Playwright's raw call logs (which may contain URLs/identifiers).
-    this.record(action, kind, error instanceof IcloudError ? error.message : "iCloud 操作失败，请检查网络或打开官方页面确认");
+    this.record(action, kind, detail);
   }
   open({ operationId = null } = {}) {
     return this.exclusive("open", async () => {
@@ -269,13 +365,25 @@ export class IcloudManager {
   sync({ operationId = null } = {}) {
     return this.exclusive("sync", () => this.usingBrowser(operationId, async browser => {
       const list = await browser.sync(); this.acceptList(list);
+      let resolvedNote = null;
       if (this.data.pendingDelete) {
-        this.record("delete", "remaining", `邮箱仍在云端：${this.data.pendingDelete.email}，可重新发起删除`);
+        const remaining = this.data.pendingDelete;
         this.data.pendingDelete = null;
-        if (!this.data.pendingCreate) this.data.status = "idle";
+        resolvedNote = `邮箱仍在云端：${remaining.email}，可重新发起删除`;
+        this.record("delete", "remaining", resolvedNote);
+      }
+      if (this.data.pendingCreate) {
+        const absent = this.data.pendingCreate;
+        this.data.pendingCreate = null;
+        resolvedNote = `已同步 ${list.emails.length} 个 iCloud 邮箱；云端未找到待核对地址 ${absent.email}，已清除待核对标记`;
+        this.record("reconcile", "ok", resolvedNote);
+      }
+      if (resolvedNote) {
+        this.data.status = this.data.cooldownUntil > this.now() ? "cooldown" : "idle";
+        if (this.canAutoSchedule()) this.data.nextRunAt = this.nextScheduleAt();
       }
       this.data.failures = 0;
-      if (!this.data.pendingCreate) this.record("sync", "ok", `已同步 ${list.emails.length} 个 iCloud 邮箱`);
+      if (!resolvedNote) this.record("sync", "ok", `已同步 ${list.emails.length} 个 iCloud 邮箱`);
       return { ok: true };
     }));
   }
@@ -446,17 +554,31 @@ export class IcloudManager {
     }
   }
   async runNow({ operationId = null } = {}) {
+    if (this.pending) throw busyError();
     if (!this.data.config.enabled) throw new IcloudError("validation", "请先保存设置并开启自动申请");
     if (this.needsLogin()) throw new IcloudError("validation", "自动申请已开启，正在等待登录；请打开 iCloud 登录并同步列表");
+    if (this.hasPendingReconcile()) throw new IcloudError("validation", "请先同步列表核对上次操作结果，再执行自动申请");
     if (this.manual) throw new IcloudError("validation", "请先关闭手动 iCloud 浏览器，再立即执行自动申请");
     return this.create({ operationId, automatic: true, immediate: true });
   }
   create({ operationId = null, automatic = false, immediate = false } = {}) {
     const previous = { nextRunAt: this.data.nextRunAt, cooldownUntil: this.data.cooldownUntil, attempts: this.data.attempts };
     let count = 0;
+    let deferred = false;
     return this.exclusive("create", async () => {
       if (this.data.pendingDelete) throw new IcloudError("validation", "删除结果待核对，请先同步列表");
       if (automatic && !this.data.config.enabled) return { ok: true };
+      this.clearExpiredCooldown();
+      const allowedAt = nextAllowedCreate(this.data, this.now());
+      if (!immediate && allowedAt > this.now()) {
+        if (automatic) {
+          deferred = true;
+          this.data.nextRunAt = Math.max(this.data.nextRunAt ?? 0, allowedAt);
+          if (this.data.cooldownUntil > this.now()) this.data.status = "cooldown";
+          return { ok: true, count: 0, deferred: true };
+        }
+        throw new IcloudError("rate_limit", "申请仍在冷却中，等待后再试", allowedAt);
+      }
       if (automatic) {
         if (this.timer) this.clearTimer(this.timer);
         this.timer = null;
@@ -464,8 +586,6 @@ export class IcloudManager {
         this.record("round", "started", immediate ? "开始立即执行一轮，成功申请后重新计时；未成功则保留原等待时间" : "开始执行自动申请，本轮结束后重新计算下次申请时间");
         this.persist();
       }
-      const allowedAt = nextAllowedCreate(this.data, this.now());
-      if (!immediate && allowedAt > this.now()) throw new IcloudError("rate_limit", "申请仍在冷却中，等待后再试", allowedAt);
       return this.usingBrowser(operationId, async browser => {
         const config = { ...this.data.config };
         const target = !automatic || config.mode === "single" ? 1 : config.mode === "batch" ? config.batchSize : Infinity;
@@ -500,7 +620,7 @@ export class IcloudManager {
             } catch (error) {
               creationError = error;
               this.rememberCooldown(error);
-              if (["rate_limit", "limit"].includes(error.kind) && error.creationRejected === true && !this.data.pendingCreate?.confirmed) {
+              if (error.creationRejected === true && !this.data.pendingCreate?.confirmed) {
                 this.data.pendingCreate = null;
               }
               this.record("sync", "started", "本次申请未正常完成，正在自动同步列表确认结果");
@@ -521,7 +641,10 @@ export class IcloudManager {
               if (!found || ["rate_limit", "limit", "auth", "account", "cancelled"].includes(creationError.kind)) throw creationError;
               this.record("reconcile", "ok", "已自动同步确认地址创建成功，继续本轮申请");
             }
-            if (!found) throw new IcloudError("uncertain", "创建后尚未在列表中确认，请稍后同步核对");
+            if (!found) {
+              log.warn(`[iCloud] 创建后核对未找到地址: confirmed=${Boolean(this.data.pendingCreate?.confirmed)} listCount=${list?.emails?.length ?? 0}`);
+              throw new IcloudError("uncertain", "创建后尚未在列表中确认，请稍后同步核对");
+            }
             this.data.failures = 0; this.data.cooldownUntil = null;
             if (automatic && config.mode !== "single") this.record("round", "ok", `本轮已申请 ${count}${Number.isFinite(target) ? ` / ${target}` : ""} 个邮箱`);
             this.persist();
@@ -539,15 +662,18 @@ export class IcloudManager {
       });
     }, () => {
       // Finalize after reconciliation, browser cleanup and failure handling.
+      if (deferred || this.data.pendingCreate) return;
       if (immediate && count === 0) {
         this.data.cooldownUntil = previous.cooldownUntil;
         this.data.attempts = previous.attempts;
-        this.data.nextRunAt = this.data.config.enabled ? previous.nextRunAt : null;
+        this.data.nextRunAt = this.canAutoSchedule() ? previous.nextRunAt : null;
         if (this.data.status === "cooldown" && !(this.data.cooldownUntil > this.now())) this.data.status = "idle";
-        if (this.data.config.enabled) this.record("round", "unchanged", "本轮未成功申请邮箱，保留原冷却和下次自动申请时间");
-      } else if (this.data.config.enabled) {
+        if (this.canAutoSchedule()) this.record("round", "unchanged", "本轮未成功申请邮箱，保留原冷却和下次自动申请时间");
+      } else if (this.canAutoSchedule()) {
         this.data.nextRunAt = Math.max(this.data.nextRunAt ?? 0, this.data.cooldownUntil ?? 0,
           this.now() + this.data.config.intervalMinutes * 60_000);
+      } else {
+        this.data.nextRunAt = null;
       }
     });
   }

@@ -521,7 +521,7 @@ export class RawCdpConnection {
         this.pending.delete(id);
         reject(new Error(`Chrome CDP 命令超时：${method}`));
       }, timeoutMs);
-      this.pending.set(id, { resolve, reject, timer });
+      this.pending.set(id, { resolve, reject, timer, sessionId });
       this.socket.send(JSON.stringify(payload), (error) => {
         if (!error) return;
         const pending = this.pending.get(id);
@@ -563,6 +563,24 @@ export class RawCdpConnection {
         pending.resolve(message.result);
       }
       return;
+    }
+
+    if (
+      message.method === "Target.detachedFromTarget" &&
+      typeof message.params?.sessionId === "string"
+    ) {
+      const detachedSessionId = message.params.sessionId;
+      for (const [id, pending] of this.pending.entries()) {
+        if (pending.sessionId !== detachedSessionId) continue;
+        clearTimeout(pending.timer);
+        this.pending.delete(id);
+        const error = new Error(
+          "Chrome CDP 错误 -32001: Session with given id not found."
+        );
+        error.code = -32001;
+        error.cdpMessage = "Session with given id not found.";
+        pending.reject(error);
+      }
     }
 
     for (const handler of this.eventHandlers) handler(message);

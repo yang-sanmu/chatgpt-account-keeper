@@ -70,9 +70,11 @@ export function retryAfterTime(value, now = Date.now()) {
 
 export function classifyIcloudFailure({ status, body, text = "", retryAfter }, now = Date.now()) {
   // Only inspect explicit error fields: labels/notes in successful responses are untrusted user content.
-  const errorText = [text, body?.error?.errorCode, body?.error?.errorMessage, body?.error?.message,
-    body?.errorCode, body?.errorMessage].filter(value => typeof value === "string").join(" ").slice(0, 4000);
-  if (status === 429 || body?.error?.errorCode === "-41015" || /too many|rate.?limit|throttl|过于频繁|频率|每小时|一小时/i.test(errorText)) {
+  const errorText = [text, body?.error?.errorCode, body?.error?.errorMessage, body?.error?.message, body?.error?.reason,
+    body?.errorCode, body?.errorMessage, body?.reason]
+    .filter(value => typeof value === "string" || typeof value === "number")
+    .map(String).join(" ").slice(0, 4000);
+  if (status === 429 || String(body?.error?.errorCode ?? "") === "-41015" || /too many|rate.?limit|throttl|过于频繁|频率|每小时|一小时/i.test(errorText)) {
     return new IcloudError("rate_limit", "iCloud 暂时限制创建频率，冷却后再试", retryAfterTime(retryAfter, now));
   }
   if (/maximum|limit.*reach|reach.*limit|quota|上限|达到.*限制|太多.*地址/i.test(errorText)) {

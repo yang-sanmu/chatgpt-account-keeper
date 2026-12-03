@@ -161,16 +161,23 @@ test("unverified delete survives restart, pauses automation and resolves on expl
   overrides.onDelete = () => { overrides.syncError = new IcloudError("service", "同步失败"); };
   await assert.rejects(manager.delete({ emails: ["old@example.com"] }), /同步失败/);
   assert.equal(manager.state().status, "uncertain");
-  assert.equal(manager.state().config.enabled, false);
+  assert.equal(manager.state().config.enabled, true, "uncertain delete pauses scheduling without wiping user preference");
+  assert.equal(manager.state().nextRunAt, null);
+  assert.equal(manager.timer, null);
   assert.equal(saved().pendingDelete.email, "old@example.com");
   assert.equal(manager.state().emails.length, 1);
   await assert.rejects(manager.create(), /先同步/);
+  await manager.tick();
   assert.equal(calls.creates, 0);
   const restarted = new IcloudManager(options); t.after(() => restarted.shutdown());
   assert.equal(restarted.state().status, "uncertain");
+  assert.equal(restarted.state().nextRunAt, null);
+  assert.equal(restarted.timer, null);
   delete overrides.syncError;
   await restarted.sync();
   assert.equal(restarted.state().status, "idle");
+  assert.equal(restarted.state().config.enabled, true);
+  assert.notEqual(restarted.state().nextRunAt, null);
   assert.equal(saved().pendingDelete, null);
   assert.equal(calls.deletes.length, 1, "restart only reconciles; never replays a delete");
 });
@@ -550,12 +557,12 @@ for (const outcome of ["limit", "network", "auth", "stop"]) {
     overrides.onClose = () => clock(NOW + 15 * 60_000);
     if (["network", "auth"].includes(outcome)) await assert.rejects(manager.runNow());
     else assert.equal((await manager.runNow()).count, 0);
-    const enabled = ["limit", "network"].includes(outcome);
-    assert.equal(manager.state().config.enabled, enabled);
+    const scheduled = ["limit", "network"].includes(outcome);
+    assert.equal(manager.state().config.enabled, outcome !== "stop");
     assert.equal(saved().cooldownUntil, null);
-    assert.equal(saved().nextRunAt, enabled ? NOW + HOUR : null);
+    assert.equal(saved().nextRunAt, scheduled ? NOW + HOUR : null);
     assert.deepEqual(saved().attempts, []);
-    if (!enabled) assert.equal(manager.timer, null);
+    if (!scheduled) assert.equal(manager.timer, null);
     if (outcome === "limit") assert.equal(manager.state().status, "idle");
     if (outcome === "auth") assert.equal(manager.state().status, "needs_login");
   });
@@ -635,7 +642,9 @@ test("a reconciliation limit does not hide an authentication failure", async t =
   };
   await assert.rejects(manager.runNow(), error => error.kind === "auth");
   assert.equal(calls.creates, 1);
-  assert.equal(manager.state().config.enabled, false);
+  assert.equal(manager.state().config.enabled, true);
+  assert.equal(manager.state().nextRunAt, null);
+  assert.equal(manager.timer, null);
   assert.equal(manager.state().status, "needs_login");
   assert.equal(manager.state().cooldownUntil, new Date(NOW + 2 * HOUR).toISOString());
 });
@@ -797,7 +806,10 @@ test("persistent malformed lists stop after three reconciliation attempts and pr
   assert.equal(calls.syncs, 9);
   assert.equal(manager.state().emails.filter(row => row.usage === "unused").length, 4);
   assert.equal(manager.state().pendingEmail, "new5@example.com");
-  assert.equal(manager.state().config.enabled, false);
+  assert.equal(manager.state().status, "uncertain");
+  assert.equal(manager.state().nextRunAt, null);
+  assert.equal(manager.timer, null);
+  assert.equal(manager.state().config.enabled, true);
 });
 
 for (const kind of ["auth", "account", "rate_limit", "limit", "cancelled"]) {
@@ -865,14 +877,21 @@ for (const scenario of ["limit then auth", "timeout then limit"]) {
       throw new IcloudError("timeout", "未收到创建结果");
     };
     await assert.rejects(manager.create({ automatic: true }));
-    assert.equal(manager.state().config.enabled, false);
+    assert.equal(manager.state().config.enabled, true);
     assert.equal(manager.state().status, scenario === "limit then auth" ? "needs_login" : "uncertain");
     assert.equal(manager.state().cooldownUntil, new Date(NOW + 2 * HOUR).toISOString());
+    if (scenario === "limit then auth") {
+      assert.equal(manager.state().nextRunAt, null);
+      assert.equal(manager.timer, null);
+    } else {
+      assert.equal(manager.state().nextRunAt, new Date(NOW + 2 * HOUR).toISOString());
+      assert.notEqual(manager.timer, null);
+    }
     const restarted = new IcloudManager(options); t.after(() => restarted.shutdown());
     overrides.syncError = null;
     if (scenario === "timeout then limit") remote.emails.push(...parseIcloudList(payload([raw("new1", { createTimestamp: NOW })])));
     await restarted.sync();
-    restarted.saveConfig({ ...restarted.state().config, enabled: true });
+    assert.equal(restarted.state().config.enabled, true);
     assert.equal(restarted.state().nextRunAt, new Date(NOW + 2 * HOUR).toISOString());
   });
 }
@@ -904,9 +923,13 @@ for (const kind of ["limit", "timeout"]) {
     await manager.tick();
     assert.equal(calls.creates, 3);
     assert.equal(manager.state().emails.filter(row => row.usage === "unused").length, 2);
-    assert.equal(manager.state().config.enabled, kind === "limit");
+    assert.equal(manager.state().config.enabled, true);
     assert.equal(manager.state().status, kind === "limit" ? "cooldown" : "uncertain");
     assert.equal(manager.state().pendingEmail, kind === "limit" ? null : "new3@example.com");
+    if (kind === "timeout") {
+      assert.equal(manager.state().nextRunAt, new Date(NOW + 5 * 60_000).toISOString());
+      assert.notEqual(manager.timer, null);
+    }
   });
 }
 
@@ -938,8 +961,11 @@ test("429 and generic quantity limits retain automation and respect cooldown", a
 test("lost create acknowledgement survives restart and reconciles without another create", async t => {
   const { manager, remote, options, calls } = fixture(t, { createError: new IcloudError("timeout", "模拟超时") });
   await assert.rejects(manager.create());
-  assert.equal(manager.state().status, "uncertain"); assert.equal(manager.state().config.enabled, false);
+  assert.equal(manager.state().status, "uncertain");
+  assert.equal(manager.state().nextRunAt, new Date(NOW + 5 * 60_000).toISOString());
+  assert.notEqual(manager.timer, null);
   const restarted = new IcloudManager(options); t.after(() => restarted.shutdown());
+  await restarted.tick(); assert.equal(calls.creates, 1, "background tick before reconcile time must not create again");
   await assert.rejects(restarted.create()); assert.equal(calls.creates, 1);
   remote.emails.push(...parseIcloudList(payload([raw("new1", { createTimestamp: NOW })])));
   assert.equal((await restarted.create()).reconciled, true);
@@ -1018,13 +1044,25 @@ for (const kind of ["timeout", "service"]) {
   });
 }
 
-test("authentication expiry stops scheduling and never erases cached rows", async t => {
-  const overrides = {}; const { manager } = fixture(t, overrides);
+test("authentication expiry pauses scheduling without wiping enabled preference and resumes after re-login sync", async t => {
+  const overrides = {}; const { manager, calls } = fixture(t, overrides);
   await manager.sync(); manager.saveConfig({ ...ICLOUD_DEFAULT_CONFIG, enabled: true });
   overrides.syncError = classifyIcloudFailure({ status: 421 }, NOW);
   await assert.rejects(manager.sync());
-  assert.equal(manager.state().status, "needs_login"); assert.equal(manager.state().config.enabled, false);
+  assert.equal(manager.state().status, "needs_login");
+  assert.equal(manager.state().config.enabled, true);
+  assert.equal(manager.state().nextRunAt, null);
+  assert.equal(manager.timer, null);
   assert.equal(manager.state().emails.length, 1);
+  const launchesBeforeTick = calls.launches.length;
+  await manager.tick();
+  assert.equal(calls.launches.length, launchesBeforeTick, "must not launch background Chrome while logged out");
+  delete overrides.syncError;
+  await manager.sync();
+  assert.equal(manager.state().status, "idle");
+  assert.equal(manager.state().config.enabled, true);
+  assert.notEqual(manager.state().nextRunAt, null);
+  assert.notEqual(manager.timer, null);
 });
 
 test("a navigation interrupted by closing the browser is cancelled instead of retried", async () => {
@@ -1181,4 +1219,235 @@ test("cancelDelete during initial sync stops before touching any address", async
   assert.deepEqual(result.remainingEmails, ["old@example.com"]);
   assert.equal(calls.deletes.length, 0);
   assert.equal(manager.state().emails.length, 1);
+});
+
+test("explicit manual sync clears an absent pendingCreate, records reconciliation and resumes scheduling", async t => {
+  const data = initialIcloudData();
+  data.accountKey = "test-account";
+  data.config = { ...ICLOUD_DEFAULT_CONFIG, enabled: true, mode: "until_limit", intervalMinutes: 61 };
+  data.status = "uncertain";
+  data.pendingCreate = { email: "shoals_worth_0q@icloud.com", at: NOW - HOUR, confirmed: true };
+  const { manager, saved, calls } = fixture(t, { data });
+  assert.equal(manager.state().status, "uncertain");
+  assert.equal(manager.state().pendingEmail, "shoals_worth_0q@icloud.com");
+  assert.equal(manager.state().nextRunAt, new Date(NOW + 5 * 60_000).toISOString());
+  await manager.tick();
+  assert.equal(calls.launches.length, 0, "early tick before reconcile time must wait without launching Chrome");
+
+  await manager.sync();
+  assert.equal(manager.state().pendingEmail, null);
+  assert.equal(saved().pendingCreate, null);
+  assert.equal(manager.state().status, "idle");
+  assert.equal(manager.state().config.enabled, true);
+  assert.equal(manager.state().nextRunAt, new Date(NOW + 61 * 60_000).toISOString());
+  assert.notEqual(manager.timer, null);
+  assert.match(manager.state().lastMessage, /云端未找到待核对地址 shoals_worth_0q@icloud\.com/);
+  assert.equal(manager.state().history[0].action, "reconcile");
+});
+
+test("failed manual sync while pendingCreate exists preserves the actual error reason", async t => {
+  const data = initialIcloudData();
+  data.accountKey = "test-account";
+  data.status = "uncertain";
+  data.pendingCreate = { email: "shoals_worth_0q@icloud.com", at: NOW - HOUR, confirmed: true };
+  const { manager } = fixture(t, { data, syncError: new IcloudError("auth", "请打开 iCloud 浏览器手动登录，选择保持登录后同步列表") });
+  await assert.rejects(manager.sync(), /手动登录/);
+  assert.equal(manager.state().status, "uncertain");
+  assert.equal(manager.state().pendingEmail, "shoals_worth_0q@icloud.com");
+  assert.match(manager.state().lastMessage, /请打开 iCloud 浏览器手动登录/);
+});
+
+test("repeated transient failures back off without permanently disabling auto-scheduling", async t => {
+  const overrides = { syncError: new IcloudError("service", "网络暂时中断") };
+  const { manager, clock } = fixture(t, overrides);
+  delete overrides.syncError;
+  await manager.sync();
+  manager.saveConfig({ ...ICLOUD_DEFAULT_CONFIG, enabled: true, mode: "until_limit", intervalMinutes: 15 });
+  overrides.syncError = new IcloudError("timeout", "打开 iCloud 页面超时");
+
+  for (let i = 1; i <= 5; i++) {
+    clock(NOW + i * 2 * HOUR);
+    await manager.tick();
+    assert.equal(manager.state().config.enabled, true, `failure #${i} must keep automation enabled`);
+    assert.equal(manager.state().status, "idle");
+    assert.notEqual(manager.state().nextRunAt, null);
+    assert.notEqual(manager.timer, null);
+  }
+});
+
+test("early scheduled tick before cooldownUntil defers to cooldownUntil instead of adding another interval", async t => {
+  const timers = new Map();
+  const overrides = {
+    managerOptions: {
+      setTimer: (callback, delay) => { const token = {}; timers.set(token, { callback, delay }); return token; },
+      clearTimer: token => timers.delete(token),
+    },
+  };
+  const { manager, clock, calls } = fixture(t, overrides);
+  await manager.sync();
+  manager.saveConfig({ ...ICLOUD_DEFAULT_CONFIG, enabled: true, mode: "until_limit", intervalMinutes: 61 });
+  const cooldownAt = NOW + HOUR;
+  manager.data.cooldownUntil = cooldownAt;
+  manager.data.nextRunAt = cooldownAt;
+  manager.data.status = "cooldown";
+
+  // Simulate setTimeout waking 5ms before cooldownUntil.
+  clock(cooldownAt - 5);
+  await manager.tick();
+  assert.equal(calls.launches.length, 1, "must not launch Chrome before cooldown expires");
+  assert.equal(manager.state().nextRunAt, new Date(cooldownAt).toISOString());
+  assert.equal(manager.state().status, "cooldown");
+  assert.equal(timers.get(manager.timer).delay, 1000);
+});
+
+test("tick defers when an active browserRun is still closing instead of failing with close error", async t => {
+  let activeRuns = [{ accountId: "icloud_primary", browserRunId: "run-1" }];
+  const { manager, calls } = fixture(t, {
+    managerOptions: {
+      browserRuns: { listActive: () => activeRuns },
+    },
+  });
+  activeRuns = [];
+  await manager.sync();
+  manager.saveConfig({ ...ICLOUD_DEFAULT_CONFIG, enabled: true, mode: "until_limit", intervalMinutes: 61 });
+  activeRuns = [{ accountId: "icloud_primary", browserRunId: "run-1" }];
+  await manager.tick();
+  assert.equal(calls.launches.length, 1, "deferred while browserRun is still active");
+  assert.equal(manager.state().config.enabled, true);
+  assert.equal(manager.state().status, "idle");
+  assert.equal(manager.state().nextRunAt, new Date(NOW + 60_000).toISOString());
+});
+
+test("reserve response tracks success, marks definite non-5xx rejections, and keeps 5xx uncertain", async () => {
+  const browser = new IcloudBrowser({});
+  const reserveUrl = new URL("https://maildomainws.icloud.com.cn/v2/hme/reserve");
+  const postReq = { method: () => "POST", postDataJSON: () => ({ hme: "cand@example.com" }) };
+
+  browser.submittedCandidate = "cand@example.com";
+  await browser.readResponse({ status: () => 200, headers: () => ({}), json: async () => ({ success: true }), request: () => postReq }, reserveUrl, 1);
+  assert.equal(browser.reservedCandidate, "cand@example.com");
+  assert.equal(browser.failure, null);
+
+  browser.failure = null; browser.reservedCandidate = null;
+  await browser.readResponse({ status: () => 400, headers: () => ({}), json: async () => ({ success: false }), request: () => postReq }, reserveUrl, 2);
+  assert.equal(browser.failure.kind, "service");
+  assert.equal(browser.failure.creationRejected, true);
+
+  browser.failure = null;
+  await browser.readResponse({ status: () => 500, headers: () => ({}), json: async () => ({ success: false }), request: () => postReq }, reserveUrl, 3);
+  assert.equal(browser.failure.kind, "service");
+  assert.equal(browser.failure.creationRejected, undefined, "5xx response must keep creation uncertain");
+
+  browser.failure = null; browser.reservedCandidate = null;
+  await browser.readResponse({ status: () => 200, headers: () => ({}), json: async () => ({}), request: () => postReq }, reserveUrl, 4);
+  assert.equal(browser.reservedCandidate, null);
+  assert.equal(browser.failure.kind, "uncertain");
+  assert.equal(classifyIcloudFailure({ status: 200, body: { success: false, error: { errorCode: -41015 } } }, NOW).kind, "rate_limit");
+  assert.equal(classifyIcloudFailure({ status: 200, body: { success: false, reason: "RATE_LIMITED" } }, NOW).kind, "rate_limit");
+});
+
+test("expired cooldown is cleared on restart and acknowledge preserves enabled scheduling", async t => {
+  const data = initialIcloudData();
+  data.accountKey = "test-account";
+  data.status = "cooldown";
+  data.cooldownUntil = NOW - 60_000;
+  data.config = { ...ICLOUD_DEFAULT_CONFIG, enabled: true, intervalMinutes: 61 };
+  const { manager } = fixture(t, { data });
+  assert.equal(manager.state().status, "idle");
+  assert.equal(manager.state().cooldownUntil, null);
+
+  manager.data.pendingCreate = { email: "pending@example.com", at: NOW - 10_000, confirmed: false };
+  manager.data.status = "uncertain";
+  manager.data.nextRunAt = null;
+  const afterAck = manager.acknowledge();
+  assert.equal(afterAck.pendingEmail, null);
+  assert.equal(afterAck.status, "idle");
+  assert.equal(afterAck.config.enabled, true);
+  assert.equal(afterAck.nextRunAt, new Date(NOW + 61 * 60_000).toISOString());
+});
+
+test("transient sync failure while paused keeps scheduling paused until sync succeeds", async t => {
+  const overrides = {};
+  const { manager } = fixture(t, overrides);
+  await manager.sync();
+  manager.saveConfig({ ...ICLOUD_DEFAULT_CONFIG, enabled: true, intervalMinutes: 61 });
+  overrides.syncError = new IcloudError("format", "iCloud 列表格式不受支持");
+  await assert.rejects(manager.sync(), error => error.kind === "format");
+  assert.equal(manager.state().status, "paused");
+  assert.equal(manager.state().nextRunAt, null);
+  assert.equal(manager.timer, null);
+
+  for (const error of [new IcloudError("timeout", "打开 iCloud 页面超时"), new IcloudError("rate_limit", "暂时限流", NOW + HOUR)]) {
+    overrides.syncError = error;
+    await assert.rejects(manager.sync());
+    assert.equal(manager.state().status, "paused", "failed sync must not un-pause automation");
+    assert.equal(manager.state().nextRunAt, null);
+    assert.equal(manager.timer, null);
+  }
+
+  delete overrides.syncError;
+  await manager.sync();
+  assert.equal(manager.state().status, "cooldown");
+  assert.equal(manager.state().config.enabled, true);
+  assert.notEqual(manager.state().nextRunAt, null);
+  assert.notEqual(manager.timer, null);
+});
+
+for (const present of [false, true]) {
+  test(`scheduled tick automatically reconciles pendingCreate when ${present ? "present" : "absent"} without creating again`, async t => {
+    const overrides = { createError: new IcloudError("timeout", "未收到创建响应") };
+    const { manager, remote, calls, clock } = fixture(t, overrides);
+    await manager.sync();
+    manager.saveConfig({ ...ICLOUD_DEFAULT_CONFIG, enabled: true, mode: "until_limit", intervalMinutes: 61 });
+    await assert.rejects(manager.runNow(), error => error.kind === "timeout");
+    assert.equal(calls.creates, 1);
+    assert.equal(manager.state().status, "uncertain");
+    assert.equal(manager.state().pendingEmail, "new1@example.com");
+    const reconcileAt = NOW + 5 * 60_000;
+    assert.equal(manager.state().nextRunAt, new Date(reconcileAt).toISOString());
+    assert.notEqual(manager.timer, null);
+
+    // Transient sync failure backs off instead of freezing forever.
+    overrides.syncError = new IcloudError("timeout", "网络超时");
+    clock(reconcileAt);
+    await manager.tick();
+    assert.equal(calls.creates, 1);
+    assert.equal(manager.state().status, "uncertain");
+    assert.equal(manager.state().pendingEmail, "new1@example.com");
+    const retryAt = reconcileAt + 10 * 60_000;
+    assert.equal(manager.state().nextRunAt, new Date(retryAt).toISOString());
+
+    delete overrides.syncError;
+    if (present) remote.emails.push(...parseIcloudList(payload([raw("new1", { createTimestamp: NOW })])));
+    clock(retryAt);
+    await manager.tick();
+    assert.equal(calls.creates, 1, "reconcile tick must only sync, never submit another create");
+    assert.equal(manager.state().pendingEmail, null);
+    assert.equal(manager.state().status, "idle");
+    assert.equal(manager.state().config.enabled, true);
+    assert.equal(manager.state().nextRunAt, new Date(retryAt + 61 * 60_000).toISOString());
+    assert.notEqual(manager.timer, null);
+    if (present) {
+      assert.equal(manager.state().emails.find(row => row.id === "new1").usage, "unused");
+    } else {
+      assert.equal(manager.state().history[0].action, "reconcile");
+    }
+  });
+}
+
+test("auto-reconcile stops retrying when background sync hits auth failure", async t => {
+  const data = initialIcloudData();
+  data.accountKey = "test-account";
+  data.config = { ...ICLOUD_DEFAULT_CONFIG, enabled: true, mode: "until_limit", intervalMinutes: 61 };
+  data.status = "uncertain";
+  data.pendingCreate = { email: "pending@example.com", at: NOW - 10 * 60_000, confirmed: true };
+  const overrides = { data, syncError: new IcloudError("auth", "需要手动登录") };
+  const { manager, clock } = fixture(t, overrides);
+  assert.equal(manager.state().nextRunAt, new Date(NOW + 5 * 60_000).toISOString());
+  clock(NOW + 5 * 60_000);
+  await manager.tick();
+  assert.equal(manager.state().status, "uncertain");
+  assert.equal(manager.state().pendingEmail, "pending@example.com");
+  assert.equal(manager.state().nextRunAt, null);
+  assert.equal(manager.timer, null);
 });

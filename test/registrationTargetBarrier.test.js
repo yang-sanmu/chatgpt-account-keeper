@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import { installRegistrationTargetBarrier } from "../scripts/registration-target-barrier.mjs";
-import { installIdentityBarrierOnEndpoint } from "../src/browser.js";
+import { installIdentityBarrierOnEndpoint, RawCdpConnection } from "../src/browser.js";
 
 const options = { endpoint: "ws://127.0.0.1:12345/devtools/browser/test", accountId: "fixture",
   timezoneId: "Asia/Tokyo", locale: "en-US", identity: { userAgent: "fixture", platform: "Win32", metadata: { brands: [] } } };
@@ -188,4 +188,44 @@ test("remote control endpoints are rejected before connection", async () => {
   await assert.rejects(installRegistrationTargetBarrier({ ...options, endpoint: "ws://example.com/" }, {
     connect: () => assert.fail("must stay local"),
   }), /local endpoint/);
+});
+
+test("detached shared_worker during UA-CH setup settles as missing session without closing the browser", async () => {
+  const socket = new EventEmitter();
+  socket.readyState = 1; // WebSocket.OPEN
+  socket.close = () => { socket.readyState = 3; socket.emit("close", 1000, Buffer.from("")); };
+  const sent = [];
+  socket.send = (raw, callback) => {
+    const msg = JSON.parse(raw);
+    sent.push(msg);
+    callback?.();
+    if (msg.method === "Target.setAutoAttach" || msg.method === "Target.getTargets") {
+      queueMicrotask(() => socket.emit("message", Buffer.from(JSON.stringify({ id: msg.id, result: {} }))));
+    } else if (msg.sessionId === "sw-1" && msg.method === "Runtime.runIfWaitingForDebugger") {
+      // Simulate Chromium detaching a dying shared_worker without replying to Emulation.setUserAgentOverride.
+      queueMicrotask(() => socket.emit("message", Buffer.from(JSON.stringify({
+        method: "Target.detachedFromTarget",
+        params: { sessionId: "sw-1", targetId: "sw-target-1" },
+      }))));
+    }
+  };
+  const connection = new RawCdpConnection(socket);
+  const context = new EventEmitter();
+  context.closeCount = 0;
+  context.close = async () => { context.closeCount++; context.emit("close"); };
+
+  const barrier = await installIdentityBarrierOnEndpoint(options, { connect: async () => connection });
+  barrier.attachContext(context);
+  socket.emit("message", Buffer.from(JSON.stringify({
+    method: "Target.attachedToTarget",
+    params: {
+      sessionId: "sw-1",
+      targetInfo: { type: "shared_worker", targetId: "sw-target-1" },
+      waitingForDebugger: true,
+    },
+  })));
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.equal(context.closeCount, 0, "a detached shared_worker must not close the browser");
+  assert.ok(sent.some(msg => msg.method === "Emulation.setUserAgentOverride" && msg.sessionId === "sw-1"));
+  barrier.close();
 });

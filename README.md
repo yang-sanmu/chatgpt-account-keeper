@@ -2,19 +2,15 @@
 
 ChatGPT 多账号的桌面管理与后台自动对话工具。每个账号使用独立的 Google Chrome Profile；管理端不监听任何端口，也不加载任何远端内容。
 
-> Windows、Linux x64、macOS Apple Silicon/Intel 均有独立发布门禁。仓库仍保留旧 Express 管理页作为过渡兼容入口；正式安装包只包含管理端、私有 Node Agent 和本地 IPC，不会包含旧管理页。
+> Windows、Linux x64、macOS Apple Silicon/Intel 均有独立发布门禁。正式安装包只包含管理端、私有 Node Agent 和本地 IPC。
 
 ## 架构
 
-管理端已迁移到 Rust + Tauri（见 [迁移计划](docs/TAURI_MIGRATION_PLAN.md)）。`app/` 是当前
-0.2.x 客户端，`desktop/` 仅保留旧 0.1.x Avalonia 历史代码，已停止维护和验收。首个 Tauri `v0.2.0` 不提供从
-Avalonia 应用内升级的桥接包，旧版用户需退出 Avalonia 后手动安装；两条版本线继续使用
-相同的数据目录和 IPC v1 契约。
+管理端为 Rust + Tauri（`app/`）。
 
 ```text
 管理端
-desktop/  Avalonia 12 · .NET 10 NativeAOT · VeloPack   ← 历史 0.1.x，不再维护
-app/      Tauri 2 · Rust · React                       ← 当前版 0.2.x
+app/      Tauri 2 · Rust · React
                     │
         Named Pipe / Unix Domain Socket
         IPC v1 · 协议 1.8 · 80 方法 / 20 事件
@@ -136,7 +132,7 @@ curl -x proxy.example.com:3000 -U "user:password" ipinfo.io
 
 - Node.js `24.11.1`（见 `.node-version`）
 - 本机 Google Chrome
-- Windows Chrome broker 与独立网络工具：.NET SDK 10（现有版本固定文件为 `desktop/global.json`，不要求构建 Avalonia）
+- Windows Chrome broker：.NET SDK 10（版本固定文件为 `tools/chrome-launcher/global.json`）
 - Tauri 客户端：Rust 稳定版 + 平台 WebView 依赖
   （Windows 需 MSVC C++ 生成工具与 WebView2；Linux 需 `libwebkit2gtk-4.1-dev`）
 
@@ -165,7 +161,7 @@ cargo run --example containment_spike   # 关闭 job 句柄必须回收整棵进
 cargo run --example agent_handshake     # 用真 Agent 跑通 hello / bootstrap / accounts.list
 ```
 
-开发 Tauri 客户端时，在 `app/` 下运行 `npm run tauri dev`。Avalonia 不再列入开发、构建或回归要求；旧代码仅供历史参考。安装包使用私有 Node，用户无需自行安装 Git、Node、npm、.NET 或 Playwright 浏览器。
+开发 Tauri 客户端时，在 `app/` 下运行 `npm run tauri dev`。安装包使用私有 Node，用户无需自行安装 Git、Node、npm、.NET 或 Playwright 浏览器。
 
 ## Agent 与数据目录
 
@@ -238,16 +234,6 @@ Windows Authenticode 不再是发布前置条件，未配置时保留 `UNSIGNED-
 `-Mode PublishDraft -UpdaterVerified`，版本才会进入客户端的稳定更新通道。`v0.2.11`
 的一次性 unsigned 首发命令与风险边界单独记录在远端发布流程中。
 
-## 过渡期旧入口
-
-旧网页管理端暂时仅用于 REST/IPC 等价回归：
-
-```powershell
-npm run start:legacy
-```
-
-它会在 `127.0.0.1:5173` 启动旧 Express 页面，不属于最终安装包。生产 staging 脚本明确排除 `server.js`、`cli.js` 与 `public/`。
-
 ## 许可证、隐私与源码
 
 Copyright © 2026 yang-sanmu。项目代码以 [GNU Affero General Public License v3.0 only](LICENSE) 发布。通过网络向用户提供修改版程序功能时，AGPL 第 13 条要求向这些用户提供相应版本的完整对应源码。
@@ -256,7 +242,7 @@ Copyright © 2026 yang-sanmu。项目代码以 [GNU Affero General Public Licens
 - [隐私政策](PRIVACY.md)
 - [对应源码与构建信息](SOURCE.md)
 
-这些说明随安装包复制到 `licenses/`，也可在应用内"设置 → 关于与许可"打开。AGPL 不会把第三方组件改成 AGPL；Node.js、mihomo、Playwright、Avalonia、Tauri、wry、React 等仍各自遵循上游许可证。
+这些说明随安装包复制到 `licenses/`，也可在应用内"设置 → 关于与许可"打开。AGPL 不会把第三方组件改成 AGPL；Node.js、mihomo、Playwright、Tauri、wry、React 等仍各自遵循上游许可证。
 
 Tauri 客户端把前端资源编进二进制并经自定义协议加载，不启动 HTTP 服务器，因此不构成
 AGPL 第 13 条所指的"通过网络提供功能"。

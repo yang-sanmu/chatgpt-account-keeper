@@ -1,10 +1,7 @@
 # 依赖
 node_modules/
 
-# Native desktop build / packaging output
-desktop/**/bin/
-desktop/**/obj/
-desktop/**/TestResults/
+# Native build / packaging output
 tools/**/bin/
 tools/**/obj/
 artifacts/

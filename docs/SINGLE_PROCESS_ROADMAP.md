@@ -1,0 +1,289 @@
+# 单进程重构分阶段落地计划与跨窗口交接清单
+
+> 本文是可执行施工计划与进度账本，专门设计用于**在 6 个独立对话窗口中分阶段推进而不失忆**（已与多轮评审达成共识）。  
+> 顶层架构、字节级兼容规范与选型约定见：[docs/SINGLE_PROCESS_ARCHITECTURE.md](./SINGLE_PROCESS_ARCHITECTURE.md)。
+
+---
+
+## 0. 跨窗口协作协议（每个新窗口必读）
+
+### 开启一个新窗口时
+1. 直接复制本阶段末尾的「开新窗口 Prompt」发给助手，要求其先读两份文档与本阶段「必读参考文件」。
+2. 核对「全局进度表」确认前置阶段为 `DONE`，严格遵守「禁止越界范围」——**一次窗口只做当前一个单元**。
+
+### 结束一个窗口（收尾交接）前必须完成
+1. 跑通本阶段全部「验收门禁命令」（仅通过 `cargo check` 不算完成）。
+2. 更新「全局进度表」状态（`DONE` / `PARTIAL` / `BLOCKED`）。
+3. 在文末「阶段交接记录与 ADR 日志」追加 5~10 行记录：改动范围、实际偏差/踩坑、下一窗口直接入口。
+
+---
+
+## 1. 全局进度总览表（5 大阶段 · 6 个窗口交付单元）
+
+状态取值：`NOT_STARTED` | `IN_PROGRESS` | `PARTIAL` | `BLOCKED` | `DONE`
+
+| 阶段 | 窗口交付目标 | 前置依赖 | 预估工作量 | 状态 | 核心里程碑 |
+| --- | --- | --- | --- | --- | --- |
+| **P0** | 清理死代码 + 两大隔离验证（OOPIF 薄 CDP & 套餐 TLS） | 无 | 3~5 天 | `DONE` | 删 `desktop/`、`network-isolation/`、旧 Express；双源 OOPIF 零重发 + UA-CH/重登/chat 夹具通过；记录 TLS 对照结论 |
+| **P1** | **垂直打通首条链路（旧库副本 → `keeper-core` → Tauri → UI）** | P0 | 5~7 天 | `NOT_STARTED` | Workspace 根 `unwind`、共享配置根 `ipc.key` 坏钥停写 + `sealedBox`、全量 SQLite v1..v19 含 v14 特例、`tauri-specta` 壳层、UI 用隔离副本跑通账号/分组/设置读写与托盘 `hide` |
+| **P2** | 系统与网络层（进程树纳管 + `mihomo`/代理/Geo + 邮件/查套餐） | P1 | 5~7 天 | `NOT_STARTED` | Windows 强杀宿主验 Chrome 孙进程与 `mihomo` 退出；`yaml-rust2` 代理/订阅/网络模式；IMAP/OTP/TOTP；`reqwest` 查套餐 |
+| **P3a** | 薄 CDP 生产层 + `BrowserRun` 接入 + 轻量浏览器功能 | P0, P2 | 5~7 天 | `NOT_STARTED` | 首次启动 Chrome 即接 `BrowserRun` 登记/回收；`chatgpt-health/promo.js`；打开网页、临时窗口、巡检（匹配账号时回填套餐） |
+| **P3b** | 核心重自动化流（登录 / 对话 / 自检 / 重登 / iCloud） | P3a | 7~10 天 | `NOT_STARTED` | `chatgpt-chat/relogin.js`、`icloud-hme.js`；登录、对话、自动重登、iCloud 双源 OOPIF 集成测试与零重发全绿 |
+| **P4** | 编排闭环 + 全量切壳拆桥 + 发布与存量升级验收 | P3b | 5~7 天 | `NOT_STARTED` | 队列/调度/锁/Profile/任务 `JoinError` 收口；删 `src/`、`contracts/`、`chrome-launcher`、私有 Node 与 .NET CI；包体 ~45 MB；0.2.x 副本升级全绿 |
+
+---
+
+## 2. 分阶段详细施工单
+
+---
+
+### P0：清理废弃代码 + 两大隔离验证（OOPIF 薄 CDP & 套餐 TLS）
+
+**目标**：先清除已确认废弃的 C# 与 Express 死代码，同时在隔离环境中跑通两个核心技术验证，拿到实测 Go/No-Go 结论再动主干架构。
+
+**必读参考文件**：
+- [scripts/generate-app-icon.mjs](file:///e:/GptAccount/scripts/generate-app-icon.mjs)、[.github/workflows/ci.yml](file:///e:/GptAccount/.github/workflows/ci.yml)、[.github/workflows/windows-release.yml](file:///e:/GptAccount/.github/workflows/windows-release.yml)
+- [src/manualBrowser.js](file:///e:/GptAccount/src/manualBrowser.js)、[src/browser.js](file:///e:/GptAccount/src/browser.js)、[src/icloud/browser.js](file:///e:/GptAccount/src/icloud/browser.js)、[test/icloudBrowser.integration.test.js](file:///e:/GptAccount/test/icloudBrowser.integration.test.js)
+- [src/autoRelogin.js](file:///e:/GptAccount/src/autoRelogin.js)、[src/chat.js](file:///e:/GptAccount/src/chat.js)、[src/accountPlan.js](file:///e:/GptAccount/src/accountPlan.js)、[src/accountPlanResponse.js](file:///e:/GptAccount/src/accountPlanResponse.js)
+
+**具体任务**：
+1. **仓库大扫除**：
+   - 将 `desktop/global.json` 临时移至 `tools/chrome-launcher/global.json` 并更新两处 workflow 的 `global-json-file`（P4 再连同 `chrome-launcher` 一起彻底移除 .NET）；
+   - 删除 `desktop/`、`tools/network-isolation/`、`public/`、`src/server.js`、`src/cli.js`，同步从 `package.json` 移除 `start`、`start:legacy`、`login`、`run`、`once`、`bin` 与 `express`，并清理 `generate-app-icon.mjs` 中的 `desktop/` 路径；
+   - 更新 `README.md` 删除 Avalonia 与旧 Express 过渡段。
+2. **验证 A — 自研薄 CDP 本地双源 OOPIF 夹具**（隔离 cargo example/test，不改主干业务）：
+   - 起两个不同站点（如 `http://127.0.0.1:<portA>` 嵌入 `http://localhost:<portB>` 子帧）并**断言子帧拥有独立 CDP `sessionId`**；
+   - 验证子帧内定位并填写标签/备注、提交 POST、按 `(sessionId, requestId)` 配对 `requestWillBeSent` + `responseReceived` + `loadingFinished` 再调 `Network.getResponseBody`；
+   - **硬验收线**：模拟提交成功但丢回包，验证仅通过列表同步核对，暂未查到则保留待核对状态，**零重发**；
+   - **逃生阀**：仅当漏读确实妨碍核对时，才启用 `Fetch.enable`（将目标 `/v2/hme/*` 的 `urlPattern` 与 `requestStage: "Response"` 放在 `patterns` 同一项），读完立即放行；若 3 天内基础传输或会话路由仍不稳，用**同一夹具**评估替代 Rust CDP crate；
+   - **同一夹具顺带验证三项**：① Headless 首请求头与页面内 `navigator.userAgentData` 的 UA-CH 一致且不含 `HeadlessChrome`；② 重登页面发生跨页跳转后可可靠取消；③ `chat` 提交后回复延迟回显时仍只提交一次。
+3. **验证 B — 套餐查接口 TLS 功能实验（不阻塞主线重构）**：
+   - 同账号、同代理对照 Node 24 与 Rust `reqwest` 请求版本化路径 `ACCOUNTS_CHECK_PATH`（`/backend-api/accounts/check/v4-2023-04-27`），以返回已认证套餐为准；
+   - 遇 403 不引入重型指纹库，记录实测结果并写入 ADR（策略已定：批查 403 只更新本次查询状态、保留上次可信值，Chrome 巡检匹配当前账号时回填）。
+
+**禁止越界范围**：
+- 不删 `tools/chrome-launcher/`，不改动现有 `src/` 运行时行为与 IPC v1 契约。
+
+**验收门禁**：
+- 现有 `npm test`（去除仅测旧 Express 路由的测试）、`cd app && npm run typecheck && npm test && npm run build`、`cd app/src-tauri && cargo test` 全绿；
+- 验证 A 全部断言通过并记录逃生阀是否触发；验证 B 实测结论写入 ADR 日志。
+
+**开新窗口 Prompt**：
+> 请先阅读 `docs/SINGLE_PROCESS_ARCHITECTURE.md` 和 `docs/SINGLE_PROCESS_ROADMAP.md`，执行阶段 `P0`（清理废弃 C#/Express 死代码 + 跑通双源 OOPIF 薄 CDP 夹具与 `reqwest` 查套餐 TLS 对照实验）。完成后跑通验收门禁，将实测结果写入 `docs/SINGLE_PROCESS_ROADMAP.md` 的进度表与 ADR 交接日志。
+
+---
+
+### P1：垂直打通首条链路（旧库副本 → `keeper-core` → Tauri 壳 → React UI）
+
+**目标**：尽早打通端到端单进程技术栈（Workspace + 根 `unwind` + 加密存储 + SQLite v1..v19 + `tauri-specta` + React UI），用**旧库副本**跑通首个可交互垂直切片，避免后期集中大集成翻车。
+
+**必读参考文件**：
+- [src/persistence/schema.js](file:///e:/GptAccount/src/persistence/schema.js)、[sqliteRepository.js](file:///e:/GptAccount/src/persistence/sqliteRepository.js)（重点 L9、L196-228）、[sealedBox.js](file:///e:/GptAccount/src/persistence/sealedBox.js)、[accountPlans.js](file:///e:/GptAccount/src/persistence/accountPlans.js)、[mailCredentials.js](file:///e:/GptAccount/src/persistence/mailCredentials.js)
+- [app/src-tauri/src/paths.rs](file:///e:/GptAccount/app/src-tauri/src/paths.rs)、[ipc/credential.rs](file:///e:/GptAccount/app/src-tauri/src/ipc/credential.rs)、[Cargo.toml](file:///e:/GptAccount/app/src-tauri/Cargo.toml)、[tray.rs](file:///e:/GptAccount/app/src-tauri/src/tray.rs)
+- [app/src/ipc/bridge.ts](file:///e:/GptAccount/app/src/ipc/bridge.ts)、[app/src/pages/first-run/first-run-wizard.tsx](file:///e:/GptAccount/app/src/pages/first-run/first-run-wizard.tsx)
+
+**具体任务**：
+1. **建立根 Cargo Workspace**：
+   - 根 `Cargo.toml` 托管 `crates/keeper-core` 与 `app/src-tauri`；
+   - 将 `[profile.release]` 移至根 `Cargo.toml` 并设 `panic = "unwind"`，从 `app/src-tauri/Cargo.toml` 移除重复 profile。
+2. **实现 `keeper-core` 存储与密钥底座**：
+   - `paths.rs`（四目录根与数据目录本地固定盘校验）与 `error.rs`（稳定错误码）；
+   - `storage/sealing.rs`：**复用共享配置根 `ipc.key`**（新建数据目录须复用已有合法 `ipc.key`；**坏钥或不可读一律 fail-closed 停写并提示恢复，缺钥时仅在 `keeper.db` 已存在时阻断、全新环境才新建**）；实现 Base64 原文 IKM 的 HKDF-SHA256 + `IV[12] || Tag[16] || Ciphertext` + 4 种 AAD；
+   - `storage/migrations.rs` + `migrations/v01..v19.sql`：保留全量 v1..v19 迁移并逐字节对齐校验和，**保留 `V14_WITH_LINK_REVISION_CHECKSUM` 特例**（命中则跳过 v15 加列 DDL、照常登记 v15）；
+   - `storage/repository.rs`：实现在线 `backup_to`、`wal_checkpoint(TRUNCATE)`、**停写 24h `command_receipts`**（保留表结构），保留 `operations` 与重启中断收口；**P1 业务读写限定为账号、分组、设置**（其余表 CRUD 在 P2~P4 随对应业务模块补齐）。
+3. **垂直打通 UI 首条链路（在独立分支用旧库副本验证，严禁与 Node 同写生产库）**：
+   - `keeper-core` 定义对外 DTO 并加可选 `feature = "specta"`；
+   - `app/src-tauri` 开启 `keeper-core/specta`，锁定配套 `tauri-specta` RC 版本导出 TS 绑定，沿用 `app/src/ipc/bridge.ts` 收口；
+   - 打通首条垂直链路：启动读取旧 `keeper.db` 副本 → **账号、分组、设置**展示与编辑保存 → 托盘只做 `hide` 保住草稿；
+   - 精简 `FirstRunWizard`：移除旧 JSON 导入流程，仅保留“新建空库 / 选择已有数据目录”与一行 `v0.2.21` 中转提示。
+
+**禁止越界范围**：
+- 开发验证必须将旧 `keeper.db` 放入**隔离数据根**、旧 `ipc.key` 放入**隔离配置根**，**绝不让 Node Agent 与 Rust 并发写同一生产库**；
+- 不在本阶段实现 `mihomo`、CDP、其余表 CRUD 或自动化。
+
+**验收门禁**：
+- **跨实现互操作测试（必过，分两套夹具库）**：
+  1. 用 **特例 `v14` 旧库**（命中 `V14_WITH_LINK_REVISION_CHECKSUM`）验证 Rust 升级至 v19 时跳过 v15 加列 DDL 且照常登记 v15 账本；
+  2. 用 **`v19` 库**（Node 写出含全部 4 种加密字段：`accessToken`、IMAP 密码、账号密码、TOTP）配隔离配置根 `ipc.key`，验证 Rust 打开后 4 字段均准确解密，且 Rust 重加密后 Node 亦可解密；
+  3. 另验证坏钥/不可读一律停写不覆写 `ipc.key`，以及缺钥时“有库阻断、无库新建”两种分支；
+- `cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test -p keeper-core` 全绿；
+- 前端 `typecheck` / `build` 通过，Tauri 开发模式用隔离数据根/配置根副本实测编辑账号备注、分组、设置并隐藏到托盘再唤起，草稿不丢、落库生效。
+
+**开新窗口 Prompt**：
+> 请先阅读 `docs/SINGLE_PROCESS_ARCHITECTURE.md`（重点 §2.1~§2.3、§2.5、§2.6）和 `docs/SINGLE_PROCESS_ROADMAP.md`（含 P0 交接记录），执行阶段 `P1`（Workspace 根 `unwind`、共享配置根 `ipc.key` 复用与坏钥停写 + `sealedBox`、全量 SQLite v1..v19 迁移含 v14 特例、`keeper-core/specta` + 壳层 `tauri-specta`，用隔离数据根旧库副本 + 隔离配置根密钥副本垂直打通账号/分组/设置读写链路与托盘 `hide`）。完成后跑通特例 v14 + v19 四字段互操作测试与验收门禁并更新交接记录。
+
+---
+
+### P2：系统与网络层（进程树纳管 + `mihomo` / 代理 / Geo + 邮件 / TOTP / 查套餐）
+
+**目标**：完成全部非浏览器自动化相关的系统、代理与网络模块，落地宿主原生进程树纳管器。
+
+**必读参考文件**：
+- [app/src-tauri/src/agent/job_windows.rs](file:///e:/GptAccount/app/src-tauri/src/agent/job_windows.rs)、[group_unix.rs](file:///e:/GptAccount/app/src-tauri/src/agent/group_unix.rs)、[tools/chrome-launcher/Win32.cs](file:///e:/GptAccount/tools/chrome-launcher/Win32.cs)
+- [src/proxyManager.js](file:///e:/GptAccount/src/proxyManager.js)、[customProxyConfig.js](file:///e:/GptAccount/src/customProxyConfig.js)、[customProxyInput.js](file:///e:/GptAccount/src/customProxyInput.js)、[proxySubscriptions.js](file:///e:/GptAccount/src/proxySubscriptions.js)
+- [src/network/](file:///e:/GptAccount/src/network/)、[src/geo.js](file:///e:/GptAccount/src/geo.js)、[src/mihomoLocator.js](file:///e:/GptAccount/src/mihomoLocator.js)
+- [src/mail/imapClient.js](file:///e:/GptAccount/src/mail/imapClient.js)、[otpParser.js](file:///e:/GptAccount/src/mail/otpParser.js)、[sharedInbox.js](file:///e:/GptAccount/src/mail/sharedInbox.js)、[src/totp.js](file:///e:/GptAccount/src/totp.js)、[src/accountPlan.js](file:///e:/GptAccount/src/accountPlan.js)
+
+**具体任务**：
+1. **`process/` 通用进程树纳管**：
+   - Windows：创建时 `PROC_THREAD_ATTRIBUTE_JOB_LIST` + `KILL_ON_JOB_CLOSE` + `IsProcessInJob` + fail-closed，**宿主独持句柄**，支持进程树成员枚举与本机回环监听端口探测；
+   - macOS/Linux：PGID 纳管，只承诺有序退出回收。
+2. **`network/` 与 `mihomo` 编排**：
+   - 使用 **`yaml-rust2`** 生成/校验配置；
+   - `mihomo` 定位、端口冲突自动让路（绝不杀第三方 Clash Verge）、逐端口就绪等待、进程早退即时失败；
+   - 三种网络模式（直连 / 系统代理读取与手动覆盖 / 指定中转）+ `groupPathPlan` + 纯 UDP 协议直连出站冲突检测；
+   - 多订阅管理、自定义代理批量导入（`IP:PORT:USER:PWD`、`host:port@user:pass`、URL、`curl`）、测速、Geo IP/时区探测。
+3. **`mail/`、`totp` 与 `reqwest` 套餐批查**：
+   - TOTP Base32 规范化与 6 位码生成；
+   - `async-imap` + `mail-parser` 替换手写 IMAP 客户端，保留共享收件箱轮询与多语言 OTP 提取；
+   - `reqwest` 实现 `accounts.checkPlans` / `accounts.checkPromos`（调版本化 `ACCOUNTS_CHECK_PATH`，遇 403 只更新本次查询状态并保留上次可信值）。
+
+**验收门禁**：
+- **Windows 强杀宿主实测测试（必过）**：子测试进程作为宿主经创建时 Job 拉起带孙进程的测试目标及 `mihomo` 替身，强杀宿主进程后验证所有孙进程与 `mihomo` 全部自动退出；
+- 移植自定义代理、网络模式、端口就绪、TOTP/OTP、查套餐 403 保护等核心测试到 `cargo test -p keeper-core` 并全绿。
+
+**开新窗口 Prompt**：
+> 请先阅读 `docs/SINGLE_PROCESS_ARCHITECTURE.md` 和 `docs/SINGLE_PROCESS_ROADMAP.md`（含 P0~P1 交接记录），执行阶段 `P2`（`keeper-core` 进程树纳管、基于 `yaml-rust2` 的 `mihomo`/代理/网络模式/Geo、IMAP/OTP/TOTP 与 `reqwest` 查套餐）。Windows 下必须包含“强杀宿主验孙进程和 mihomo 均退出”的自动化测试。完成后更新交接记录。
+
+---
+
+### P3a：薄 CDP 生产层 + `BrowserRun` 接入 + 轻量浏览器功能
+
+**目标**：把 P0 验证过的薄 CDP 引擎产品化，并**随首次启动 Chrome 同步接入 `BrowserRun` 登记与回收**（减轻 P4 总装负担），先落地所有单次/轻量浏览器场景。
+
+**必读参考文件**：
+- [src/browser.js](file:///e:/GptAccount/src/browser.js)、[src/chromeProcessLauncher.js](file:///e:/GptAccount/src/chromeProcessLauncher.js)、[src/application/browserRuns.js](file:///e:/GptAccount/src/application/browserRuns.js)
+- [src/openPage.js](file:///e:/GptAccount/src/openPage.js)、[src/temporaryWindows.js](file:///e:/GptAccount/src/temporaryWindows.js)、[src/chromeProfileImport.js](file:///e:/GptAccount/src/chromeProfileImport.js)
+- [src/health.js](file:///e:/GptAccount/src/health.js)、[src/promoEligibility.js](file:///e:/GptAccount/src/promoEligibility.js)、[src/sessionPolicy.js](file:///e:/GptAccount/src/sessionPolicy.js)
+
+**具体任务**：
+1. **`cdp/` 生产模块**：连接多路复用、OOPIF 独立子帧 `sessionId`、取消与硬超时、UA-CH 身份屏障（含 5 分钟缓存）、轻量手动模式（不启用 `Runtime/Network/Log`）与自动化模式（含 `(sessionId, requestId)` 响应体读取及按需 `Fetch` 逃生阀）。
+2. **Chrome/Edge 启动器 + `BrowserRun` 同步接入**：
+   - 只用本机真实 Chrome（缺失返回 `CHROME_NOT_FOUND`），临时窗口可选 Edge（`EDGE_NOT_FOUND`）；
+   - **首次启动 Chrome 即纳入 `BrowserRunRegistry`**：先登记 `runToken` → 经 `ProcessContainment` 纳管启动 → 关闭时先 CDP `Browser.close` 落盘，随后按平台回收验证（**Windows 验 Job 进程计数归零、超时关句柄强杀兜底；macOS/Linux 按 PGID 验有序退出回收**），回收未确认则进 quarantine。
+3. **抽离纯 JS 脚本并挂载 Vitest 单测**：
+   - `crates/keeper-core/page-scripts/chatgpt-health.js`
+   - `crates/keeper-core/page-scripts/chatgpt-promo.js`
+4. **轻量浏览器业务迁移**：
+   - `openPage`（打开/关闭网页、空闲超时关闭、登录后自动同步邮箱/昵称/状态）；
+   - `temporaryWindows`（CRUD、IP/时区探测、打开/关闭、清浏览数据、回收站软删/恢复/清空、主页预设、Chrome Profile 扫描与导入）；
+   - `health`（四态与 WAF `unknown` 滞后保护）与 `promoEligibility`（四券维度并集收敛、Token 就绪校验，以及**Chrome 巡检拿到与当前账号匹配的套餐结果时回填 `account_plans`**）。
+
+**验收门禁**：
+- `cargo test -p keeper-core` 全绿（含 `BrowserRun` 登记/回收/quarantine、手动模式、临时窗口、健康与优惠并集/套餐回填测试）；
+- `app/` Vitest 中 `chatgpt-health.js` / `chatgpt-promo.js` 单测全绿；
+- 本机真实 Chrome 冒烟：Headless 身份探测 + 打开临时窗口，**Windows 验正常关闭与 Job 异常强杀回收均零残留，POSIX 验有序退出回收零残留**。
+
+**开新窗口 Prompt**：
+> 请先阅读 `docs/SINGLE_PROCESS_ARCHITECTURE.md`（重点 §4）和 `docs/SINGLE_PROCESS_ROADMAP.md`（含 P0~P2 交接记录），执行阶段 `P3a`（生产级薄 CDP 层、首次启动 Chrome 即接入 `BrowserRun` 登记/回收、`chatgpt-health/promo.js` 抽离，以及打开网页、临时窗口、健康与优惠/巡检套餐回填）。完成后更新交接记录。
+
+---
+
+### P3b：核心重自动化流（登录 / 对话 / 自检 / 自动重登 / iCloud 隐私邮箱）
+
+**目标**：迁移所有复杂多步浏览器自动化，彻底摆脱 `playwright-core` 依赖。
+
+**必读参考文件**：
+- [src/loginProvider.js](file:///e:/GptAccount/src/loginProvider.js)、[src/login.js](file:///e:/GptAccount/src/login.js)
+- [src/chat.js](file:///e:/GptAccount/src/chat.js)、[src/humanize.js](file:///e:/GptAccount/src/humanize.js)、[src/selectorCheck.js](file:///e:/GptAccount/src/selectorCheck.js)
+- [src/autoRelogin.js](file:///e:/GptAccount/src/autoRelogin.js)
+- [src/icloud/browser.js](file:///e:/GptAccount/src/icloud/browser.js)、[manager.js](file:///e:/GptAccount/src/icloud/manager.js)、[model.js](file:///e:/GptAccount/src/icloud/model.js)
+
+**具体任务**：
+1. 抽离并测试 3 个页面内纯 JS 脚本（Vitest 覆盖 DOM/fixture）：
+   - `crates/keeper-core/page-scripts/chatgpt-chat.js`
+   - `crates/keeper-core/page-scripts/chatgpt-relogin.js`
+   - `crates/keeper-core/page-scripts/icloud-hme.js`
+2. **`login`**：交互登录任务、`waiting_user` 阶段上报、普通登录留会话 vs `force=true` 清会话、首次登录成功后按配置复用页面查一次优惠与自动/手动关闭窗口。
+3. **`chat` + `humanize` + `selectorCheck`**：拟人输入停顿、提交确认防重复发送（延迟回显仍只提交一次）、流式稳定等待、结构化历史落库。
+4. **`autoRelogin`**：邮箱 → 密码/一次性验证码 → IMAP 收码 / TOTP 2FA → 会话验证，跨页跳转全程响应 `CancellationToken`。
+5. **`icloud`**：Apple 账号哈希防混号、三种申请模式、滚动 1 小时限额与 `-41015` 冷却、提交前 durable intent 落盘、丢回包仅查列表核对（零重发）、批量“停用 → 停用列表 → 永久删除”（去重上限 1000）、三种网络模式。
+
+**验收门禁**：
+- `cargo test -p keeper-core` 全绿（移植 `icloud`、`autoRelogin`、`chat`、`selectorCheck`、`login` 核心状态机测试）；
+- **真实受控 Chrome 本地拦截集成测试全绿**：双源 OOPIF iCloud 全流程（正常创建、丢回包核对零重发、`-41015` 限额与冷却、批量删除）+ ChatGPT DOM 对话集成测试。
+
+**开新窗口 Prompt**：
+> 请先阅读 `docs/SINGLE_PROCESS_ARCHITECTURE.md` 和 `docs/SINGLE_PROCESS_ROADMAP.md`（含 P0~P3a 交接记录），执行阶段 `P3b`（重自动化流：`chatgpt-chat/relogin.js`、`icloud-hme.js` 抽离，以及登录、自动对话、选择器自检、自动重登、iCloud 隐私邮箱全功能与双源 OOPIF 集成测试）。完成后更新交接记录。
+
+---
+
+### P4：编排闭环 + 全量切壳拆桥 + 发布与存量升级验收
+
+**目标**：补齐 `KeeperCore` 调度与维护编排，全量切换到单进程 Tauri，彻底删除 Node Agent、IPC v1、C# `chrome-launcher` 与私有 Node 打包链，完成发布级验收。
+
+**必读参考文件**：
+- [src/agent/composition.js](file:///e:/GptAccount/src/agent/composition.js)、[src/application/backgroundQueue.js](file:///e:/GptAccount/src/application/backgroundQueue.js)、[resourceSlots.js](file:///e:/GptAccount/src/application/resourceSlots.js)、[operations.js](file:///e:/GptAccount/src/application/operations.js)
+- [src/scheduler.js](file:///e:/GptAccount/src/scheduler.js)、[scheduleClock.js](file:///e:/GptAccount/src/scheduleClock.js)、[rotation.js](file:///e:/GptAccount/src/rotation.js)、[statusMonitor.js](file:///e:/GptAccount/src/statusMonitor.js)、[locks.js](file:///e:/GptAccount/src/locks.js)
+- [src/profileManager.js](file:///e:/GptAccount/src/profileManager.js)、[profileMaintenance.js](file:///e:/GptAccount/src/profileMaintenance.js)
+- [scripts/stage-release.mjs](file:///e:/GptAccount/scripts/stage-release.mjs)、[verify-package.mjs](file:///e:/GptAccount/scripts/verify-package.mjs)、[download-release-runtime.mjs](file:///e:/GptAccount/scripts/download-release-runtime.mjs)、[app/src-tauri/tauri.release.conf.json](file:///e:/GptAccount/app/src-tauri/tauri.release.conf.json)
+- [.github/workflows/ci.yml](file:///e:/GptAccount/.github/workflows/ci.yml)、[.github/workflows/windows-release.yml](file:///e:/GptAccount/.github/workflows/windows-release.yml)
+
+**具体任务**：
+1. **完成 `KeeperCore` 编排闭环**：
+   - 迁移 `locks`（账号锁 + 交互抢占后台 Headless）、`resourceSlots`（Chrome 并发槽与错峰启动）、`backgroundQueue`、`operations`（**后台 `tokio::spawn` 收到 `JoinError` 自动收口对应 Operation 与资源**）；
+   - 迁移 `scheduler` / `scheduleClock` / `rotation` / `statusMonitor`（持久化恢复、错过任务每账号最多补跑一次加抖动、自动巡检与自动重登联动）；
+   - 迁移 `profileManager` / `profileMaintenance`（`spawn_blocking` 扫描/清缓存/归档/恢复/永久删除）；
+   - 实现进程内 `prepare_update(commit)` 与有序 `drain_and_shutdown(preserve_scheduler)`（停接收 → 停定时器 → 取消排队 → 通知活动任务 → 关全部 Chrome → 停 `mihomo` → SQLite checkpoint + 备份）。
+2. **全量切壳与前端收口**：
+   - `app/src-tauri` 全量接入 `Arc<KeeperCore>`，全部业务命令经 `tauri-specta` 导出，事件直推 `app.emit(...)`，调度状态由 Rust 直接同步托盘菜单与 tooltip；
+   - 清理前端 [keeperStore.ts](file:///e:/GptAccount/app/src/store/keeperStore.ts) 中“Agent 未连接/重连/启动”分支与 `app/src/ipc/generated.ts`。
+3. **拆桥清理 & 改造四平台 CI / 打包**：
+   - 删除根目录 `src/`、`contracts/`、`tools/chrome-launcher/`、`test/`（确认有价值的 `page-scripts` 测试已归入 `app/` Vitest）、`app/src-tauri/src/ipc/`、`app/src-tauri/src/agent/`、`app/src-tauri/examples/agent_handshake.rs`、`scripts/generate-ipc-types.mjs`、`smoke-staged-agent.mjs`、`stamp-agent-version.mjs`；
+   - 清理根目录 `package.json` 中的 `playwright-core`、`better-sqlite3`、`ajv*`、`ws`、`yaml`、`json-schema-to-typescript`；
+   - 更新 `build/runtime-versions.json`、`download-release-runtime.mjs`、`stage-release.mjs`、`verify-package.mjs`、`tauri.release.conf.json`：仅打包 **`mihomo` + `config/selectors.json` + `licenses/` + `SHA256SUMS`**，断言产物中**无** `node.exe`/`node`、`node_modules`、`chrome-launcher.exe`、`Chromium`、`public/index.html`；
+   - 改造 `.github/workflows/ci.yml` 与 `windows-release.yml`：移除 `.NET 10 SDK`、移除 `chrome-launcher` 编译、移除四平台 Node Agent 矩阵，改为四平台 Rust `cargo test --workspace` + 前端构建测试；
+   - 更新 `README.md`、`THIRD_PARTY_NOTICES.md`、`SOURCE.md`。
+
+**验收门禁（最终发布标准）**：
+1. **编译与测试全绿**：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`、`cd app && npm run typecheck && npm test && npm run build` 全部通过；
+2. **体积与安全门禁**：Windows `release-resources` 从 160 MB 降至 ~45–50 MB；`verify-package` 通过，不监听管理端口，无远端 CSP，无自带 Chromium；
+3. **存量 0.2.x 升级与强杀验收**：将真实 `0.2.x` 数据目录放入隔离数据根、共享配置根 `ipc.key` 放入隔离配置根，用新发布包打开验证：
+   - 全部账号/分组/代理/临时窗口/iCloud 正常加载，既有加密 `accessToken`/IMAP 密码/账号密码/TOTP 正常解密；
+   - 打开网页、状态巡检（含套餐回填）、对话、iCloud 同步、托盘 `hide`（保草稿）与后台调度全部正常；
+   - Windows 上直接强杀 `keeper-app` 进程，验证活动 Chrome（含孙进程）与 `mihomo` 全部自动退出，零孤儿进程（POSIX 验有序退出零残留）。
+
+**开新窗口 Prompt**：
+> 请先阅读 `docs/SINGLE_PROCESS_ARCHITECTURE.md` 和 `docs/SINGLE_PROCESS_ROADMAP.md`（含 P0~P3b 交接记录），执行最终阶段 `P4`（编排闭环 + 后台任务 `JoinError` 收口 + 全量切壳 + 彻底删除 Node/IPC/C# `chrome-launcher` 与私有 Node/.NET CI 打包链 + 体积/强杀/存量 0.2.x 副本升级验收）。完成后将所有阶段标记为 `DONE`。
+
+---
+
+## 3. 阶段交接记录与 ADR 日志（每次窗口收尾在此追加）
+
+### ADR-000（架构与评审共识基线 · 2026-12-03）
+经多轮源码核实与双架构师（Gemini × GPT）评审，达成无分歧共识并锁定以下设计决策：
+1. **单进程三层分工**：Tauri 2 + `crates/keeper-core`（Rust）+ 现有 React/TS UI + Chrome 内纯 JS `page-scripts/*.js`（自研薄 CDP 驱动）；外部黑盒仅留 `mihomo` 与本机真实 Chrome（临时窗口可选本机 Edge）；彻底移除 Node 24、IPC v1、Playwright 与全部 C#/.NET。
+2. **密钥与存储硬兼容**：
+   - `ipc.key` 位于共享配置根，新建数据目录复用已有合法密钥；**坏钥或不可读一律 fail-closed 停写并提示恢复，缺钥时仅在 `keeper.db` 已存在时阻断、全新环境才新建**，修复旧 `credential.rs:20` 覆写隐患；
+   - 严格沿用 Base64 文本作 HKDF IKM、`IV[12] || Tag[16] || Ciphertext` 字节序与 4 种 AAD；
+   - SQLite 保留 Schema v1..v19 校验和及 `V14_WITH_LINK_REVISION_CHECKSUM` 特例（升级跳过 v15 加列 DDL、照常登记 v15）；
+   - **减法**：停写 24h `command_receipts`（保留旧表）；砍掉 Rust `legacyMigration`（极早期旧 JSON 经 `v0.2.21` 中转）；托盘只做 `hide` 保住草稿。
+3. **CDP 验收与逃生阀**：P0 采用真实双源 OOPIF 夹具断言子帧独立 `sessionId`；硬验收线为“提交成功但丢回包，列表核对后零重发”；仅当漏读妨碍核对时启用 `Fetch.enable`（`urlPattern` 与 `requestStage: "Response"` 放在 `patterns` 同一项），读完即放行；3 天内传输/路由不稳则用同一夹具评估替代库。
+4. **套餐 TLS 策略**：降为功能实验，不阻塞重构、不引入指纹库；同账号同代理用版本化 `ACCOUNTS_CHECK_PATH` 对照 Node 与 `reqwest`；批查遇 403 只更新本次状态、保留上次可信值，Chrome 巡检匹配当前账号时回填套餐。
+5. **选型与工程细节**：YAML 改 `yaml-rust2`（避开归档的 `serde_yml`）；`[profile.release]` 移至 Workspace 根 `Cargo.toml` 设 `panic = "unwind"`，后台任务捕获 `JoinError` 收口 Operation；DTO 仅在 `keeper-core` 定义一次并加可选 `specta` feature，`tauri-specta` 留在壳层锁定配套 RC；P3a 首次启动 Chrome 即接入 `BrowserRun` 登记与回收；Windows 宿主独持创建时 Job 句柄（强杀验全树退出），POSIX PGID 仅承诺有序退出。
+
+### P0 交接与 ADR-001（2026-12-03）
+- **状态**：`DONE`
+- **改动摘要**：
+  - 将 `desktop/global.json` 迁至 `tools/chrome-launcher/global.json`，同步更新 `.github/workflows/ci.yml`、`.github/workflows/windows-release.yml`、`README.md`、`SOURCE.md`；
+  - 删除废弃的 `desktop/`、`tools/network-isolation/`、`public/`、`src/server.js`、`src/cli.js` 及 4 个仅调用已删除 `network-isolation-lab.exe` 的集成测试（`test/runtimeAcl.integration.test.js`、`test/runtimeInventory.integration.test.js`、`test/v4Lab.integration.test.js`、`test/wfpResourceEncoding.integration.test.js`）；
+  - 从 `package.json`（及 `package-lock.json`）移除 `bin`、`start`、`start:legacy`、`login`、`run`、`once` 与 `express`，清理 `scripts/generate-app-icon.mjs` 中的 `desktop/` 输出并校验 Tauri 图标零差异；
+  - 新增隔离验证夹具 `app/src-tauri/examples/cdp_oopif_spike.rs`（验证 A）与 `app/src-tauri/examples/plan_tls_spike.rs`（验证 B），仅向 `app/src-tauri/Cargo.toml` 的 `[dev-dependencies]` 增加 `tokio-tungstenite` / `futures-util` / `reqwest` / `tokio-util`，不触碰主干运行时与 IPC v1 契约。
+- **实测证据 / ADR-001 结论**：
+  - **验证 A（自研薄 CDP + 双源 OOPIF，真实本机 Chrome `158.0.0.0`）**：`cargo run --example cdp_oopif_spike` 全 5 组断言通过；`http://127.0.0.1:<portA>` 嵌入 `http://localhost:<portB>` 确认为独立 `sessionId` 的 OOPIF 子帧；子帧内原生 `Input.*` 填写提交与 `(sessionId, requestId)` 配对 `Network.getResponseBody` 全程可靠，**`Fetch.enable` 逃生阀未触发（`false`）**，**不需替换 Rust CDP crate**；模拟服务端提交成功但断开连接丢回包后，两次列表核对均校验 HTTP 200 / `success == true` / `hmeEmails` 数组，暂缺候选保留 `pending_verify`、二次同步查到收敛，且服务端 `reserve` POST 总数与候选地址计数均严格仅增 1（零重发）；首轮导航主页面/OOPIF 首请求头的 `User-Agent`、`Sec-CH-UA`（品牌与版本）、`Sec-CH-UA-Platform`、`Sec-CH-UA-Mobile` 及协商后 `Sec-CH-UA-Full-Version-List`/高熵头均与对应页面 `navigator.userAgentData` 逐项一致且无 `HeadlessChrome`；重登跨源跳转并提交第二页文档（脚本就绪且在途等待）后，`CancellationToken` 在 `<1ms`（实测 `117.8µs`）内可靠取消；`chat` 延迟回显流式收敛且严格单次提交。
+  - **验证 A 关键踩坑（P3a 必看）**：Chrome 发射 `Target.targetInfoChanged` 时外层 `sessionId` 是**父页面会话**而非子帧会话，必须按 `params.targetInfo.targetId` 匹配更新子帧 URL，并在收到 `Target.attachedToTarget` 时先入表（`ready=false`）再并发执行初始化，避免 `runIfWaitingForDebugger` 后到来的 `targetInfoChanged` 竞态丢失。
+  - **验证 B（套餐查接口 TLS 对照）**：使用本机只读库副本中同一未过期账号 Token 与同一 Windows 固定代理直连 `https://chatgpt.com/backend-api/accounts/check/v4-2023-04-27`（后端 `server: cloudflare`）对照实测：Node `24.11.1`（OpenSSL `3.5.4`，HTTP/1.1）、Rust `reqwest 0.13.4`（`rustls` 自动 HTTP/2.0）与 `reqwest 0.13.4`（`rustls` `http1_only` HTTP/1.1）**三者均首包返回 `200 OK`、`authenticated: true`、`plan_type: "free"`，零 403、零重试**。锁定 P2 直接采用标准 `reqwest`（`rustls`），不引入重型 TLS 指纹库，仍保留既定 403 降级与 Chrome 巡检回填策略。
+  - **验收门禁**：`npm run ipc:check` 通过；`npm test` 1040 项（1022 pass / 0 fail / 18 env-gated skip）；`app/` `typecheck`、`vitest`（33 文件 / 310 pass，本地并发受限时用 `--maxWorkers=4`）、`vite build` 全绿；`app/src-tauri/` `cargo fmt --all -- --check`、`cargo clippy --all-targets --all-features -- -D warnings`、`cargo test --all-targets --all-features`（141 pass）全绿。
+- **后续工单（不阻塞 P0）**：
+  - **[F1]** `.github/workflows/ci.yml:97` 与 `.github/workflows/windows-release.yml:334` 的 `dotnet publish` 从仓库根执行（历史如此；CI 上 `setup-dotnet` 已指向 `tools/chrome-launcher/global.json` 固定 SDK），随 P4 清退 `chrome-launcher` 与 `.NET` 打包链一并移除。
+- **下一窗口（P1）注意**：
+  - 建立根 `Cargo.toml` Workspace 并将 `[profile.release]`（设 `panic = "unwind"`）移至根目录，同时按需将 P0 新增的两个 `examples/` 保留在壳层或迁至 `crates/keeper-core/examples/`；
+  - 本机环境测试发现 `dotnet publish` 若连不通私有 NuGet 源会触发 `NU1900`/`NU1903` 审计告警（属本机环境配置，不影响 GitHub Actions CI）；P1 起严格用隔离数据根旧库副本与隔离配置根 `ipc.key` 副本验证。
+
+<!-- 后续阶段按如下格式追加：
+### P0 交接（YYYY-MM-DD）
+- **状态**：DONE
+- **改动摘要**：...
+- **实测证据 / ADR 补充**：...
+- **下一窗口（P1）注意**：...
+-->

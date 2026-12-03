@@ -312,7 +312,7 @@ jobs:
       - uses: actions/setup-dotnet@v4
         if: matrix.rid == 'win-x64'
         with:
-          global-json-file: desktop/global.json
+          global-json-file: tools/chrome-launcher/global.json
 
       - name: Install Linux Tauri bundler prerequisites
         if: matrix.rid == 'linux-x64'

@@ -2,24 +2,19 @@
  * Generates the application icon from vector definitions.
  *
  * Outputs (all committed, so a normal build never needs this script):
- *   desktop/src/GptAccountKeeper.Desktop/app-icon.ico  -> <ApplicationIcon> + `vpk pack --icon`
- *   desktop/src/GptAccountKeeper.Desktop/app-icon.icns -> macOS bundle / installer icon
- *   desktop/src/GptAccountKeeper.Desktop/app-icon.png  -> 256px master, embedded by AppIcon.cs
- *   Application/AppIcon.cs                             -> base64 payload rewritten in place
+ *   app/src-tauri/icons/{32x32,128x128,128x128@2x,icon,tray}.png
+ *   app/src-tauri/icons/icon.ico
+ *   app/src-tauri/icons/icon.icns
  *
  * Run with `node scripts/generate-app-icon.mjs` after editing the artwork below.
  * No third-party dependencies: shapes are rasterised from signed distance fields
- * and the PNG/ICO containers are written by hand.
+ * and the PNG/ICO/ICNS containers are written by hand.
  *
  * Two things the artwork must preserve, because both were user-visible bugs:
  *   - a transparent margin on every side. A badge that bleeds into the canvas
  *     edge shows up as a dark box around the icon.
  *   - a mid-tone badge fill. Near-black artwork is indistinguishable from a
  *     dark shell background.
- *
- * The artwork itself is platform neutral: `render(size)` takes any size. Linux
- * hicolor assets are emitted below from the same source as the Windows and
- * macOS containers, so the three platforms cannot silently drift apart.
  */
 import { deflateSync } from "node:zlib";
 import fs from "node:fs";
@@ -27,10 +22,6 @@ import path from "node:path";
 import process from "node:process";
 
 const repositoryRoot = path.resolve(import.meta.dirname, "..");
-const projectRoot = path.join(
-  repositoryRoot,
-  "desktop/src/GptAccountKeeper.Desktop",
-);
 
 // ---------------------------------------------------------------------------
 // Artwork
@@ -133,9 +124,9 @@ function sdKeyhole(px, py, bold) {
  * Renders one square RGBA frame. Returns a Buffer of size*size*4.
  *
  * `forceSimplify` renders the small-size artwork at a larger raster. The tray
- * needs it: Avalonia hands Win32 a single bitmap and Windows downsamples it to
- * 16-24px, so the tray raster must carry artwork that survives that scale even
- * though the raster itself is bigger.
+ * needs it: Windows downsamples the tray icon to 16-24px, so the tray raster
+ * must carry artwork that survives that scale even though the raster itself is
+ * bigger.
  */
 function render(size, forceSimplify = false) {
   // At and below 24px the bubble outline and its counter cannot both survive:
@@ -350,7 +341,6 @@ const ICNS_FRAMES = [
   ["ic09", 512],
   ["ic10", 1024],
 ];
-const LINUX_ICON_SIZES = [16, 24, 32, 48, 64, 128, 256, 512];
 
 // The window icon is downscaled by the compositor from a single raster, so it
 // ships large. The tray raster is smaller and uses the simplified artwork,
@@ -363,42 +353,16 @@ const frames = ICO_SIZES.map((size) => {
   return { size, data: size >= 128 ? encodePng(rgba, size) : encodeBmp(rgba, size) };
 });
 
-const icoPath = path.join(projectRoot, "app-icon.ico");
-const icnsPath = path.join(projectRoot, "app-icon.icns");
-const pngPath = path.join(projectRoot, "app-icon.png");
 const windowPng = encodePng(render(WINDOW_SIZE), WINDOW_SIZE);
 const trayPng = encodePng(render(TRAY_SIZE, true), TRAY_SIZE);
-
-fs.writeFileSync(icoPath, encodeIco(frames));
-fs.writeFileSync(
-  icnsPath,
-  encodeIcns(
-    ICNS_FRAMES.map(([type, size]) => ({ type, data: encodePng(render(size), size) })),
-  ),
+const icoBuffer = encodeIco(frames);
+const icnsBuffer = encodeIcns(
+  ICNS_FRAMES.map(([type, size]) => ({ type, data: encodePng(render(size), size) })),
 );
-fs.writeFileSync(pngPath, windowPng);
 
-for (const size of LINUX_ICON_SIZES) {
-  const iconDirectory = path.join(
-    projectRoot,
-    "icons",
-    "hicolor",
-    `${size}x${size}`,
-    "apps",
-  );
-  fs.mkdirSync(iconDirectory, { recursive: true });
-  fs.writeFileSync(
-    path.join(iconDirectory, "gpt-account-keeper.png"),
-    encodePng(render(size), size),
-  );
-}
-
-// Tauri icon set. Same artwork source as the Avalonia/Linux outputs above, so
-// the two clients cannot drift apart while both exist. Names are the ones
-// `bundle.icon` in app/src-tauri/tauri.conf.json references.
-//
-// tray.png uses the simplified artwork for the same reason AppIcon.cs does:
-// the full badge turns into a smudge at the 16-24px the tray actually renders.
+// Tauri icon set. Names are the ones `bundle.icon` in app/src-tauri/tauri.conf.json
+// references. tray.png uses the simplified artwork because the full badge turns
+// into a smudge at the 16-24px the tray actually renders.
 const tauriIconRoot = path.join(repositoryRoot, "app/src-tauri/icons");
 fs.mkdirSync(tauriIconRoot, { recursive: true });
 for (const [name, buffer] of [
@@ -407,41 +371,11 @@ for (const [name, buffer] of [
   ["128x128@2x.png", encodePng(render(256), 256)],
   ["icon.png", windowPng],
   ["tray.png", trayPng],
-  ["icon.ico", encodeIco(frames)],
-  [
-    "icon.icns",
-    encodeIcns(
-      ICNS_FRAMES.map(([type, size]) => ({ type, data: encodePng(render(size), size) })),
-    ),
-  ],
+  ["icon.ico", icoBuffer],
+  ["icon.icns", icnsBuffer],
 ]) {
   fs.writeFileSync(path.join(tauriIconRoot, name), buffer);
 }
-
-// Rewrite both base64 payloads in AppIcon.cs so the embedded copies can never
-// drift from the generated artwork.
-const appIconSource = path.join(projectRoot, "Application/AppIcon.cs");
-let source = fs.readFileSync(appIconSource, "utf8");
-
-const wrap = (buffer) =>
-  (buffer.toString("base64").match(/.{1,116}/g) ?? [])
-    .map((line, index) => (index === 0 ? `        "${line}"` : `        + "${line}"`))
-    .join("\n");
-
-for (const [name, buffer] of [
-  ["WindowPngBase64", windowPng],
-  ["TrayPngBase64", trayPng],
-]) {
-  // Tested separately from the replacement result: an unchanged file is a
-  // legitimate outcome (re-running with no artwork change), so it must not be
-  // reported as a failed match.
-  const literal = new RegExp(`(private const string ${name} =\\r?\\n)[\\s\\S]*?;\\r?\\n`);
-  if (!literal.test(source)) {
-    throw new Error(`Could not locate the ${name} literal in AppIcon.cs`);
-  }
-  source = source.replace(literal, `$1${wrap(buffer)};\n`);
-}
-fs.writeFileSync(appIconSource, source);
 
 if (process.argv.includes("--preview")) {
   const previewRoot = path.join(repositoryRoot, "tmp/icon-preview");
@@ -469,10 +403,15 @@ if (process.argv.includes("--preview")) {
 }
 
 console.log(
-  `${path.relative(repositoryRoot, icoPath)}  ` +
-    `${ICO_SIZES.length} sizes, ${fs.statSync(icoPath).size} bytes`,
+  `${path.relative(repositoryRoot, path.join(tauriIconRoot, "icon.ico"))}  ` +
+    `${ICO_SIZES.length} sizes, ${icoBuffer.length} bytes`,
 );
-console.log(`${path.relative(repositoryRoot, pngPath)}  ${windowPng.length} bytes`);
-console.log(`${path.relative(repositoryRoot, icnsPath)}  ${fs.statSync(icnsPath).size} bytes`);
-console.log(`Linux hicolor icons  ${LINUX_ICON_SIZES.join(", ")}px`);
-console.log(`AppIcon.cs  window ${windowPng.length}B / tray ${trayPng.length}B embedded`);
+console.log(
+  `${path.relative(repositoryRoot, path.join(tauriIconRoot, "icon.png"))}  ${windowPng.length} bytes`,
+);
+console.log(
+  `${path.relative(repositoryRoot, path.join(tauriIconRoot, "tray.png"))}  ${trayPng.length} bytes`,
+);
+console.log(
+  `${path.relative(repositoryRoot, path.join(tauriIconRoot, "icon.icns"))}  ${icnsBuffer.length} bytes`,
+);

@@ -1,7 +1,6 @@
 // Tauri IPC 通信封装层
 // 统一错误处理、窄化与幂等键生成，避免各 UI 组件分散硬编码 invoke 字符串
 
-import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import type {
@@ -12,10 +11,7 @@ import type {
   ConnectionSnapshot,
   DataRootCheck,
   DesktopSettings,
-  LegacyCounts,
   ExitProgress,
-  LegacyInspection,
-  LegacyProfileLock,
   MigrationProgress,
   PromoEligibility,
   StartupInfo,
@@ -25,6 +21,15 @@ import type {
   IpcResult,
 } from "./types";
 import { TAURI_EVENTS } from "./constants";
+import {
+  commands as coreCommands,
+  type AccountPatch as CoreAccountPatch,
+  type AppSettingsPatch as CoreAppSettingsPatch,
+  type CreateAccountInput as CoreCreateAccountInput,
+  type CreateGroupInput as CoreCreateGroupInput,
+  type GroupPatch as CoreGroupPatch,
+  type JsonValue as CoreJsonValue,
+} from "./coreBindings";
 
 // 规范化后端返回的错误对象，确保无论 Rust 抛出什么都有稳定的 code 和可读 message
 export function normalizeApiError(error: unknown): ApiError {
@@ -55,19 +60,67 @@ export function normalizeApiError(error: unknown): ApiError {
   };
 }
 
-// 统一业务 IPC 通道
+// 统一业务 IPC 通道：P1 账号/分组/设置直连 tauri-specta 强类型命令，其余方法走显式未迁移通道
 export async function agentCall<M extends IpcMethod>(
   method: M,
   params: IpcParams<M>,
   commandId?: string
 ): Promise<IpcResult<M>> {
   try {
-    const result = await invoke<IpcResult<M>>("agent_call", {
-      method,
-      params,
-      commandId: commandId ?? null,
-    });
-    return result;
+    const raw = (params ?? {}) as Record<string, unknown>;
+    switch (method) {
+      case "accounts.list":
+        return (await coreCommands.coreListAccounts()) as unknown as IpcResult<M>;
+      case "accounts.create":
+        return (await coreCommands.coreCreateAccount(
+          raw as CoreCreateAccountInput
+        )) as unknown as IpcResult<M>;
+      case "accounts.update":
+        return (await coreCommands.coreUpdateAccount(
+          String(raw.id ?? ""),
+          (raw.patch ?? {}) as CoreAccountPatch
+        )) as unknown as IpcResult<M>;
+      case "accounts.remove":
+        return (await coreCommands.coreRemoveAccount(
+          String(raw.id ?? "")
+        )) as unknown as IpcResult<M>;
+      case "groups.list":
+        return (await coreCommands.coreListGroups()) as unknown as IpcResult<M>;
+      case "groups.create":
+        return (await coreCommands.coreCreateGroup(
+          raw as CoreCreateGroupInput
+        )) as unknown as IpcResult<M>;
+      case "groups.update":
+        return (await coreCommands.coreUpdateGroup(
+          String(raw.id ?? ""),
+          (raw.patch ?? {}) as CoreGroupPatch
+        )) as unknown as IpcResult<M>;
+      case "groups.remove":
+        return (await coreCommands.coreRemoveGroup(
+          String(raw.id ?? "")
+        )) as unknown as IpcResult<M>;
+      case "settings.get":
+        return (await coreCommands.coreGetSettings()) as unknown as IpcResult<M>;
+      case "settings.update":
+        return (await coreCommands.coreUpdateSettings(
+          (raw.patch ?? raw) as CoreAppSettingsPatch
+        )) as unknown as IpcResult<M>;
+      default:
+        return (await coreCommands.agentCall(
+          method,
+          (params ?? null) as CoreJsonValue | null,
+          commandId ?? null
+        )) as unknown as IpcResult<M>;
+    }
+  } catch (error) {
+    throw normalizeApiError(error);
+  }
+}
+
+// 用户二次确认后重置主密钥并清空不可解密的敏感凭据
+export async function resetKeyAndSecrets(confirm: boolean): Promise<BootstrapSnapshot> {
+  try {
+    return (await coreCommands.coreResetKeyAndSecrets(confirm)) as unknown as BootstrapSnapshot;
   } catch (error) {
     throw normalizeApiError(error);
   }
@@ -76,7 +129,7 @@ export async function agentCall<M extends IpcMethod>(
 // 生成用于变更类操作的幂等键
 export async function newCommandId(): Promise<string> {
   try {
-    return await invoke<string>("new_command_id");
+    return await coreCommands.newCommandId();
   } catch {
     // 降级为前端 UUID 生成，保证即便 Rust 桥接抖动也不影响幂等性传递
     return "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(/[xy]/g, (c) => {
@@ -90,16 +143,16 @@ export async function newCommandId(): Promise<string> {
 // 获取启动期初始信息
 export async function getStartupInfo(): Promise<StartupInfo> {
   try {
-    return await invoke<StartupInfo>("get_startup_info");
+    return (await coreCommands.getStartupInfo()) as StartupInfo;
   } catch (error) {
     throw normalizeApiError(error);
   }
 }
 
-// 连接 Agent（start=true 会拉起新 Agent 进程）
+// 初始化并连接进程内核心（start=true 允许在空白目录首次建库）
 export async function connectAgent(start: boolean): Promise<ConnectionSnapshot> {
   try {
-    return await invoke<ConnectionSnapshot>("connect_agent", { start });
+    return await coreCommands.connectAgent(start);
   } catch (error) {
     throw normalizeApiError(error);
   }
@@ -108,7 +161,7 @@ export async function connectAgent(start: boolean): Promise<ConnectionSnapshot> 
 // 手动触发一次全量状态快照同步
 export async function refreshBootstrap(): Promise<void> {
   try {
-    await invoke<void>("refresh_bootstrap");
+    await coreCommands.refreshBootstrap();
   } catch (error) {
     throw normalizeApiError(error);
   }
@@ -117,16 +170,16 @@ export async function refreshBootstrap(): Promise<void> {
 // 保存桌面客户端设置（保存至 desktop.json）
 export async function saveSettings(next: DesktopSettings): Promise<void> {
   try {
-    await invoke<void>("save_settings", { next });
+    await coreCommands.saveSettings(next);
   } catch (error) {
     throw normalizeApiError(error);
   }
 }
 
-// 停止 Agent 并安全退出应用
+// 排空核心检查点并安全退出应用
 export async function exitAll(force = false): Promise<void> {
   try {
-    await invoke<void>("exit_all", { force });
+    await coreCommands.exitAll(force);
   } catch (error) {
     throw normalizeApiError(error);
   }
@@ -135,7 +188,7 @@ export async function exitAll(force = false): Promise<void> {
 // 隐藏窗口至系统托盘
 export async function hideToTray(): Promise<void> {
   try {
-    await invoke<void>("hide_to_tray");
+    await coreCommands.hideToTray();
   } catch (error) {
     throw normalizeApiError(error);
   }
@@ -156,7 +209,7 @@ export async function showMainWindow(): Promise<void> {
 // 检查数据目录有效性
 export async function checkDataRoot(path: string): Promise<DataRootCheck> {
   try {
-    return await invoke<DataRootCheck>("check_data_root", { path });
+    return await coreCommands.checkDataRoot(path);
   } catch (error) {
     throw normalizeApiError(error);
   }
@@ -165,92 +218,7 @@ export async function checkDataRoot(path: string): Promise<DataRootCheck> {
 // 切换并指定新的数据目录（需要重启生效）
 export async function useDataRoot(path: string): Promise<void> {
   try {
-    await invoke<void>("use_data_root", { path });
-  } catch (error) {
-    throw normalizeApiError(error);
-  }
-}
-
-function optionalNumber(value: unknown): number | undefined {
-  return typeof value === "number" && Number.isFinite(value) ? value : undefined;
-}
-
-function optionalString(value: unknown): string | undefined {
-  return typeof value === "string" && value.length > 0 ? value : undefined;
-}
-
-/// 窄化预检计数。缺字段按 0 计，因为界面要显示「0 个账号」而不是空白。
-function narrowCounts(value: unknown): LegacyCounts | undefined {
-  if (typeof value !== "object" || value === null) return undefined;
-  const raw = value as Record<string, unknown>;
-  const count = (key: string): number => optionalNumber(raw[key]) ?? 0;
-  return {
-    accounts: count("accounts"),
-    profiles: count("profiles"),
-    archivedProfiles: count("archivedProfiles"),
-    groups: count("groups"),
-    conversationSets: count("conversationSets"),
-    proxyNodes: count("proxyNodes"),
-    statuses: count("statuses"),
-    histories: count("histories"),
-    rejects: count("rejects"),
-  };
-}
-
-function narrowLocks(value: unknown): LegacyProfileLock[] {
-  if (!Array.isArray(value)) return [];
-  return value.flatMap((entry) => {
-    if (typeof entry !== "object" || entry === null) return [];
-    const raw = entry as Record<string, unknown>;
-    return [
-      {
-        collection: optionalString(raw.collection) ?? "",
-        name: optionalString(raw.name) ?? "",
-        files: Array.isArray(raw.files)
-          ? raw.files.filter((file): file is string => typeof file === "string")
-          : [],
-      },
-    ];
-  });
-}
-
-// 只读预检旧版本数据目录。字段名以 src/agent/migrationProbe.js 的实际输出为准。
-export async function inspectLegacy(path: string): Promise<LegacyInspection> {
-  try {
-    const raw = await invoke<Record<string, unknown>>("inspect_legacy", { path });
-    const error =
-      typeof raw.error === "object" && raw.error !== null
-        ? (raw.error as Record<string, unknown>)
-        : undefined;
-    return {
-      ok: raw.ok === true,
-      sourceRoot: optionalString(raw.sourceRoot),
-      selectedProfilesDirectory: raw.selectedProfilesDirectory === true,
-      sourceFingerprint: optionalString(raw.sourceFingerprint),
-      counts: narrowCounts(raw.counts),
-      totalProfileBytes: optionalNumber(raw.totalProfileBytes),
-      requiredBytes: optionalNumber(raw.requiredBytes),
-      // null 是合法值：表示测不出目标盘剩余空间，与「0 字节」意义完全不同。
-      availableBytes: raw.availableBytes === null ? null : optionalNumber(raw.availableBytes),
-      enoughSpace: raw.enoughSpace === null ? null : raw.enoughSpace === true,
-      requiresTrashDecision: raw.requiresTrashDecision === true,
-      activeLocks: narrowLocks(raw.activeLocks),
-      error: error
-        ? {
-            code: optionalString(error.code) ?? "MIGRATION_PROBE_FAILED",
-            message: optionalString(error.message) ?? "旧项目预检失败",
-          }
-        : undefined,
-    };
-  } catch (error) {
-    throw normalizeApiError(error);
-  }
-}
-
-// 导入旧版本数据
-export async function importLegacy(path: string): Promise<ConnectionSnapshot> {
-  try {
-    return await invoke<ConnectionSnapshot>("import_legacy", { path });
+    await coreCommands.useDataRoot(path);
   } catch (error) {
     throw normalizeApiError(error);
   }
@@ -259,7 +227,7 @@ export async function importLegacy(path: string): Promise<ConnectionSnapshot> {
 // 检查应用自更新
 export async function checkUpdate(): Promise<UpdateStatus> {
   try {
-    return await invoke<UpdateStatus>("check_update");
+    return await coreCommands.checkUpdate();
   } catch (error) {
     throw normalizeApiError(error);
   }
@@ -268,7 +236,7 @@ export async function checkUpdate(): Promise<UpdateStatus> {
 // 安装应用自更新
 export async function installUpdate(): Promise<void> {
   try {
-    await invoke<void>("install_update");
+    await coreCommands.installUpdate();
   } catch (error) {
     throw normalizeApiError(error);
   }
@@ -277,7 +245,7 @@ export async function installUpdate(): Promise<void> {
 // 同步调度状态到系统托盘菜单
 export async function setSchedulerTrayState(running: boolean): Promise<void> {
   try {
-    await invoke<void>("set_scheduler_tray_state", { running });
+    await coreCommands.setSchedulerTrayState(running);
   } catch {
     // 托盘更新属于辅助通知，出错不应阻断主业务流程
   }

@@ -50,7 +50,7 @@ describe("Agent 配置保存", () => {
   it("局部更新只发送提供的可写字段", async () => {
     tauri.emitBootstrap(makeBootstrap());
     await useKeeperStore.getState().updateAgentSettings({ headless: false });
-    const call = tauri.calls.find((item) => item.args?.method === "settings.update");
-    expect(call?.args?.params).toEqual({ patch: { headless: false } });
+    const call = tauri.calls.find((item) => item.command === "core_update_settings");
+    expect(call?.args).toEqual({ patch: { headless: false } });
   });
 });

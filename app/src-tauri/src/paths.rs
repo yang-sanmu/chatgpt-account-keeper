@@ -9,26 +9,15 @@
 //! 混用它们在开发模式下完全正常（两者常常同盘相邻），装好后必坏，且报错通常指不到
 //! 真正原因。这个项目已经踩过三次，见 docs/REFACTOR_STATUS.md 的 Alpha 6 段落。
 
-use std::path::{Path, PathBuf};
+#[cfg(test)]
+use std::path::Path;
+use std::path::PathBuf;
 
-const DEVELOPMENT_ENVIRONMENT_VARIABLE: &str = "GPTACCOUNTKEEPER_DEVELOPMENT";
-const EXPLICIT_DATA_ROOT_VARIABLE: &str = "GPTACCOUNTKEEPER_DESKTOP_DATA_ROOT";
-
-#[derive(Debug, thiserror::Error)]
-pub enum PathError {
-    #[error("数据目录必须是绝对路径")]
-    NotAbsolute,
-    #[error("数据目录不能是文件系统根目录")]
-    FilesystemRoot,
-    #[error("不能把数据库和 Profile 放在网络共享")]
-    NetworkShare,
-    #[error("数据目录必须位于本地固定磁盘")]
-    NotFixedDisk,
-    #[error("数据目录不能与安装/程序目录重叠")]
-    OverlapsInstallation,
-    #[error("无法确定平台目录")]
-    UnknownPlatformDirectory,
-}
+pub use keeper_core::paths::{
+    assert_not_inside_installation, is_development, platform_roots, read_bootstrap,
+    validate_data_root, PathError, DEVELOPMENT_ENVIRONMENT_VARIABLE, EXPLICIT_CONFIG_ROOT_VARIABLE,
+    EXPLICIT_DATA_ROOT_VARIABLE,
+};
 
 #[derive(Debug, Clone)]
 pub struct AppPaths {
@@ -49,14 +38,6 @@ pub struct AppPaths {
     pub bootstrap_warning: Option<String>,
 }
 
-#[derive(Debug, serde::Serialize, serde::Deserialize)]
-struct BootstrapPointer {
-    version: u32,
-    #[serde(rename = "dataRoot")]
-    data_root: String,
-}
-
-/// 环境变量是否显式指定了开发模式。`None` 表示未指定，由调用方决定默认值。
 fn development_override() -> Option<bool> {
     match std::env::var(DEVELOPMENT_ENVIRONMENT_VARIABLE).as_deref() {
         Ok("1") | Ok("true") | Ok("TRUE") | Ok("yes") | Ok("YES") => Some(true),
@@ -65,31 +46,7 @@ fn development_override() -> Option<bool> {
     }
 }
 
-/// 是否使用开发数据目录（`GptAccountKeeper-dev`）。
-///
-/// 顺序有讲究，三条都有具体理由：
-///
-/// 1. **环境变量最优先**，两个方向都支持。发布版设 `1` 可以跑一个隔离沙箱来验证首次
-///    启动流程；调试版设 `0` 可以刻意接安装版数据。
-/// 2. **release 构建**永远用生产目录。
-/// 3. **debug 构建**优先用开发目录，但**只有当它已经建过库**。
-///
-/// 第 3 条的取舍：只看构建类型的话，一台已经有 42 个账号在生产目录的机器上，`tauri dev`
-/// 会打开一个空的开发目录并停在欢迎页——想调试真实数据必须每次手设环境变量。反过来，
-/// 无条件用生产目录则会让调试写坏日常在用的库。以「开发目录是否已初始化」作为判据，
-/// 两种用法都能自然工作：想要隔离沙箱就先在开发目录里建一次库（或设环境变量），
-/// 否则就接着用真实数据。
-pub fn is_development() -> bool {
-    if let Some(explicit) = development_override() {
-        return explicit;
-    }
-    if !cfg!(debug_assertions) {
-        return false;
-    }
-    development_data_root_initialized()
-}
-
-/// 开发数据目录里是否已经有数据库。
+#[cfg(test)]
 fn development_data_root_initialized() -> bool {
     match platform_roots(true) {
         Ok((_, data_root, _, _)) => data_root.join("keeper.db").is_file(),
@@ -97,23 +54,6 @@ fn development_data_root_initialized() -> bool {
     }
 }
 
-/// 是否允许从源码树解析 Agent 入口、并回落到 PATH 上的 node。
-///
-/// **这必须与 `is_development()` 分开判断。** 两者曾是同一个布尔值，而它们回答的是两个
-/// 无关的问题：
-///
-/// - `is_development()`：用哪个**数据目录**。它以「开发数据目录是否已建库」为判据，
-///   于是在只有生产数据的机器上返回 false —— 这是刻意的，为了让 `tauri dev` 能调真实数据。
-/// - 这里：能不能用**源码树里的 Agent**。`cargo run` 出来的 exe 旁边不存在 `agent/runtime/node.exe`
-///   （那是打包时才注入的资源），所以一个 debug 构建除了源码树没有别的 Agent 可用。
-///
-/// 合成一个布尔值的后果是真实的：上面那台机器上 `npm run tauri dev` 会以「发布模式」去
-/// 解析 Agent，只找 `target/debug/agent/…`，找不到就 `CommandNotFound`，界面于是永远
-/// 停在未连接，每个发起调用的页面各刷一串 `AGENT_NOT_CONNECTED`。
-///
-/// 判据是构建类型，不是数据目录：release 构建绝不碰源码树和 PATH 的 node（那等于让用户
-/// 机器上任意 Node 版本参与运行），debug 构建则只有源码树可用。环境变量仍然优先，两个
-/// 方向都支持。
 pub fn allows_source_agent() -> bool {
     if let Some(explicit) = development_override() {
         return explicit;
@@ -121,120 +61,35 @@ pub fn allows_source_agent() -> bool {
     cfg!(debug_assertions)
 }
 
-#[cfg(not(windows))]
-fn home_directory() -> Result<PathBuf, PathError> {
-    std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .filter(|path| !path.as_os_str().is_empty())
-        .ok_or(PathError::UnknownPlatformDirectory)
-}
-
-fn environment_directory(key: &str) -> Option<PathBuf> {
-    std::env::var_os(key)
-        .map(PathBuf::from)
-        .filter(|path| !path.as_os_str().is_empty())
-}
-
-/// 平台默认的四个根。与 C# 版完全一致，因为已安装的数据就在这些位置。
-fn platform_roots(development: bool) -> Result<(PathBuf, PathBuf, PathBuf, PathBuf), PathError> {
-    let directory_name = if development {
-        "GptAccountKeeper-dev"
-    } else {
-        "GptAccountKeeper"
-    };
-
-    #[cfg(windows)]
-    {
-        let appdata =
-            environment_directory("APPDATA").ok_or(PathError::UnknownPlatformDirectory)?;
-        let local =
-            environment_directory("LOCALAPPDATA").ok_or(PathError::UnknownPlatformDirectory)?;
-        let local_root = local.join(directory_name);
-        Ok((
-            appdata.join(directory_name),
-            local_root.join("data"),
-            local_root.join("cache"),
-            local_root.join("state"),
-        ))
-    }
-
-    #[cfg(target_os = "macos")]
-    {
-        let home = home_directory()?;
-        let support = home
-            .join("Library")
-            .join("Application Support")
-            .join(directory_name);
-        Ok((
-            support.clone(),
-            support.clone(),
-            home.join("Library").join("Caches").join(directory_name),
-            support.join("state"),
-        ))
-    }
-
-    #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        let home = home_directory()?;
-        let suffix = if development {
-            "gpt-account-keeper-dev"
-        } else {
-            "gpt-account-keeper"
-        };
-        let configuration = environment_directory("XDG_CONFIG_HOME")
-            .unwrap_or_else(|| home.join(".config"))
-            .join(suffix);
-        let data = environment_directory("XDG_DATA_HOME")
-            .unwrap_or_else(|| home.join(".local").join("share"))
-            .join(suffix);
-        let cache = environment_directory("XDG_CACHE_HOME")
-            .unwrap_or_else(|| home.join(".cache"))
-            .join(suffix);
-        let state = environment_directory("XDG_STATE_HOME")
-            .unwrap_or_else(|| home.join(".local").join("state"))
-            .join(suffix);
-        Ok((configuration, data, cache, state))
-    }
-}
-
 impl AppPaths {
     pub fn resolve() -> Result<Self, PathError> {
-        let development = is_development();
-        let (configuration_root, default_data_root, cache_root, state_root) =
-            platform_roots(development)?;
-        let bootstrap_file = configuration_root.join("bootstrap.json");
-
-        let mut data_root = default_data_root;
-        let mut bootstrap_warning = None;
-
-        if let Some(explicit) = environment_directory(EXPLICIT_DATA_ROOT_VARIABLE) {
-            // 显式环境变量优先，且必须合法——用它来做诊断时静默回落最容易误判。
-            data_root = validate_data_root(&explicit)?;
-        } else if bootstrap_file.exists() {
-            match read_bootstrap(&bootstrap_file) {
-                Ok(configured) => data_root = configured,
-                Err(message) => {
-                    bootstrap_warning =
-                        Some(format!("数据目录引导配置无效，已使用默认目录：{message}"));
-                }
-            }
-        }
-
+        let core = keeper_core::paths::AppPaths::resolve()?;
         Ok(Self {
-            settings_file: configuration_root.join("desktop.json"),
-            ipc_key_file: configuration_root.join("ipc.key"),
-            bootstrap_file,
-            database_file: data_root.join("keeper.db"),
-            agent_log_file: state_root.join("agent.log"),
-            migration_progress_file: state_root.join("migration-progress.json"),
-            configuration_directory: configuration_root,
-            data_directory: data_root,
-            cache_directory: cache_root,
-            state_directory: state_root,
-            is_development: development,
+            configuration_directory: core.configuration_directory,
+            settings_file: core.settings_file,
+            bootstrap_file: core.bootstrap_file,
+            ipc_key_file: core.ipc_key_file,
+            data_directory: core.data_directory,
+            database_file: core.database_file,
+            cache_directory: core.cache_directory,
+            state_directory: core.state_directory,
+            agent_log_file: core.agent_log_file,
+            migration_progress_file: core.migration_progress_file,
+            is_development: core.is_development,
             allows_source_agent: allows_source_agent(),
-            bootstrap_warning,
+            bootstrap_warning: core.bootstrap_warning,
         })
+    }
+
+    pub fn to_core_paths(&self) -> keeper_core::paths::AppPaths {
+        keeper_core::paths::AppPaths::from_roots(
+            self.configuration_directory.clone(),
+            self.data_directory.clone(),
+            self.cache_directory.clone(),
+            self.state_directory.clone(),
+            self.is_development,
+            self.bootstrap_warning.clone(),
+        )
     }
 
     /// 数据目录是否已经初始化过。**不代表**后台还有 Agent 在跑。
@@ -243,90 +98,7 @@ impl AppPaths {
     }
 }
 
-fn read_bootstrap(file: &Path) -> Result<PathBuf, String> {
-    let text = std::fs::read_to_string(file).map_err(|error| error.to_string())?;
-    let pointer: BootstrapPointer =
-        serde_json::from_str(&text).map_err(|error| error.to_string())?;
-    if pointer.version != 1 {
-        return Err(format!("bootstrap.json 版本不是 1：{}", pointer.version));
-    }
-    if pointer.data_root.trim().is_empty() {
-        return Err("bootstrap.json 缺少 dataRoot".to_string());
-    }
-    validate_data_root(Path::new(&pointer.data_root)).map_err(|error| error.to_string())
-}
-
-/// 数据目录校验。这里会写 GB 级 Profile 和 SQLite，选错很贵。
-pub fn validate_data_root(candidate: &Path) -> Result<PathBuf, PathError> {
-    if !candidate.is_absolute() {
-        return Err(PathError::NotAbsolute);
-    }
-    let full = normalize(candidate);
-
-    if full.parent().is_none() {
-        return Err(PathError::FilesystemRoot);
-    }
-
-    #[cfg(windows)]
-    {
-        let text = full.to_string_lossy();
-        // UNC 路径：SQLite 的 WAL 在网络共享上不可靠，Chrome Profile 更是。
-        if text.starts_with(r"\\") {
-            return Err(PathError::NetworkShare);
-        }
-        // 盘符根（C:\）也算文件系统根。
-        if text.len() <= 3 && text.contains(':') {
-            return Err(PathError::FilesystemRoot);
-        }
-    }
-
-    Ok(full)
-}
-
-/// 数据目录不能与安装目录重叠。
-///
-/// 单独一步而不是并进 `validate_data_root`：`resolve()` 在 Tauri 初始化之前跑，那时
-/// 还拿不到安装目录。NSIS 的 currentUser 模式装在 `%LOCALAPPDATA%\<产品名>`，而数据
-/// 在 `%LOCALAPPDATA%\GptAccountKeeper\data`，两者相邻但不重叠——这正是必须真的做
-/// 这个检查而不是靠"它们看起来不一样"的原因。
-pub fn assert_not_inside_installation(
-    data_root: &Path,
-    installation_root: &Path,
-) -> Result<(), PathError> {
-    let data = normalize(data_root);
-    let install = normalize(installation_root);
-    if contains(&data, &install) || contains(&install, &data) {
-        return Err(PathError::OverlapsInstallation);
-    }
-    Ok(())
-}
-
-fn contains(candidate: &Path, parent: &Path) -> bool {
-    let candidate_key = comparison_key(candidate);
-    let parent_key = comparison_key(parent);
-    if candidate_key == parent_key {
-        return true;
-    }
-    // 前缀比较必须按路径分量，否则 `.../keeper-data` 会被判成在 `.../keeper` 之内。
-    let mut prefix = parent_key.clone();
-    prefix.push(std::path::MAIN_SEPARATOR);
-    candidate_key.starts_with(&prefix)
-}
-
-fn comparison_key(path: &Path) -> String {
-    let text = path.to_string_lossy();
-    let trimmed = text.trim_end_matches(std::path::MAIN_SEPARATOR);
-    if cfg!(windows) {
-        trimmed.to_uppercase()
-    } else {
-        trimmed.to_string()
-    }
-}
-
-/// 绝对化并折叠 `.` / `..`，但不解析符号链接。
-///
-/// 不用 `canonicalize`：数据目录在首次运行时还不存在，而它必须先算出来才能创建。
-/// Windows 上 `canonicalize` 还会返回 `\\?\` 前缀，混进用户可见的路径里很难看。
+#[cfg(test)]
 fn normalize(path: &Path) -> PathBuf {
     use std::path::Component;
     let mut result = PathBuf::new();

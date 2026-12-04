@@ -28,10 +28,12 @@ export interface StartupInfo {
   cacheDirectory: string;
   stateDirectory: string;
   agentLogFile: string;
+  ipcKeyFile?: string;
   endpoint: string;
   isDevelopment: boolean;
   initialized: boolean;
   bootstrapWarning: string | null;
+  coreError?: ApiError | null;
   settings: DesktopSettings;
 }
 

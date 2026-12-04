@@ -44,7 +44,7 @@ pub enum ConnectError {
     DataRootMismatch { client: String, agent: String },
 }
 
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone, serde::Serialize, specta::Type)]
 pub struct ConnectionSnapshot {
     pub connected: bool,
     pub status: String,

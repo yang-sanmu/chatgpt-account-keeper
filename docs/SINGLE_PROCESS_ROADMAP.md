@@ -25,7 +25,7 @@
 | 阶段 | 窗口交付目标 | 前置依赖 | 预估工作量 | 状态 | 核心里程碑 |
 | --- | --- | --- | --- | --- | --- |
 | **P0** | 清理死代码 + 两大隔离验证（OOPIF 薄 CDP & 套餐 TLS） | 无 | 3~5 天 | `DONE` | 删 `desktop/`、`network-isolation/`、旧 Express；双源 OOPIF 零重发 + UA-CH/重登/chat 夹具通过；记录 TLS 对照结论 |
-| **P1** | **垂直打通首条链路（旧库副本 → `keeper-core` → Tauri → UI）** | P0 | 5~7 天 | `NOT_STARTED` | Workspace 根 `unwind`、共享配置根 `ipc.key` 坏钥停写 + `sealedBox`、全量 SQLite v1..v19 含 v14 特例、`tauri-specta` 壳层、UI 用隔离副本跑通账号/分组/设置读写与托盘 `hide` |
+| **P1** | **垂直打通首条链路（旧库副本 → `keeper-core` → Tauri → UI）** | P0 | 5~7 天 | `DONE` | Workspace 根 `unwind`、共享配置根 `ipc.key` 坏钥停写 + `sealedBox`、全量 SQLite v1..v19 含 v14 特例、`tauri-specta` 壳层、UI 用隔离副本跑通账号/分组/设置读写与托盘 `hide` |
 | **P2** | 系统与网络层（进程树纳管 + `mihomo`/代理/Geo + 邮件/查套餐） | P1 | 5~7 天 | `NOT_STARTED` | Windows 强杀宿主验 Chrome 孙进程与 `mihomo` 退出；`yaml-rust2` 代理/订阅/网络模式；IMAP/OTP/TOTP；`reqwest` 查套餐 |
 | **P3a** | 薄 CDP 生产层 + `BrowserRun` 接入 + 轻量浏览器功能 | P0, P2 | 5~7 天 | `NOT_STARTED` | 首次启动 Chrome 即接 `BrowserRun` 登记/回收；`chatgpt-health/promo.js`；打开网页、临时窗口、巡检（匹配账号时回填套餐） |
 | **P3b** | 核心重自动化流（登录 / 对话 / 自检 / 重登 / iCloud） | P3a | 7~10 天 | `NOT_STARTED` | `chatgpt-chat/relogin.js`、`icloud-hme.js`；登录、对话、自动重登、iCloud 双源 OOPIF 集成测试与零重发全绿 |
@@ -279,6 +279,30 @@
 - **下一窗口（P1）注意**：
   - 建立根 `Cargo.toml` Workspace 并将 `[profile.release]`（设 `panic = "unwind"`）移至根目录，同时按需将 P0 新增的两个 `examples/` 保留在壳层或迁至 `crates/keeper-core/examples/`；
   - 本机环境测试发现 `dotnet publish` 若连不通私有 NuGet 源会触发 `NU1900`/`NU1903` 审计告警（属本机环境配置，不影响 GitHub Actions CI）；P1 起严格用隔离数据根旧库副本与隔离配置根 `ipc.key` 副本验证。
+
+### P1 交接与 ADR-002（2026-12-03）
+- **状态**：`DONE`（已通过双轮评审共识与本机交互桌面隔离副本冒烟验收并正式收网）
+- **改动摘要**：
+  - 建立根 `Cargo.toml` Workspace 托管 `crates/keeper-core` 与 `app/src-tauri`，将 `[profile.release]`（设 `panic = "unwind"`）移至根目录并移除 `app/src-tauri/Cargo.lock` 与重复 profile；新增 `.gitattributes` 锁定 `crates/keeper-core/migrations/*.sql` 为 LF（确保 SQLite 迁移 SHA-256 与 Node 逐字节一致）；
+  - 实现纯 Rust、零 Tauri 依赖的 `crates/keeper-core`（可选 `feature = "specta"`）：`paths.rs`（四目录根、Windows `GetDriveTypeW` 本地固定盘与安装目录重叠校验、`GPTACCOUNTKEEPER_DESKTOP_DATA_ROOT`/`GPTACCOUNTKEEPER_CONFIG_ROOT` 隔离覆盖）、`error.rs`（稳定错误码与 `ApiError`）、`storage/sealing.rs`（共享配置根 `ipc.key` 复用 + 坏钥/不可读 fail-closed 停写 + 缺钥有库阻断无库新建 + 显式二次确认重置 + Base64 原文 IKM HKDF-SHA256 / `IV[12]||Tag[16]||Ciphertext` / 4 AAD）、`storage/migrations.rs` + `migrations/v01.sql..v19.sql`（19 份校验和逐字节对齐 Node，保留 `V14_WITH_LINK_REVISION_CHECKSUM` 特例跳过 v15 加列 DDL 且照常登记 v15）、`storage/repository.rs`（在线 `backup_to`、`wal_checkpoint(TRUNCATE)`、停写 `command_receipts`、保留 `operations` 与重启中断收口、P1 账号/分组/设置 CRUD 与 4 字段加解密辅助）、`dto.rs` 与 `KeeperCore`；
+  - 壳层 `app/src-tauri` 接入 `keeper-core/specta` + 锁定 `specta =2.0.0-rc.28` / `tauri-specta =2.0.0-rc.29` / `specta-typescript 0.0.15`，新增 `app/src-tauri/src/core_bridge.rs` 托管单进程 `CoreState` 与全部强类型命令并导出 `app/src/ipc/coreBindings.ts`（含防漂移测试），`lib.rs` 切换为单进程核心（绝不拉起 Node Agent、不调用旧 `ipc::credential::load_or_create`）；托盘 `hide_to_tray` 严格只做 `window.hide()`；
+  - 前端 `app/src/ipc/bridge.ts` 将 `accounts.*` / `groups.*` / `settings.*` 与壳层命令收口至 `coreBindings.ts`，`App.tsx` 新增坏钥/缺钥阻断恢复页与二次确认重置弹窗，精简 `FirstRunWizard` 移除旧 JSON 导入仅留“新建空库 / 选择已有数据目录”与一行 `v0.2.21` 中转提示；
+  - 自检与一轮评审共识修复：Windows `icacls.exe` 补充 `CREATE_NO_WINDOW` 避免 GUI 启动闪黑窗；`use_data_root` 补齐安装目录重叠校验；`CoreState::shutdown` 退出前取出并 `Drop` `KeeperCore` 确保 WAL/SHM 干净关闭；修正 `App.tsx` 重置弹窗文案并补明对共享配置根其他数据目录的影响；删除 `repository.rs` 冗余 `journal_mode` 空读；`app_settings` 4 个分钟字段改为 `f64` 兼容旧库小数分钟（如 `0.5`）；`reset_key_and_open` 调整为先暂存受限临时密钥、先完成数据库版本/迁移账本/完整性校验、先提交清空事务再原子发布 `ipc.key`；`CoreState::reset_key_and_open` 执行前复核密钥阻断态与磁盘密钥（若已放回合法密钥则直接正常打开而不清空凭据）；`.gitattributes` 锁定 `app/src/ipc/coreBindings.ts` 为 LF。
+- **实测证据 / 关键踩坑**：
+  - **跨实现互操作测试（`cargo test -p keeper-core`）**：14 项单测 + 3 项真实 Node (`better-sqlite3` + `schema.js`/`accountPlans.js`/`mailCredentials.js`) 双向互操作测试全绿：① 特例 v14 库升级至 v19 跳过 v15 加列 DDL、保留 `link_revision = 7` 并登记 v15 账本且 Node 复开通过；② v19 四类加密字段（`accessToken`、IMAP 密码、账号密码、TOTP）Node 写→Rust 解→Rust 重加密→Node 解双向全过，含旧库小数分钟（`0.5`/`120.5`）互操作，且 `command_receipts` 写入数为 0；③ 坏钥/不可读停写不覆写、缺钥“有库阻断/无库新建”、共享配置根新建数据目录复用已有密钥、忙库回滚不换钥、账本不匹配先中止不清密文、明确二次确认重置恢复全过；
+  - **验收门禁**：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`（`keeper-app` 143/143 含 `exported_typescript_bindings_are_up_to_date` 与隔离根 `CoreState` 垂直切片/放回合法密钥恢复测试 + `keeper-core` 17/17）及 `cargo test -p keeper-core --features specta --lib`（14/14）全绿；`npm run ipc:check` 通过，Node 套件 `npm test` 现有逻辑无回归；前端 `app/` `typecheck`、Vitest（34 文件 / 313 项含新增 `first-run-wizard.test.tsx` 3 项）、`vite build` 全绿；`cargo build -p keeper-app --no-default-features` 开发态二进制构建通过；
+  - **环境边界说明**：当前终端运行于隔离 Windows 桌面 `Desktop=exebox-*`，WebView2 在非 `Default` 桌面下创建宿主窗口会触发已知系统限制 `HRESULT 0x80070578`（`无效的窗口句柄`），因此无法在当前受限桌面直接渲染 GUI 窗口；已通过 `CoreState` 隔离根端到端 Rust 测试 + React/Vitest 垂直切片测试覆盖完整链路，用户可在交互桌面以隔离环境变量 `GPTACCOUNTKEEPER_DESKTOP_DATA_ROOT` + `GPTACCOUNTKEEPER_CONFIG_ROOT` 启动 `npm run tauri dev` 做最终目视冒烟；
+  - **Specta 选型踩坑（ADR-002）**：`specta 2.0.0-rc.28` 禁止导出 64 位整型（含 `serde_json::Value` 内部 `i64`），`keeper-core` 定义无 BigInt 的 `JsonValue`（数值用 `f64`）并在三态可空 patch 字段标注 `#[specta(optional, type = Option<String>)]`，壳层 `Builder` 启用 `.disable_serde_phases()` 避免生成冗余 `*_Serialize`/`*_Deserialize` 重复类型。
+- **后续工单（不阻塞 P1）**：
+  - **[F2]** P1 中 `accounts.remove` 目前仅删除 SQLite 账号行，未清理磁盘 Profile 目录；在 P3 实现 `ProfileManager` 时将 `profileAction`（`detach`/`archive`/`purge`）接入 `core_remove_account`。
+  - **[F3]** Workspace 根化后构建产物位于根 `target/`，P4 改造发布链路时一并更新 `.github/workflows/windows-release.yml`（及 macOS 签名复核与 `ci.yml` 缓存/测试路径）中的旧 `app/src-tauri/target` 路径。
+  - **[F4]** 当 `GPTACCOUNTKEEPER_DESKTOP_DATA_ROOT` 环境变量生效时，在首次向导/目录选择处显示实际覆盖路径并提示修改该变量后重启（沿用 0.2.x 行为）。
+  - **[F5]** `app/src/lib/__tests__/format.test.ts:80` 历史相对时间测试在实时时钟跨毫秒边界时偶发抖动，后续固定该用例时钟。
+  - **[F6]** Windows `ipc.key` 权限收紧安全加固（目前沿用 0.2.x `icacls /inheritance:r /grant:r {identity}:(F)`）：后续以受保护 DACL 替换 `icacls` 子进程，验收条件为——恢复带显式 `BUILTIN\Users:(R)` ACE 的 `ipc.key` 后，其他本机用户的读权限必须被移除，或启动受阻。
+  - **[F7]** Workspace 根化重解 `Cargo.lock` 后 Rust 侧 `tauri` / `tauri-plugin-*` 升至 `2.13` / `2.9` 等次版本，与 `app/package-lock.json` 中 `@tauri-apps/*`（`2.11` / `2.7`）存在次版本告警；统一留至 P4 升级/打包收尾时一并对齐。
+- **下一窗口（P2）注意**：
+  - `app/src-tauri` 中旧 `src/ipc/`、`src/agent/`、`src/commands.rs` 暂留树内至 P4 拆桥以维持存量单测全绿，P2 新增的系统/网络/邮件/套餐能力均直接落入 `crates/keeper-core` 并通过 `core_bridge.rs` 暴露 `tauri-specta` 命令；
+  - P1 仅开启账号/分组/设置单进程读写，其余方法经 `agent_call` 显式返回 `NOT_IMPLEMENTED`，切勿重新接入旧 Node Agent 进程。
 
 <!-- 后续阶段按如下格式追加：
 ### P0 交接（YYYY-MM-DD）

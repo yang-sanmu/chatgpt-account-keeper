@@ -7,7 +7,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub enum AppTheme {
     Dark,
@@ -15,7 +15,7 @@ pub enum AppTheme {
     System,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub enum CloseBehavior {
     Ask,
@@ -28,7 +28,7 @@ pub enum CloseBehavior {
 /// 只有两档。第三档「后台下载后提醒」被去掉了：保住「点安装时已下好」必须在等待用户
 /// 应答期间持有完整安装包的字节，而用户可能几小时不在机器旁。下载改到预检通过之后
 /// 进行，代价只是多一条进度条。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub enum UpdatePolicy {
     /// 发现新版本弹窗，用户确认后走完整安装流程。
@@ -37,7 +37,7 @@ pub enum UpdatePolicy {
     InstallAtSafePoint,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase", default)]
 pub struct DesktopSettings {
     pub theme: AppTheme,

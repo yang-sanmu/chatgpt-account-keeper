@@ -53,16 +53,58 @@ function emit(event: string, payload: unknown): void {
   }
 }
 
+const CORE_COMMAND_TO_METHOD: Record<
+  string,
+  {
+    method: string;
+    toParams: (args: Record<string, unknown> | undefined) => Record<string, unknown>;
+  }
+> = {
+  core_list_accounts: { method: "accounts.list", toParams: () => ({}) },
+  core_create_account: {
+    method: "accounts.create",
+    toParams: (args) => (args?.input ?? {}) as Record<string, unknown>,
+  },
+  core_update_account: {
+    method: "accounts.update",
+    toParams: (args) => ({ id: args?.id, patch: args?.patch }),
+  },
+  core_remove_account: {
+    method: "accounts.remove",
+    toParams: (args) => ({ id: args?.id }),
+  },
+  core_list_groups: { method: "groups.list", toParams: () => ({}) },
+  core_create_group: {
+    method: "groups.create",
+    toParams: (args) => (args?.input ?? {}) as Record<string, unknown>,
+  },
+  core_update_group: {
+    method: "groups.update",
+    toParams: (args) => ({ id: args?.id, patch: args?.patch }),
+  },
+  core_remove_group: {
+    method: "groups.remove",
+    toParams: (args) => ({ id: args?.id }),
+  },
+  core_get_settings: { method: "settings.get", toParams: () => ({}) },
+  core_update_settings: {
+    method: "settings.update",
+    toParams: (args) => ({ patch: args?.patch }),
+  },
+};
+
 export const DEFAULT_STARTUP_INFO = {
   version: "0.2.0",
   dataDirectory: "C:\\test\\data",
   cacheDirectory: "C:\\test\\cache",
   stateDirectory: "C:\\test\\state",
   agentLogFile: "C:\\test\\state\\agent.log",
-  endpoint: "\\\\.\\pipe\\test",
+  ipcKeyFile: "C:\\test\\config\\ipc.key",
+  endpoint: "in-process://keeper-core",
   isDevelopment: true,
   initialized: true,
   bootstrapWarning: null,
+  coreError: null,
   settings: {
     theme: "dark" as const,
     closeBehavior: "ask" as const,
@@ -86,6 +128,13 @@ async function invokeInHarness(command: string, args?: Record<string, unknown>):
 
   const handler = commandHandlers.get(command);
   if (handler) return handler(command, args);
+
+  const mapped = CORE_COMMAND_TO_METHOD[command];
+  if (mapped) {
+    const methodHandler = methodHandlers.get(mapped.method);
+    if (methodHandler) return methodHandler(mapped.toParams(args));
+    return null;
+  }
 
   if (command === "get_startup_info") return DEFAULT_STARTUP_INFO;
   if (command === "new_command_id") return "00000000-0000-4000-8000-000000000000";
@@ -164,9 +213,11 @@ export const tauri: TauriHarness = {
   },
 
   methodSequence() {
-    return calls
-      .filter((call) => call.command === "agent_call")
-      .map((call) => String(call.args?.method ?? ""));
+    return calls.flatMap((call) => {
+      if (call.command === "agent_call") return [String(call.args?.method ?? "")];
+      const mapped = CORE_COMMAND_TO_METHOD[call.command];
+      return mapped ? [mapped.method] : [];
+    });
   },
 };
 

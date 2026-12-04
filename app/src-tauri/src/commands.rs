@@ -1,8 +1,5 @@
-//! 前端可见的 Tauri command。
-//!
-//! 只有一个通用桥接 `agent_call`，加上几个 Rust 独占能力的入口（连接、更新、退出、
-//! 数据目录、迁移）。不为每个 IPC 方法造一个 command——那只是把 45 个方法名换个地方
-//! 再写一遍。
+//! 旧 IPC 壳层命令存档（P4 随 `ipc/`、`agent/` 一并移除；P1 单进程活动命令见 `core_bridge.rs`）。
+#![allow(dead_code)]
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -66,7 +63,6 @@ impl From<crate::ipc::client::CallError> for ApiError {
 }
 
 /// 通用 IPC 桥接。方法名必须在 UI 白名单内（45 项业务方法）。
-#[tauri::command]
 pub async fn agent_call(
     state: State<'_, Arc<AppState>>,
     method: String,
@@ -81,7 +77,6 @@ pub async fn agent_call(
 }
 
 /// 生成一个幂等键。变更类调用要带它：Agent 把结果留 24 小时，重复提交不会重复创建。
-#[tauri::command]
 pub fn new_command_id() -> String {
     uuid::Uuid::new_v4().to_string()
 }
@@ -108,7 +103,6 @@ pub struct StartupInfo {
     pub settings: DesktopSettings,
 }
 
-#[tauri::command]
 pub async fn get_startup_info(
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
@@ -129,7 +123,6 @@ pub async fn get_startup_info(
 }
 
 /// 连接 Agent。`start` 为 false 时只接回已有 Agent，绝不启动新进程。
-#[tauri::command]
 pub async fn connect_agent(
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
@@ -144,7 +137,6 @@ pub async fn connect_agent(
 }
 
 /// 手动请求一次全量快照。
-#[tauri::command]
 pub async fn refresh_bootstrap(
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
@@ -160,7 +152,6 @@ pub async fn refresh_bootstrap(
     Ok(())
 }
 
-#[tauri::command]
 pub async fn save_settings(
     state: State<'_, Arc<AppState>>,
     next: DesktopSettings,
@@ -209,7 +200,6 @@ fn report_exit(
     );
 }
 
-#[tauri::command]
 pub async fn exit_all(
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
@@ -304,7 +294,6 @@ pub async fn exit_all(
 }
 
 /// 隐藏到托盘。
-#[tauri::command]
 pub fn hide_to_tray(app: AppHandle) -> Result<(), ApiError> {
     if let Some(window) = app.get_webview_window("main") {
         window
@@ -328,7 +317,6 @@ pub struct DataRootCheck {
 }
 
 /// 校验一个候选数据目录。
-#[tauri::command]
 pub fn check_data_root(app: AppHandle, path: String) -> DataRootCheck {
     let candidate = PathBuf::from(&path);
     let installation = app
@@ -367,7 +355,6 @@ pub fn check_data_root(app: AppHandle, path: String) -> DataRootCheck {
 ///
 /// 换数据目录必须重启进程：`AppPaths` 在启动最早期解析，端点、单实例域和 Agent 环境
 /// 都由它派生，运行期改会让这三者互相矛盾。
-#[tauri::command]
 pub async fn use_data_root(state: State<'_, Arc<AppState>>, path: String) -> Result<(), ApiError> {
     let full = crate::paths::validate_data_root(&PathBuf::from(&path))
         .map_err(|error| ApiError::validation(error.to_string()))?;
@@ -391,7 +378,6 @@ pub async fn use_data_root(state: State<'_, Arc<AppState>>, path: String) -> Res
 }
 
 /// 只读预检一个旧项目目录。不修改旧数据。
-#[tauri::command]
 pub async fn inspect_legacy(
     state: State<'_, Arc<AppState>>,
     path: String,
@@ -451,7 +437,6 @@ pub async fn inspect_legacy(
 ///
 /// 迁移发生在 Agent 建立 IPC **之前**：它靠「keeper.db 不存在」保证不覆盖任何现有数据。
 /// 所以这条路径先让当前 Agent 完整释放句柄，再用 `--legacy-root` 重启。
-#[tauri::command]
 pub async fn import_legacy(
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
@@ -571,7 +556,6 @@ impl UpdateStatus {
 ///
 /// deb / rpm 上不检查：它们的 `install()` 会弹 pkexec / zenity 的 root 密码框，一个
 /// 后台更新器这么做比让用户跑 `apt upgrade` 更糟。这两种包由发行版包管理器升级。
-#[tauri::command]
 pub async fn check_update(app: AppHandle) -> Result<UpdateStatus, ApiError> {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
@@ -706,7 +690,6 @@ impl Drop for UpdateReconnectPause<'_> {
 ///
 /// 下载放在预检**之后**：有阻塞项时不浪费一次完整下载（包体含私有 Node + Agent +
 /// mihomo），且下载结果只在这一次流程内存活，不会因为等待安全空闲点而常驻内存几小时。
-#[tauri::command]
 pub async fn install_update(
     app: AppHandle,
     state: State<'_, Arc<AppState>>,

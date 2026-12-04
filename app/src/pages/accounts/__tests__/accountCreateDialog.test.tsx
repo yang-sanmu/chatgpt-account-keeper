@@ -49,7 +49,7 @@ describe("新增账号登录选项", () => {
         accountId: "acc-new", force: false, closeOnSuccess, checkPromoOnSuccess: true,
       });
     });
-    const createCall = tauri.calls.find((item) => item.args?.method === "accounts.create");
-    expect(createCall?.args?.params).not.toHaveProperty("closeOnSuccess");
+    const createCall = tauri.calls.find((item) => item.command === "core_create_account");
+    expect(createCall?.args?.input).not.toHaveProperty("closeOnSuccess");
   });
 });

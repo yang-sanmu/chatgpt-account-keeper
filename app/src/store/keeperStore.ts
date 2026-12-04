@@ -51,6 +51,7 @@ import {
   newCommandId,
   normalizeAccount,
   refreshBootstrap,
+  resetKeyAndSecrets,
   saveSettings,
   setSchedulerTrayState,
   showMainWindow,
@@ -240,6 +241,7 @@ type LoginOptions = Pick<IpcParams<"browser.startLogin">, "closeOnSuccess" | "ch
 
 interface KeeperActions {
   bootstrapApp: () => Promise<void>;
+  resetCoreKeyAndSecrets: () => Promise<void>;
   teardown: () => void;
 
   setNav: (nav: NavKey) => void;
@@ -582,7 +584,9 @@ export const useKeeperStore = create<KeeperStore>()((set, get) => {
 
       return {
         // A successful Agent snapshot confirms the new data directory is ready.
-        startupInfo: state.startupInfo ? { ...state.startupInfo, initialized: true } : null,
+        startupInfo: state.startupInfo
+          ? { ...state.startupInfo, initialized: true, coreError: null }
+          : null,
         accounts: records,
         accountIds: ids,
         selectedAccountIds: selected,
@@ -1018,6 +1022,17 @@ export const useKeeperStore = create<KeeperStore>()((set, get) => {
         const startupInfo = await getStartupInfo();
         set({ startupInfo, desktopSettings: startupInfo.settings });
 
+        if (startupInfo.coreError) {
+          set({
+            connection: {
+              connected: false,
+              status: "核心启动受阻",
+              detail: startupInfo.coreError.message,
+            },
+          });
+          return;
+        }
+
         if (startupInfo.initialized) {
           set({ connection: await connectAgent(true) });
 
@@ -1052,6 +1067,18 @@ export const useKeeperStore = create<KeeperStore>()((set, get) => {
         notify.error("启动初始化失败", error);
       } finally {
         set({ initializing: false });
+      }
+    },
+
+    resetCoreKeyAndSecrets: async () => {
+      try {
+        await resetKeyAndSecrets(true);
+        const startupInfo = await getStartupInfo();
+        set({ startupInfo, desktopSettings: startupInfo.settings });
+        notify.success("核心存储已恢复", "可继续使用");
+      } catch (error) {
+        notify.error("重置主密钥失败", error);
+        throw error;
       }
     },
 

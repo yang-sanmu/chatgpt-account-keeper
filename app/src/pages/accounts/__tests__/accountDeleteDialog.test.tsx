@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { AccountDeleteDialog } from "../account-delete-dialog";
-import { __resetKeeperStoreForTests } from "@/store/keeperStore";
+import { __resetKeeperStoreForTests, useKeeperStore } from "@/store/keeperStore";
 import { makeAccount, tauri } from "@/test/harness";
 
 beforeEach(() => {
@@ -28,10 +28,8 @@ describe("account lifecycle choices", () => {
     await user.click(screen.getByRole("button", { name: "停用并保留" }));
 
     await waitFor(() => {
-      const call = tauri.calls.find(
-        (item) => item.command === "agent_call" && item.args?.method === "accounts.update",
-      );
-      expect(call?.args?.params).toEqual({ id: "acc-1", patch: { enabled: false } });
+      const call = tauri.calls.find((item) => item.command === "core_update_account");
+      expect(call?.args).toEqual({ id: "acc-1", patch: { enabled: false } });
     });
     expect(tauri.methodSequence()).not.toContain("accounts.remove");
   });
@@ -39,6 +37,7 @@ describe("account lifecycle choices", () => {
   it("permanent deletion always purges the account Profile", async () => {
     const user = userEvent.setup();
     tauri.onMethod("accounts.remove", () => ({ ok: true }));
+    const removeSpy = vi.spyOn(useKeeperStore.getState(), "removeAccount");
     render(
       <AccountDeleteDialog
         open
@@ -51,10 +50,9 @@ describe("account lifecycle choices", () => {
     await user.click(screen.getByRole("button", { name: "永久删除" }));
 
     await waitFor(() => {
-      const call = tauri.calls.find(
-        (item) => item.command === "agent_call" && item.args?.method === "accounts.remove",
-      );
-      expect(call?.args?.params).toEqual({ id: "acc-1", profileAction: "purge" });
+      expect(removeSpy).toHaveBeenCalledWith("acc-1", "purge");
+      const call = tauri.calls.find((item) => item.command === "core_remove_account");
+      expect(call?.args).toEqual({ id: "acc-1" });
     });
   });
 });

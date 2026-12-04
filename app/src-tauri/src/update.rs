@@ -78,7 +78,7 @@ impl UpdatePrompts {
 ///
 /// 排空提交之后不可取消：Agent 已经进入拒绝写入的状态，必须走完，否则本次会话会停在
 /// 一个半停机状态——能看不能改。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub enum InstallStage {
     /// 预检阻塞项（Chrome 窗口、运行中的任务）。可取消。

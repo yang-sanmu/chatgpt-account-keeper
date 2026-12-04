@@ -61,7 +61,7 @@ it("fuzzy-searches subscription and custom nodes, omits unavailable nodes, and s
   await user.click(screen.getByRole("button", { name: "保存网络配置" }));
   await waitFor(() => expect(saved).toMatchObject({ mode: "relay", relayProxyId: "px_hy" }));
   expect(useKeeperStore.getState().proxies.network?.config.mode).toBe("relay");
-  expect(tauri.calls.find((item) => item.args?.method === "network.updateConfig")?.args?.commandId).toBeDefined();
+  expect(tauri.calls.find((item) => item.command === "core_network_update_config")).toBeDefined();
   await user.click(screen.getByRole("combobox", { name: "中转节点" }));
   await user.type(screen.getByRole("textbox", { name: "搜索中转节点" }), "自定义 us");
   expect(screen.getAllByRole("option")).toHaveLength(1);

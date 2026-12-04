@@ -26,7 +26,7 @@
 | --- | --- | --- | --- | --- | --- |
 | **P0** | 清理死代码 + 两大隔离验证（OOPIF 薄 CDP & 套餐 TLS） | 无 | 3~5 天 | `DONE` | 删 `desktop/`、`network-isolation/`、旧 Express；双源 OOPIF 零重发 + UA-CH/重登/chat 夹具通过；记录 TLS 对照结论 |
 | **P1** | **垂直打通首条链路（旧库副本 → `keeper-core` → Tauri → UI）** | P0 | 5~7 天 | `DONE` | Workspace 根 `unwind`、共享配置根 `ipc.key` 坏钥停写 + `sealedBox`、全量 SQLite v1..v19 含 v14 特例、`tauri-specta` 壳层、UI 用隔离副本跑通账号/分组/设置读写与托盘 `hide` |
-| **P2** | 系统与网络层（进程树纳管 + `mihomo`/代理/Geo + 邮件/查套餐） | P1 | 5~7 天 | `NOT_STARTED` | Windows 强杀宿主验 Chrome 孙进程与 `mihomo` 退出；`yaml-rust2` 代理/订阅/网络模式；IMAP/OTP/TOTP；`reqwest` 查套餐 |
+| **P2** | 系统与网络层（进程树纳管 + `mihomo`/代理/Geo + 邮件/查套餐） | P1 | 5~7 天 | `DONE` | Windows 强杀宿主验 Chrome 孙进程与 `mihomo` 退出；`yaml-rust2` 代理/订阅/网络模式；IMAP/OTP/TOTP；`reqwest` 查套餐 |
 | **P3a** | 薄 CDP 生产层 + `BrowserRun` 接入 + 轻量浏览器功能 | P0, P2 | 5~7 天 | `NOT_STARTED` | 首次启动 Chrome 即接 `BrowserRun` 登记/回收；`chatgpt-health/promo.js`；打开网页、临时窗口、巡检（匹配账号时回填套餐） |
 | **P3b** | 核心重自动化流（登录 / 对话 / 自检 / 重登 / iCloud） | P3a | 7~10 天 | `NOT_STARTED` | `chatgpt-chat/relogin.js`、`icloud-hme.js`；登录、对话、自动重登、iCloud 双源 OOPIF 集成测试与零重发全绿 |
 | **P4** | 编排闭环 + 全量切壳拆桥 + 发布与存量升级验收 | P3b | 5~7 天 | `NOT_STARTED` | 队列/调度/锁/Profile/任务 `JoinError` 收口；删 `src/`、`contracts/`、`chrome-launcher`、私有 Node 与 .NET CI；包体 ~45 MB；0.2.x 副本升级全绿 |
@@ -303,6 +303,26 @@
 - **下一窗口（P2）注意**：
   - `app/src-tauri` 中旧 `src/ipc/`、`src/agent/`、`src/commands.rs` 暂留树内至 P4 拆桥以维持存量单测全绿，P2 新增的系统/网络/邮件/套餐能力均直接落入 `crates/keeper-core` 并通过 `core_bridge.rs` 暴露 `tauri-specta` 命令；
   - P1 仅开启账号/分组/设置单进程读写，其余方法经 `agent_call` 显式返回 `NOT_IMPLEMENTED`，切勿重新接入旧 Node Agent 进程。
+
+### P2 交接与 ADR-003（2026-12-04）
+- **状态**：`DONE`（已通过四轮双边复审达成完全共识、全量门禁及 Windows 强杀 / Linux PGID 实测并正式收网）
+- **改动摘要**：
+  - **`process/` 进程树纳管**（`crates/keeper-core/src/process/{mod.rs,windows.rs,unix.rs}`）：Windows 落地创建时 `PROC_THREAD_ATTRIBUTE_JOB_LIST` + `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` + `IsProcessInJob` + fail-closed + `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` 宿主独持句柄模型，支持 Job 成员 PID 枚举、本机回环监听 TCP 端口探测（`GetExtendedTcpTable`）与隐藏控制台窗（`CREATE_NO_WINDOW`）；macOS/Linux 提供 PGID 纳管（明确边界：仅承诺有序退出回收；R1/R2 修复组长早退时按 `kill(-pgid, 0)` 持续回收残余孙进程并修正 Unix 用例 `Path::new("/bin/sh")` 类型，已在 WSL Linux 实跑通过）；
+  - **`network/` 与 `mihomo` 编排**（`crates/keeper-core/src/network/` 共 11 个模块）：全程采用 **`yaml-rust2`**（零 `serde_yml`）生成与解析 Clash 配置并输出稳定确定性 JSON（R1 补齐 `Parser` 事件流展开前规模/深度/字节上限防护，防止小体积别名炸弹 OOM）；实现 `mihomo` 定位（含显式路径 → 数据目录 `data_root` 覆盖优先 → 只读资源根 `resource_root` → Clash Verge 目录）、端口冲突自动让路（主边车与测速/查套餐辅助控制口均自动让路，绝不按进程名强杀第三方 Clash Verge）、逐端口 TCP 就绪等待 + `PUT /configs` 204 就绪等待 + 进程早退即时失败；实现三种网络模式（直连 / 系统代理读取与手动覆盖 / 指定中转）、`groupPathPlan` 路径编译与纯 UDP 协议直连出站冲突检测、宿主机网络快照冷启动自动单飞刷新及 Unix `getifaddrs` 枚举；实现多订阅管理与提交前同一仓库锁内快照/引用并发校验（防覆盖并发导入节点）、无填充 Base64 订阅解码、`fetch_subscription_text` 传输错误脱敏（`e.without_url()` 避免暴露订阅令牌）、自定义代理批量导入/YAML/分享链接、节点独立测速按完成顺序流式回填（`FuturesUnordered` + 并发上限 5）、以及 Geo IP/时区/语言探测与代际缓存（`save_group_detected_region` 绑定 `WHERE id = ?3 AND proxy_id = ?4` 防换绑后在途结果污染、`preview_group_region` 与 `resolve_region_for_group` 均优先保留用户已保存语言且在缺语言时自动按本地时区映射回填落库）；
+  - **`mail/`、TOTP 与 `reqwest` 查套餐/优惠**（`crates/keeper-core/src/mail/{totp.rs,otp_parser.rs,imap.rs,account_plan.rs}`）：实现 TOTP Base32 规范化（UTF-8 安全前缀判断）与 RFC 6238 6 位码；以 `async-imap` + `mail-parser` 替换手写 IMAP 客户端，落地连接测试与 `SharedInboxCoordinator` / `SharedInboxRegistry` 单飞共享轮询（支持 `INBOX` + `\Junk` 发现、多语言 OTP 与 iCloud/Cloudflare VERP 匹配、逐文件夹原子落盘消息与 UID 进度防跨文件夹断开丢码）；以 `reqwest`（`rustls`）实现 `PlanClient` 强制走指定代理、访问版本化路径 `ACCOUNTS_CHECK_PATH`（`/backend-api/accounts/check/v4-2023-04-27`）、空 `accounts` 安全返回 `None`、区分“明确无 Plus 活动”与“存在无法识别 Plus 活动回落查四券”、403 预热重试与 429 数字/HTTP-date `Retry-After` 共享限流短路，落库 `save_plan` 遇 403 保留上次可信 `plan_type`/`checked_at`（账号身份变更时清空），`set_cached_promo` 保留局部可判定四券并集语义；
+  - **存储、核心、壳层与前端接线**：在 `storage/repository.rs`、`dto.rs`、`lib.rs`、`app/src-tauri/src/{lib.rs,core_bridge.rs}` 中补齐代理/订阅/分组区域/邮件设置/凭证/套餐表 CRUD 与 30 个 `tauri-specta` 命令，重生成 `app/src/ipc/coreBindings.ts` 并收口 `app/src/ipc/bridge.ts` 与 `app/src/test/harness.ts`；在分组创建/更新/删除后统一经 `tauri::async_runtime::spawn` 调度代理 `reconcile` 与自动地区探测并发布 `group.changed`，代理节点/订阅变更后向受影响绑定账号补发 `account.changed`，账号批查单飞槽配备 `Drop` 守卫。
+- **实测证据 / ADR-003 补充**：
+  - **Windows 强杀宿主自动化测试（必过项）**：`crates/keeper-core/tests/process_containment_windows.rs::hard_killing_host_reclaims_grandchildren_and_mihomo_standin` 通过——子测试进程作为宿主经创建时 Job 拉起带孙进程的测试目标与 `mihomo` 替身并验证 Job PID 集合与本机监听端口探测；测试进程以 `TerminateProcess` 强杀宿主（绕过 Drop）后，验证目标子进程、孙进程与 `mihomo` 替身全部自动退出；
+  - **Linux PGID 实跑测试**：WSL Ubuntu 原生 Linux 工具链编译 `keeper-core` 并实跑 `leader_exiting_early_still_reclaims_grandchild_in_same_pgid` 及全量 51 项 Linux 库测试通过；
+  - **核心移植单测全绿**：`cargo test --workspace` 与 `cargo test -p keeper-core --features specta --lib` 全过（`keeper-core` 53 lib 单测覆盖 TOTP UTF-8 非法输入、YAML 别名炸弹、无填充 Base64、订阅传输错误 URL 脱敏、Unix 网卡接口解析、`data_root` 覆盖优先、辅助控制口冲突让路、并发导入提交前校验、手工时区保留、换绑在途 Geo 拦截、自动时区本地语言回填、仅填语言首次/落库/重读二次解析三者一致、流式测速快节点先行、IMAP `EXAMINE Junk` 断开保留 INBOX 验证码、空工作区与未知 Plus 活动回落四券及 HTTP-date 429 短路、403 保留上次可信套餐等 + 3 `node_interop` 互操作测试 + 2 `process_containment_windows` 测试；`keeper-app` 143 单测含 `exported_typescript_bindings_are_up_to_date`）；
+  - **全量门禁**：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`、`npm run ipc:check`、`cd app && npm run typecheck && npx vitest run --maxWorkers=2 && npm run build`（34 文件 / 313 项全绿）均通过；
+  - **ADR-003 选型与取舍备注**：`async-imap 0.11` 启用 `runtime-tokio` 原生兼容 Tokio `AsyncRead`/`AsyncWrite`（无需 `tokio-util` compat 包装）；直连模式 `reqwest::Client` 强制 `.no_proxy()` 防止宿主环境变量劫持直连与本机回环流量；HTTP-date `Retry-After` 直接复用现有 `time::format_description::well_known::Rfc2822`，不引入额外日期库；现有表结构未记录 `locale` 的来源，P2 保留已保存的非空语言，仅在缺失时自动补齐；直接恢复早期备份时，`Asia/Kolkata / en-US` 等历史组合也按此规则保留。
+- **后续工单（不阻塞 P2）**：
+  - **[F8]** 接码邮箱测试连接与设置保存复用已保存授权码时（历史逻辑见 `src/application/services.js:2217`，P2 沿用于 `crates/keeper-core/src/lib.rs:354`），目前仅核对用户名一致即复用；后续改为同时核对主机、端口、TLS 与用户名均一致才复用，目标端变化时要求重新输入授权码。
+  - **[F9]** 分组编辑页会把自动探测的时区随每次保存一起提交（`app/src/pages/proxies/group-dialog.tsx:59`）。仅修改名称也会使分组变成手工时区，之后换绑节点会保留旧地区。编辑已有分组时仅提交用户改过的时区与语言字段，显式清空时仍传 `null` 以恢复自动探测。
+- **下一窗口（P3a）注意**：
+  - `KeeperCore` 已持有 `ProxyManager` 与 `SharedInboxRegistry`，P3a 落地 `cdp/` 与 `BrowserRun` 时直接复用 `process::launch`（返回 `ManagedProcess`）与 `ProxyManager` 实际入口：先调用 `ensure_running` 确保边车就绪，再调用 `proxy_for_node` 取节点本地代理地址，按需调用 `resolve_region_for_group` 获取时区/语言、调用 `get_mihomo_info` 查内核信息；
+  - `accounts.checkPlans` 在 403 场景下仅更新 `check_detail` 并保留上次可信值，P3a Chrome 巡检拿到匹配当前账号的套餐结果时继续复用 `save_plan` 回填。
 
 <!-- 后续阶段按如下格式追加：
 ### P0 交接（YYYY-MM-DD）

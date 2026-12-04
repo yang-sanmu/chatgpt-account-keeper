@@ -23,12 +23,26 @@ import type {
 import { TAURI_EVENTS } from "./constants";
 import {
   commands as coreCommands,
+  type AccountCredentialsInput as CoreAccountCredentialsInput,
   type AccountPatch as CoreAccountPatch,
+  type AccountPlanQueryInput as CoreAccountPlanQueryInput,
+  type AccountPromoQueryInput as CoreAccountPromoQueryInput,
+  type AddSubscriptionsInput as CoreAddSubscriptionsInput,
   type AppSettingsPatch as CoreAppSettingsPatch,
   type CreateAccountInput as CoreCreateAccountInput,
   type CreateGroupInput as CoreCreateGroupInput,
+  type CustomProxyDetailsDto as CoreCustomProxyDetailsDto,
   type GroupPatch as CoreGroupPatch,
+  type ImportCustomProxyInput as CoreImportCustomProxyInput,
   type JsonValue as CoreJsonValue,
+  type MailSettingsPatch as CoreMailSettingsPatch,
+  type MailTestInput as CoreMailTestInput,
+  type NetworkConfig as CoreNetworkConfig,
+  type RefreshSubscriptionsInput as CoreRefreshSubscriptionsInput,
+  type SaveCustomConfigInput as CoreSaveCustomConfigInput,
+  type SetNodeDirectOutboundInput as CoreSetNodeDirectOutboundInput,
+  type TestAllNodesInput as CoreTestAllNodesInput,
+  type UpdateSubscriptionInput as CoreUpdateSubscriptionInput,
 } from "./coreBindings";
 
 // 规范化后端返回的错误对象，确保无论 Rust 抛出什么都有稳定的 code 和可读 message
@@ -60,7 +74,7 @@ export function normalizeApiError(error: unknown): ApiError {
   };
 }
 
-// 统一业务 IPC 通道：P1 账号/分组/设置直连 tauri-specta 强类型命令，其余方法走显式未迁移通道
+// 统一业务 IPC 通道：P1~P2 账号/分组/设置/网络代理/接码邮箱与查套餐直连 tauri-specta 强类型命令，其余方法走显式未迁移通道
 export async function agentCall<M extends IpcMethod>(
   method: M,
   params: IpcParams<M>,
@@ -104,6 +118,125 @@ export async function agentCall<M extends IpcMethod>(
       case "settings.update":
         return (await coreCommands.coreUpdateSettings(
           (raw.patch ?? raw) as CoreAppSettingsPatch
+        )) as unknown as IpcResult<M>;
+      case "accounts.setCredentials":
+        return (await coreCommands.coreAccountsSetCredentials(
+          raw as unknown as CoreAccountCredentialsInput
+        )) as unknown as IpcResult<M>;
+      case "accounts.readAccessTokens":
+        return (await coreCommands.coreAccountsReadAccessTokens(
+          Array.isArray(raw.ids) ? (raw.ids as string[]) : []
+        )) as unknown as IpcResult<M>;
+      case "accounts.checkPlans":
+        return (await coreCommands.coreAccountsCheckPlans(
+          raw as unknown as CoreAccountPlanQueryInput
+        )) as unknown as IpcResult<M>;
+      case "accounts.checkPromos":
+        return (await coreCommands.coreAccountsCheckPromos(
+          raw as unknown as CoreAccountPromoQueryInput
+        )) as unknown as IpcResult<M>;
+      case "network.getCapabilities":
+        return (await coreCommands.coreNetworkGetCapabilities()) as unknown as IpcResult<M>;
+      case "network.getConfig":
+        return (await coreCommands.coreNetworkGetConfig()) as unknown as IpcResult<M>;
+      case "network.updateConfig":
+        return (await coreCommands.coreNetworkUpdateConfig(
+          raw as unknown as CoreNetworkConfig
+        )) as unknown as IpcResult<M>;
+      case "proxies.getState":
+        return (await coreCommands.coreProxiesGetState()) as unknown as IpcResult<M>;
+      case "proxies.importSubscription":
+        return (await coreCommands.coreProxiesImportSubscription(
+          String(raw.url ?? "")
+        )) as unknown as IpcResult<M>;
+      case "proxies.addSubscriptions":
+        return (await coreCommands.coreProxiesAddSubscriptions(
+          raw as unknown as CoreAddSubscriptionsInput
+        )) as unknown as IpcResult<M>;
+      case "proxies.updateSubscription":
+        return (await coreCommands.coreProxiesUpdateSubscription(
+          raw as unknown as CoreUpdateSubscriptionInput
+        )) as unknown as IpcResult<M>;
+      case "proxies.refreshSubscriptions":
+        return (await coreCommands.coreProxiesRefreshSubscriptions(
+          raw as unknown as CoreRefreshSubscriptionsInput
+        )) as unknown as IpcResult<M>;
+      case "proxies.removeSubscription":
+        return (await coreCommands.coreProxiesRemoveSubscription(
+          String(raw.id ?? "")
+        )) as unknown as IpcResult<M>;
+      case "proxies.refreshSubscription":
+        return (await coreCommands.coreProxiesRefreshSubscription()) as unknown as IpcResult<M>;
+      case "proxies.importCustom":
+        return (await coreCommands.coreProxiesImportCustom(
+          raw as unknown as CoreImportCustomProxyInput
+        )) as unknown as IpcResult<M>;
+      case "proxies.previewCustomConfig":
+        return (await coreCommands.coreProxiesPreviewCustomConfig(
+          String(raw.input ?? "")
+        )) as unknown as IpcResult<M>;
+      case "proxies.getCustom":
+        return (await coreCommands.coreProxiesGetCustom(
+          String(raw.id ?? "")
+        )) as unknown as IpcResult<M>;
+      case "proxies.getCustomConfig":
+        return (await coreCommands.coreProxiesGetCustomConfig(
+          String(raw.id ?? "")
+        )) as unknown as IpcResult<M>;
+      case "proxies.saveCustom":
+        return (await coreCommands.coreProxiesSaveCustom(
+          raw as unknown as CoreCustomProxyDetailsDto
+        )) as unknown as IpcResult<M>;
+      case "proxies.saveCustomConfig":
+        return (await coreCommands.coreProxiesSaveCustomConfig(
+          raw as unknown as CoreSaveCustomConfigInput
+        )) as unknown as IpcResult<M>;
+      case "proxies.renameCustom":
+        return (await coreCommands.coreProxiesRenameCustom(
+          String(raw.id ?? ""),
+          String(raw.name ?? "")
+        )) as unknown as IpcResult<M>;
+      case "proxies.renameNode":
+        return (await coreCommands.coreProxiesRenameNode(
+          String(raw.id ?? ""),
+          raw.name == null ? null : String(raw.name)
+        )) as unknown as IpcResult<M>;
+      case "proxies.removeCustom":
+        return (await coreCommands.coreProxiesRemoveCustom(
+          String(raw.id ?? "")
+        )) as unknown as IpcResult<M>;
+      case "proxies.setRuntimeDirectory": {
+        const dir = raw.directory ?? raw.clashVergeDir ?? null;
+        return (await coreCommands.coreProxiesSetRuntimeDirectory(
+          dir == null ? null : String(dir)
+        )) as unknown as IpcResult<M>;
+      }
+      case "proxies.setNodeEnabled":
+        return (await coreCommands.coreProxiesSetNodeEnabled(
+          String(raw.id ?? ""),
+          Boolean(raw.enabled)
+        )) as unknown as IpcResult<M>;
+      case "proxies.setNodeDirectOutbound":
+        return (await coreCommands.coreProxiesSetNodeDirectOutbound(
+          raw as unknown as CoreSetNodeDirectOutboundInput
+        )) as unknown as IpcResult<M>;
+      case "proxies.testNode":
+        return (await coreCommands.coreProxiesTestNode(
+          String(raw.id ?? "")
+        )) as unknown as IpcResult<M>;
+      case "proxies.testAll":
+        return (await coreCommands.coreProxiesTestAll(
+          raw as unknown as CoreTestAllNodesInput
+        )) as unknown as IpcResult<M>;
+      case "mail.getSettings":
+        return (await coreCommands.coreMailGetSettings()) as unknown as IpcResult<M>;
+      case "mail.updateSettings":
+        return (await coreCommands.coreMailUpdateSettings(
+          (raw.patch ?? raw) as CoreMailSettingsPatch
+        )) as unknown as IpcResult<M>;
+      case "mail.testConnection":
+        return (await coreCommands.coreMailTestConnection(
+          raw as CoreMailTestInput
         )) as unknown as IpcResult<M>;
       default:
         return (await coreCommands.agentCall(

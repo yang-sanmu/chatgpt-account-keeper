@@ -13,18 +13,48 @@ specta = ["dep:specta"]
 
 [dependencies]
 aes-gcm = "0.10"
+async-imap = { version = "0.11", default-features = false, features = ["runtime-tokio"] }
 base64 = "0.22"
+data-encoding = "2"
+futures-util = "0.3"
 hex = "0.4"
 hkdf = "0.12"
+hmac = "0.12"
+mail-parser = { version = "0.11", features = ["full_encoding"] }
+percent-encoding = "2"
 rand = "0.9"
+regex = "1"
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "http2", "gzip"] }
 rusqlite = { version = "0.39", features = ["bundled", "backup", "modern_sqlite"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-native-certs = "0.8"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha1 = "0.10"
 sha2 = "0.10"
 specta = { version = "=2.0.0-rc.28", features = ["derive"], optional = true }
 thiserror = "2"
 time = { version = "0.3", features = ["formatting", "parsing"] }
+tokio = { version = "1", features = ["net", "rt-multi-thread", "macros", "sync", "time", "io-util", "process"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+tokio-util = { version = "0.7", features = ["rt", "compat"] }
+url = "2"
 uuid = { version = "1", features = ["v4"] }
+webpki-roots = "1"
+yaml-rust2 = "0.11"
 
 [target.'cfg(windows)'.dependencies]
-windows = { version = "0.62", features = ["Win32_Storage_FileSystem"] }
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_Networking_WinSock",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_JobObjects",
+    "Win32_System_Pipes",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

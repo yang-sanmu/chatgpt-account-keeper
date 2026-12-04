@@ -7,11 +7,20 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
 use keeper_core::dto::{
-    AccountPatch, AccountView, AppSettingsDto, AppSettingsPatch, CoreBootstrapDto,
-    CreateAccountInput, CreateGroupInput, GroupDto, GroupPatch, JsonValue, RemoveAccountResult,
-    RemoveGroupResult,
+    AccountCredentialsInput, AccountPatch, AccountPlanQueryInput, AccountPromoQueryInput,
+    AccountTokensResultDto, AccountView, AddSubscriptionsInput, AppSettingsDto, AppSettingsPatch,
+    CoreBootstrapDto, CoreProxyStateDto, CreateAccountInput, CreateGroupInput, GroupDto,
+    GroupPatch, ImportCustomProxyInput, JsonValue, MailSettingsDto, MailSettingsPatch,
+    MailTestInput, OperationDto, RefreshSubscriptionsInput, RemoveAccountResult, RemoveGroupResult,
+    SetNodeDirectOutboundInput, UpdateSubscriptionInput,
 };
 use keeper_core::error::{codes, ApiError};
+use keeper_core::mail::MailTestResultDto;
+use keeper_core::network::{
+    get_strict_network_capabilities, CustomConfigDetailsDto, CustomConfigPreviewResultDto,
+    CustomProxyDetailsDto, NetworkConfig, NetworkConfigResultDto, SaveCustomConfigInput,
+    StrictNetworkCapabilitiesDto, TestAllNodesInput,
+};
 use keeper_core::paths::{
     assert_not_inside_installation, validate_data_root, write_bootstrap, AppPaths,
 };
@@ -30,6 +39,7 @@ use crate::update::InstallStage;
 /// 单进程桌面状态（替代旧的 IPC Connection + Node Agent Launcher）。
 pub struct CoreState {
     pub paths: AppPaths,
+    pub resource_root: Option<PathBuf>,
     pub settings: tokio::sync::Mutex<DesktopSettings>,
     pub app_version: String,
     core: RwLock<Option<Arc<KeeperCore>>>,
@@ -39,8 +49,18 @@ pub struct CoreState {
 
 impl CoreState {
     pub fn new(paths: AppPaths, settings: DesktopSettings, app_version: String) -> Self {
+        Self::with_resource_root(paths, None, settings, app_version)
+    }
+
+    pub fn with_resource_root(
+        paths: AppPaths,
+        resource_root: Option<PathBuf>,
+        settings: DesktopSettings,
+        app_version: String,
+    ) -> Self {
         Self {
             paths,
+            resource_root,
             settings: tokio::sync::Mutex::new(settings),
             app_version,
             core: RwLock::new(None),
@@ -73,7 +93,11 @@ impl CoreState {
             return Ok(Arc::clone(existing));
         }
 
-        match KeeperCore::open(&self.paths, Some(self.app_version.clone())) {
+        match KeeperCore::open_with_resource_root(
+            &self.paths,
+            self.resource_root.clone(),
+            Some(self.app_version.clone()),
+        ) {
             Ok(core) => {
                 let arc = Arc::new(core);
                 *core_guard = Some(Arc::clone(&arc));
@@ -125,11 +149,19 @@ impl CoreState {
             if keeper_core::storage::sealing::try_read_valid_master_key(&self.paths.ipc_key_file)
                 .is_some()
             {
-                KeeperCore::open(&self.paths, Some(self.app_version.clone()))
-                    .map_err(ApiError::from)?
+                KeeperCore::open_with_resource_root(
+                    &self.paths,
+                    self.resource_root.clone(),
+                    Some(self.app_version.clone()),
+                )
+                .map_err(ApiError::from)?
             } else {
-                KeeperCore::reset_key_and_open(&self.paths, Some(self.app_version.clone()))
-                    .map_err(ApiError::from)?
+                KeeperCore::reset_key_and_open_with_resource_root(
+                    &self.paths,
+                    self.resource_root.clone(),
+                    Some(self.app_version.clone()),
+                )
+                .map_err(ApiError::from)?
             };
 
         let arc = Arc::new(core);
@@ -332,6 +364,14 @@ pub fn core_create_group(
     let core = state.require_core()?;
     let created = core.create_group(&input).map_err(ApiError::from)?;
     state.emit_event(&app, &core, "group.changed", &created);
+    if created.proxy_id.is_some() {
+        spawn_proxy_reconcile(
+            app.clone(),
+            Arc::clone(&state),
+            Arc::clone(&core),
+            Some(created.id.clone()),
+        );
+    }
     Ok(created)
 }
 
@@ -348,6 +388,19 @@ pub fn core_update_group(
     state.emit_event(&app, &core, "group.changed", &outcome.group);
     for account in &outcome.affected_accounts {
         state.emit_event(&app, &core, "account.changed", account);
+    }
+    if patch.proxy_id.is_some() {
+        let probe_group_id = outcome
+            .group
+            .proxy_id
+            .as_ref()
+            .map(|_| outcome.group.id.clone());
+        spawn_proxy_reconcile(
+            app.clone(),
+            Arc::clone(&state),
+            Arc::clone(&core),
+            probe_group_id,
+        );
     }
     Ok(outcome.group)
 }
@@ -370,6 +423,7 @@ pub fn core_remove_group(
     for account in &outcome.affected_accounts {
         state.emit_event(&app, &core, "account.changed", account);
     }
+    spawn_proxy_reconcile(app.clone(), Arc::clone(&state), Arc::clone(&core), None);
     Ok(outcome.result)
 }
 
@@ -409,6 +463,875 @@ pub fn core_reset_key_and_secrets(
     let conn = state.connected_snapshot(&core);
     state.emit_connection(&app, &conn);
     state.emit_bootstrap(&app)
+}
+
+// -----------------------------------------------------------------------------
+// P2 强类型单进程业务命令（网络 / 代理与订阅 / 接码邮箱 / 账号凭据与套餐查询）
+// -----------------------------------------------------------------------------
+
+fn to_json_value<T: serde::Serialize>(val: &T) -> Option<JsonValue> {
+    serde_json::to_value(val)
+        .ok()
+        .and_then(|v| serde_json::from_value(v).ok())
+}
+
+fn spawn_proxy_reconcile(
+    app: AppHandle,
+    state: Arc<CoreState>,
+    core: Arc<KeeperCore>,
+    region_group_id: Option<String>,
+) {
+    tauri::async_runtime::spawn(async move {
+        let _ = core.proxies().reconcile().await;
+        if let Ok(proxy_state) = core.proxies().get_state() {
+            state.emit_event(&app, &core, "proxyState.changed", &proxy_state);
+        }
+        if let Some(group_id) = region_group_id {
+            if let Ok(Some(group)) = core.get_group(&group_id) {
+                if group.proxy_id.is_some()
+                    && !group.tz_manual
+                    && (group.timezone.is_none() || group.locale.is_none())
+                {
+                    let _ = core.proxies().resolve_region_for_group(&group).await;
+                    if let Ok(Some(updated)) = core.get_group(&group_id) {
+                        if updated.timezone != group.timezone || updated.locale != group.locale {
+                            state.emit_event(&app, &core, "group.changed", &updated);
+                        }
+                    }
+                }
+            }
+        }
+    });
+}
+
+async fn run_proxy_operation<T, F, Fut>(
+    app: &AppHandle,
+    state: &CoreState,
+    core: &KeeperCore,
+    kind: &str,
+    resource_id: Option<String>,
+    work: F,
+) -> Result<OperationDto, ApiError>
+where
+    T: serde::Serialize,
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<T, keeper_core::error::CoreError>>,
+{
+    let started_at = now_iso();
+    let mut op = OperationDto {
+        id: uuid::Uuid::new_v4().to_string(),
+        kind: kind.into(),
+        resource_id,
+        state: "running".into(),
+        stage: Some("running".into()),
+        message: None,
+        progress: Some(0.0),
+        blocks_update: false,
+        started_at: started_at.clone(),
+        updated_at: started_at,
+        finished_at: None,
+        result: None,
+        error: None,
+    };
+    let _ = core.save_operation(&op);
+    state.emit_event(app, core, "operation.changed", &op);
+
+    match work().await {
+        Ok(value) => {
+            let finished = now_iso();
+            op.state = "succeeded".into();
+            op.stage = None;
+            op.progress = Some(1.0);
+            op.updated_at = finished.clone();
+            op.finished_at = Some(finished);
+            op.result = to_json_value(&value);
+        }
+        Err(err) => {
+            let api_err = ApiError::from(err);
+            let finished = now_iso();
+            op.state = "failed".into();
+            op.stage = None;
+            op.message = Some(api_err.message.clone());
+            op.updated_at = finished.clone();
+            op.finished_at = Some(finished);
+            op.error = Some(api_err);
+        }
+    }
+    let _ = core.save_operation(&op);
+    state.emit_event(app, core, "operation.changed", &op);
+    if let Ok(proxy_state) = core.proxies().get_state() {
+        state.emit_event(app, core, "proxyState.changed", &proxy_state);
+    }
+    if op.state == "succeeded" {
+        match kind {
+            "proxy-import"
+            | "proxy-subscription-edit"
+            | "proxy-refresh"
+            | "proxy-subscription-remove" => {
+                emit_proxy_reference_accounts(app, state, core, None);
+            }
+            "proxy-custom-save"
+            | "proxy-custom-rename"
+            | "proxy-node-rename"
+            | "proxy-custom-remove"
+            | "proxy-node-toggle" => {
+                emit_proxy_reference_accounts(app, state, core, op.resource_id.as_deref());
+            }
+            _ => {}
+        }
+    }
+    Ok(op)
+}
+
+fn emit_proxy_reference_accounts(
+    app: &AppHandle,
+    state: &CoreState,
+    core: &KeeperCore,
+    proxy_id: Option<&str>,
+) {
+    let Ok(groups) = core.list_groups() else {
+        return;
+    };
+    let matching_group_ids: std::collections::HashSet<&str> = groups
+        .iter()
+        .filter(|group| match proxy_id {
+            Some(pid) => group.proxy_id.as_deref() == Some(pid),
+            None => group.proxy_id.is_some(),
+        })
+        .map(|group| group.id.as_str())
+        .collect();
+    if matching_group_ids.is_empty() {
+        return;
+    }
+    let Ok(accounts) = core.list_accounts() else {
+        return;
+    };
+    for account in accounts {
+        if account
+            .group_id
+            .as_deref()
+            .is_some_and(|gid| matching_group_ids.contains(gid))
+        {
+            state.emit_event(app, core, "account.changed", &account);
+        }
+    }
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn core_network_get_capabilities() -> StrictNetworkCapabilitiesDto {
+    get_strict_network_capabilities()
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn core_network_get_config(
+    state: State<'_, Arc<CoreState>>,
+) -> Result<NetworkConfigResultDto, ApiError> {
+    let core = state.require_core()?;
+    core.proxies()
+        .get_network_config_fresh(true)
+        .await
+        .map_err(ApiError::from)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn core_network_update_config(
+    app: AppHandle,
+    state: State<'_, Arc<CoreState>>,
+    config: NetworkConfig,
+) -> Result<NetworkConfigResultDto, ApiError> {
+    let core = state.require_core()?;
+    let updated = core
+        .proxies()
+        .set_network_config(config)
+        .await
+        .map_err(ApiError::from)?;
+    if let Ok(proxy_state) = core.proxies().get_state() {
+        state.emit_event(&app, &core, "proxyState.changed", &proxy_state);
+    }
+    Ok(updated)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn core_proxies_get_state(
+    state: State<'_, Arc<CoreState>>,
+) -> Result<CoreProxyStateDto, ApiError> {
+    let core = state.require_core()?;
+    core.proxies().get_state().map_err(ApiError::from)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn core_proxies_import_subscription(
+    app: AppHandle,
+    state: State<'_, Arc<CoreState>>,
+    url: String,
+) -> Result<OperationDto, ApiError> {
+    let core = state.require_core()?;
+    run_proxy_operation(&app, &state, &core, "proxy-import", None, || {
+        core.proxies().import_subscription(&url)
+    })
+    .await
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn core_proxies_add_subscriptions(
+    app: AppHandle,
+    state: State<'_, Arc<CoreState>>,
+    input: AddSubscriptionsInput,
+) -> Result<OperationDto, ApiError> {
+    let core = state.require_core()?;
+    run_proxy_operation(&app, &state, &core, "proxy-import", None, || {
+        core.proxies().add_subscriptions(input.urls, input.names)
+    })
+    .await
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn core_proxies_update_subscription(
+    app: AppHandle,
+    state: State<'_, Arc<CoreState>>,
+    input: UpdateSubscriptionInput,
+) -> Result<OperationDto, ApiError> {
+    let core = state.require_core()?;
+    let id = input.id.clone();
+    run_proxy_operation(
+        &app,
+        &state,
+        &core,
+        "proxy-subscription-edit",
+        Some(id.clone()),
+        || {
+            core.proxies()
+                .update_subscription(&id, input.name, input.url)
+        },
+    )
+    .await
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn core_proxies_refresh_subscriptions(
+    app: AppHandle,
+    state: State<'_, Arc<CoreState>>,
+    input: RefreshSubscriptionsInput,
+) -> Result<OperationDto, ApiError> {
+    let core = state.require_core()?;
+    let res_id = input.ids.as_ref().and_then(|v| v.first().cloned());
+    run_proxy_operation(&app, &state, &core, "proxy-refresh", res_id, || {
+        core.proxies().refresh_subscriptions(input.ids)
+    })
+    .await
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn core_proxies_remove_subscription(
+    app: AppHandle,
+    state: State<'_, Arc<CoreState>>,
+    id: String,
+) -> Result<OperationDto, ApiError> {
+    let core = state.require_core()?;
+    run_proxy_operation(
+        &app,
+        &state,
+        &core,
+        "proxy-subscription-remove",
+        Some(id.clone()),
+        || core.proxies().remove_subscription(&id),
+    )
+    .await
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn core_proxies_refresh_subscription(
+    app: AppHandle,
+    state: State<'_, Arc<CoreState>>,
+) -> Result<OperationDto, ApiError> {
+    let core = state.require_core()?;
+    run_proxy_operation(&app, &state, &core, "proxy-refresh", None, || {
+        core.proxies().refresh_subscription()
+    })
+    .await
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn core_proxies_import_custom(
+    app: AppHandle,
+    state: State<'_, Arc<CoreState>>,
+    input: ImportCustomProxyInput,
+) -> Result<OperationDto, ApiError> {
+    let core = state.require_core()?;
+    run_proxy_operation(&app, &state, &core, "proxy-custom-import", None, || {
+        core.proxies()
+            .import_custom(&input.input, input.protocol.as_deref())
+    })
+    .await
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn core_proxies_preview_custom_config(
+    state: State<'_, Arc<CoreState>>,
+    input: String,
+) -> Result<CustomConfigPreviewResultDto, ApiError> {
+    let core = state.require_core()?;
+    core.proxies()
+        .preview_custom_config(&input)
+        .map_err(ApiError::from)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn core_proxies_get_custom(
+    state: State<'_, Arc<CoreState>>,
+    id: String,
+) -> Result<CustomProxyDetailsDto, ApiError> {
+    let core = state.require_core()?;
+    core.proxies().get_custom(&id).map_err(ApiError::from)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn core_proxies_get_custom_config(
+    state: State<'_, Arc<CoreState>>,
+    id: String,
+) -> Result<CustomConfigDetailsDto, ApiError> {
+    let core = state.require_core()?;
+    core.proxies()
+        .get_custom_config(&id)
+        .map_err(ApiError::from)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn core_proxies_save_custom(
+    app: AppHandle,
+    state: State<'_, Arc<CoreState>>,
+    params: CustomProxyDetailsDto,
+) -> Result<OperationDto, ApiError> {
+    let core = state.require_core()?;
+    let res_id = params.id.clone();
+    run_proxy_operation(&app, &state, &core, "proxy-custom-save", res_id, || async {
+        let ok = core.proxies().save_custom(params).await?;
+        Ok(serde_json::json!({ "ok": ok }))
+    })
+    .await
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn core_proxies_save_custom_config(
+    app: AppHandle,
+    state: State<'_, Arc<CoreState>>,
+    input: SaveCustomConfigInput,
+) -> Result<OperationDto, ApiError> {
+    let core = state.require_core()?;
+    let res_id = input.id.clone();
+    run_proxy_operation(&app, &state, &core, "proxy-custom-save", res_id, || {
+        core.proxies().save_custom_config(input)
+    })
+    .await
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn core_proxies_rename_custom(
+    app: AppHandle,
+    state: State<'_, Arc<CoreState>>,
+    id: String,
+    name: String,
+) -> Result<OperationDto, ApiError> {
+    let core = state.require_core()?;
+    run_proxy_operation(
+        &app,
+        &state,
+        &core,
+        "proxy-custom-rename",
+        Some(id.clone()),
+        || async {
+            let ok = core.proxies().rename_custom(&id, &name)?;
+            Ok(serde_json::json!({ "ok": ok }))
+        },
+    )
+    .await
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn core_proxies_rename_node(
+    app: AppHandle,
+    state: State<'_, Arc<CoreState>>,
+    id: String,
+    name: Option<String>,
+) -> Result<OperationDto, ApiError> {
+    let core = state.require_core()?;
+    run_proxy_operation(
+        &app,
+        &state,
+        &core,
+        "proxy-node-rename",
+        Some(id.clone()),
+        || async { core.proxies().rename_node(&id, name.as_deref()) },
+    )
+    .await
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn core_proxies_remove_custom(
+    app: AppHandle,
+    state: State<'_, Arc<CoreState>>,
+    id: String,
+) -> Result<OperationDto, ApiError> {
+    let core = state.require_core()?;
+    run_proxy_operation(
+        &app,
+        &state,
+        &core,
+        "proxy-custom-remove",
+        Some(id.clone()),
+        || async {
+            let ok = core.proxies().remove_custom(&id)?;
+            Ok(serde_json::json!({ "ok": ok }))
+        },
+    )
+    .await
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn core_proxies_set_runtime_directory(
+    app: AppHandle,
+    state: State<'_, Arc<CoreState>>,
+    directory: Option<String>,
+) -> Result<OperationDto, ApiError> {
+    let core = state.require_core()?;
+    run_proxy_operation(&app, &state, &core, "proxy-runtime-dir", None, || {
+        core.proxies()
+            .set_clash_verge_directory(directory.as_deref())
+    })
+    .await
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn core_proxies_set_node_enabled(
+    app: AppHandle,
+    state: State<'_, Arc<CoreState>>,
+    id: String,
+    enabled: bool,
+) -> Result<OperationDto, ApiError> {
+    let core = state.require_core()?;
+    run_proxy_operation(
+        &app,
+        &state,
+        &core,
+        "proxy-node-toggle",
+        Some(id.clone()),
+        || core.proxies().set_node_enabled(&id, enabled),
+    )
+    .await
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn core_proxies_set_node_direct_outbound(
+    app: AppHandle,
+    state: State<'_, Arc<CoreState>>,
+    input: SetNodeDirectOutboundInput,
+) -> Result<OperationDto, ApiError> {
+    let core = state.require_core()?;
+    let mut ids = input.ids.unwrap_or_default();
+    if let Some(single) = input.id {
+        ids.push(single);
+    }
+    let res_id = (ids.len() == 1).then(|| ids[0].clone());
+    run_proxy_operation(
+        &app,
+        &state,
+        &core,
+        "proxy-node-direct-outbound",
+        res_id,
+        || {
+            core.proxies()
+                .set_node_direct_outbound(ids, input.direct_outbound)
+        },
+    )
+    .await
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn core_proxies_test_node(
+    app: AppHandle,
+    state: State<'_, Arc<CoreState>>,
+    id: String,
+) -> Result<OperationDto, ApiError> {
+    let core = state.require_core()?;
+    run_proxy_operation(
+        &app,
+        &state,
+        &core,
+        "proxy-test",
+        Some(id.clone()),
+        || async {
+            let measured = core.proxies().test_node(&id).await?;
+            state.emit_event(&app, &core, "proxyNode.tested", &measured);
+            Ok(measured)
+        },
+    )
+    .await
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn core_proxies_test_all(
+    app: AppHandle,
+    state: State<'_, Arc<CoreState>>,
+    input: TestAllNodesInput,
+) -> Result<OperationDto, ApiError> {
+    let core = state.require_core()?;
+    let started_at = now_iso();
+    let initial = OperationDto {
+        id: uuid::Uuid::new_v4().to_string(),
+        kind: "proxy-test-all".into(),
+        resource_id: None,
+        state: "running".into(),
+        stage: Some("testing".into()),
+        message: Some("正在测速".into()),
+        progress: Some(0.0),
+        blocks_update: false,
+        started_at: started_at.clone(),
+        updated_at: started_at,
+        finished_at: None,
+        result: None,
+        error: None,
+    };
+    let _ = core.save_operation(&initial);
+    state.emit_event(&app, &core, "operation.changed", &initial);
+
+    let bg_state = Arc::clone(&state);
+    let bg_core = Arc::clone(&core);
+    let mut bg_op = initial.clone();
+    tokio::spawn(async move {
+        let app_for_progress = app.clone();
+        let state_for_progress = Arc::clone(&bg_state);
+        let core_for_progress = Arc::clone(&bg_core);
+        let op_id = bg_op.id.clone();
+        let started = bg_op.started_at.clone();
+
+        let res = bg_core
+            .proxies()
+            .test_all_nodes(input, |progress| {
+                state_for_progress.emit_event(
+                    &app_for_progress,
+                    &core_for_progress,
+                    "proxyNode.tested",
+                    &progress.result,
+                );
+                let tick = OperationDto {
+                    id: op_id.clone(),
+                    kind: "proxy-test-all".into(),
+                    resource_id: None,
+                    state: "running".into(),
+                    stage: Some("testing".into()),
+                    message: Some(format!(
+                        "已测试 {}/{}：{}",
+                        progress.done, progress.total, progress.node_name
+                    )),
+                    progress: Some(f64::from(progress.done) / f64::from(progress.total.max(1))),
+                    blocks_update: false,
+                    started_at: started.clone(),
+                    updated_at: now_iso(),
+                    finished_at: None,
+                    result: None,
+                    error: None,
+                };
+                state_for_progress.emit_event(
+                    &app_for_progress,
+                    &core_for_progress,
+                    "operation.changed",
+                    &tick,
+                );
+            })
+            .await;
+
+        let finished = now_iso();
+        match res {
+            Ok(summary) => {
+                bg_op.state = "succeeded".into();
+                bg_op.stage = None;
+                bg_op.progress = Some(1.0);
+                bg_op.message = Some(format!("已完成 {} 个节点测速", summary.total));
+                bg_op.updated_at = finished.clone();
+                bg_op.finished_at = Some(finished);
+                bg_op.result = to_json_value(&summary);
+            }
+            Err(err) => {
+                let api_err = ApiError::from(err);
+                bg_op.state = "failed".into();
+                bg_op.stage = None;
+                bg_op.message = Some(api_err.message.clone());
+                bg_op.updated_at = finished.clone();
+                bg_op.finished_at = Some(finished);
+                bg_op.error = Some(api_err);
+            }
+        }
+        let _ = bg_core.save_operation(&bg_op);
+        bg_state.emit_event(&app, &bg_core, "operation.changed", &bg_op);
+        if let Ok(proxy_state) = bg_core.proxies().get_state() {
+            bg_state.emit_event(&app, &bg_core, "proxyState.changed", &proxy_state);
+        }
+    });
+
+    Ok(initial)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn core_mail_get_settings(
+    state: State<'_, Arc<CoreState>>,
+) -> Result<MailSettingsDto, ApiError> {
+    let core = state.require_core()?;
+    core.get_mail_settings().map_err(ApiError::from)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn core_mail_update_settings(
+    state: State<'_, Arc<CoreState>>,
+    patch: MailSettingsPatch,
+) -> Result<MailSettingsDto, ApiError> {
+    let core = state.require_core()?;
+    core.update_mail_settings(&patch).map_err(ApiError::from)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn core_mail_test_connection(
+    state: State<'_, Arc<CoreState>>,
+    input: MailTestInput,
+) -> Result<MailTestResultDto, ApiError> {
+    let core = state.require_core()?;
+    core.test_mail_connection(&input)
+        .await
+        .map_err(ApiError::from)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn core_accounts_set_credentials(
+    app: AppHandle,
+    state: State<'_, Arc<CoreState>>,
+    input: AccountCredentialsInput,
+) -> Result<AccountView, ApiError> {
+    let core = state.require_core()?;
+    let updated = core
+        .set_account_credentials(&input)
+        .map_err(ApiError::from)?;
+    state.emit_event(&app, &core, "account.changed", &updated);
+    Ok(updated)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn core_accounts_read_access_tokens(
+    state: State<'_, Arc<CoreState>>,
+    ids: Vec<String>,
+) -> Result<AccountTokensResultDto, ApiError> {
+    let core = state.require_core()?;
+    core.read_access_tokens(&ids).map_err(ApiError::from)
+}
+
+async fn start_account_query_operation(
+    app: AppHandle,
+    state: Arc<CoreState>,
+    ids: Vec<String>,
+    proxy_id: String,
+    promo_only: bool,
+    single: bool,
+) -> Result<OperationDto, ApiError> {
+    let core = state.require_core()?;
+    let (unique_ids, cancel) = core
+        .begin_account_query(&ids, &proxy_id, promo_only, single)
+        .map_err(ApiError::from)?;
+
+    let subject = if promo_only { "优惠" } else { "套餐" };
+    let kind = if promo_only {
+        "account-promo-check"
+    } else if single {
+        "account-plan-check-single"
+    } else {
+        "account-plan-check"
+    };
+    let resource_id = (unique_ids.len() == 1).then(|| unique_ids[0].clone());
+    let started_at = now_iso();
+    let initial = OperationDto {
+        id: uuid::Uuid::new_v4().to_string(),
+        kind: kind.into(),
+        resource_id: resource_id.clone(),
+        state: "running".into(),
+        stage: Some("queued".into()),
+        message: Some(format!("等待查询 {} 个账号的{subject}", unique_ids.len())),
+        progress: Some(0.0),
+        blocks_update: true,
+        started_at: started_at.clone(),
+        updated_at: started_at,
+        finished_at: None,
+        result: None,
+        error: None,
+    };
+    let _ = core.save_operation(&initial);
+    state.emit_event(&app, &core, "operation.changed", &initial);
+
+    struct QuerySlotGuard(Arc<KeeperCore>);
+    impl Drop for QuerySlotGuard {
+        fn drop(&mut self) {
+            self.0.finish_account_query();
+        }
+    }
+
+    let bg_state = Arc::clone(&state);
+    let bg_core = Arc::clone(&core);
+    let mut bg_op = initial.clone();
+    tokio::spawn(async move {
+        let _query_slot = QuerySlotGuard(Arc::clone(&bg_core));
+        let app_prog = app.clone();
+        let state_prog = Arc::clone(&bg_state);
+        let core_prog = Arc::clone(&bg_core);
+        let op_id = bg_op.id.clone();
+        let op_kind = bg_op.kind.clone();
+        let op_res_id = resource_id.clone();
+        let op_started = bg_op.started_at.clone();
+
+        let app_status = app.clone();
+        let state_status = Arc::clone(&bg_state);
+        let core_status = Arc::clone(&bg_core);
+
+        let res = bg_core
+            .execute_account_query(
+                &unique_ids,
+                &proxy_id,
+                promo_only,
+                cancel.clone(),
+                move |done, total, succeeded, failed| {
+                    let tick = OperationDto {
+                        id: op_id.clone(),
+                        kind: op_kind.clone(),
+                        resource_id: op_res_id.clone(),
+                        state: "running".into(),
+                        stage: Some("checking".into()),
+                        message: Some(format!(
+                            "已查询 {done}/{total} 个账号，成功 {succeeded} 个，失败 {failed} 个"
+                        )),
+                        progress: Some(f64::from(done) / f64::from(total.max(1))),
+                        blocks_update: true,
+                        started_at: op_started.clone(),
+                        updated_at: now_iso(),
+                        finished_at: None,
+                        result: None,
+                        error: None,
+                    };
+                    state_prog.emit_event(&app_prog, &core_prog, "operation.changed", &tick);
+                },
+                move |patch| {
+                    state_status.emit_event(
+                        &app_status,
+                        &core_status,
+                        "accountStatus.changed",
+                        &patch,
+                    );
+                },
+            )
+            .await;
+
+        drop(_query_slot);
+        let finished = now_iso();
+        match res {
+            Ok(summary) => {
+                bg_op.state = "succeeded".into();
+                bg_op.stage = None;
+                bg_op.progress = Some(1.0);
+                bg_op.blocks_update = false;
+                bg_op.message = Some(format!(
+                    "已查询 {}/{} 个账号，成功 {} 个，失败 {} 个",
+                    summary.total,
+                    summary.total,
+                    summary.succeeded,
+                    summary.failures.len()
+                ));
+                bg_op.updated_at = finished.clone();
+                bg_op.finished_at = Some(finished);
+                bg_op.result = to_json_value(&summary);
+            }
+            Err(err) if cancel.is_cancelled() => {
+                bg_op.state = "cancelled".into();
+                bg_op.stage = None;
+                bg_op.blocks_update = false;
+                bg_op.message = Some(err.message);
+                bg_op.updated_at = finished.clone();
+                bg_op.finished_at = Some(finished);
+            }
+            Err(err) => {
+                let api_err = ApiError::from(err);
+                bg_op.state = "failed".into();
+                bg_op.stage = None;
+                bg_op.blocks_update = false;
+                bg_op.message = Some(api_err.message.clone());
+                bg_op.updated_at = finished.clone();
+                bg_op.finished_at = Some(finished);
+                bg_op.error = Some(api_err);
+            }
+        }
+        let _ = bg_core.save_operation(&bg_op);
+        bg_state.emit_event(&app, &bg_core, "operation.changed", &bg_op);
+    });
+
+    Ok(initial)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn core_accounts_check_plans(
+    app: AppHandle,
+    state: State<'_, Arc<CoreState>>,
+    input: AccountPlanQueryInput,
+) -> Result<OperationDto, ApiError> {
+    start_account_query_operation(
+        app,
+        Arc::clone(&state),
+        input.ids,
+        input.proxy_id,
+        false,
+        input.single == Some(true),
+    )
+    .await
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn core_accounts_check_promos(
+    app: AppHandle,
+    state: State<'_, Arc<CoreState>>,
+    input: AccountPromoQueryInput,
+) -> Result<OperationDto, ApiError> {
+    start_account_query_operation(
+        app,
+        Arc::clone(&state),
+        input.ids,
+        input.proxy_id,
+        true,
+        false,
+    )
+    .await
 }
 
 // -----------------------------------------------------------------------------
@@ -663,7 +1586,7 @@ pub async fn agent_call(
     let _ = (params, command_id);
     Err(ApiError::new(
         codes::NOT_IMPLEMENTED,
-        format!("方法 {method} 将在后续单进程阶段（P2~P4）迁移，当前 P1 仅启用账号、分组与设置单进程链路"),
+        format!("方法 {method} 将在后续单进程阶段（P3~P4）迁移，当前阶段已启用账号、分组、设置、网络代理、接码邮箱与套餐/优惠查询单进程链路"),
         false,
     ))
 }
@@ -685,6 +1608,37 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
             core_get_settings,
             core_update_settings,
             core_reset_key_and_secrets,
+            core_network_get_capabilities,
+            core_network_get_config,
+            core_network_update_config,
+            core_proxies_get_state,
+            core_proxies_import_subscription,
+            core_proxies_add_subscriptions,
+            core_proxies_update_subscription,
+            core_proxies_refresh_subscriptions,
+            core_proxies_remove_subscription,
+            core_proxies_refresh_subscription,
+            core_proxies_import_custom,
+            core_proxies_preview_custom_config,
+            core_proxies_get_custom,
+            core_proxies_get_custom_config,
+            core_proxies_save_custom,
+            core_proxies_save_custom_config,
+            core_proxies_rename_custom,
+            core_proxies_rename_node,
+            core_proxies_remove_custom,
+            core_proxies_set_runtime_directory,
+            core_proxies_set_node_enabled,
+            core_proxies_set_node_direct_outbound,
+            core_proxies_test_node,
+            core_proxies_test_all,
+            core_mail_get_settings,
+            core_mail_update_settings,
+            core_mail_test_connection,
+            core_accounts_set_credentials,
+            core_accounts_read_access_tokens,
+            core_accounts_check_plans,
+            core_accounts_check_promos,
             get_startup_info,
             connect_agent,
             refresh_bootstrap,

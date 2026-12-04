@@ -91,6 +91,115 @@ const CORE_COMMAND_TO_METHOD: Record<
     method: "settings.update",
     toParams: (args) => ({ patch: args?.patch }),
   },
+  core_accounts_set_credentials: {
+    method: "accounts.setCredentials",
+    toParams: (args) => (args?.input ?? {}) as Record<string, unknown>,
+  },
+  core_accounts_read_access_tokens: {
+    method: "accounts.readAccessTokens",
+    toParams: (args) => ({ ids: args?.ids }),
+  },
+  core_accounts_check_plans: {
+    method: "accounts.checkPlans",
+    toParams: (args) => (args?.input ?? {}) as Record<string, unknown>,
+  },
+  core_accounts_check_promos: {
+    method: "accounts.checkPromos",
+    toParams: (args) => (args?.input ?? {}) as Record<string, unknown>,
+  },
+  core_network_get_capabilities: { method: "network.getCapabilities", toParams: () => ({}) },
+  core_network_get_config: { method: "network.getConfig", toParams: () => ({}) },
+  core_network_update_config: {
+    method: "network.updateConfig",
+    toParams: (args) => (args?.config ?? {}) as Record<string, unknown>,
+  },
+  core_proxies_get_state: { method: "proxies.getState", toParams: () => ({}) },
+  core_proxies_import_subscription: {
+    method: "proxies.importSubscription",
+    toParams: (args) => ({ url: args?.url }),
+  },
+  core_proxies_add_subscriptions: {
+    method: "proxies.addSubscriptions",
+    toParams: (args) => (args?.input ?? {}) as Record<string, unknown>,
+  },
+  core_proxies_update_subscription: {
+    method: "proxies.updateSubscription",
+    toParams: (args) => (args?.input ?? {}) as Record<string, unknown>,
+  },
+  core_proxies_refresh_subscriptions: {
+    method: "proxies.refreshSubscriptions",
+    toParams: (args) => (args?.input ?? {}) as Record<string, unknown>,
+  },
+  core_proxies_remove_subscription: {
+    method: "proxies.removeSubscription",
+    toParams: (args) => ({ id: args?.id }),
+  },
+  core_proxies_refresh_subscription: { method: "proxies.refreshSubscription", toParams: () => ({}) },
+  core_proxies_import_custom: {
+    method: "proxies.importCustom",
+    toParams: (args) => (args?.input ?? {}) as Record<string, unknown>,
+  },
+  core_proxies_preview_custom_config: {
+    method: "proxies.previewCustomConfig",
+    toParams: (args) => ({ input: args?.input }),
+  },
+  core_proxies_get_custom: {
+    method: "proxies.getCustom",
+    toParams: (args) => ({ id: args?.id }),
+  },
+  core_proxies_get_custom_config: {
+    method: "proxies.getCustomConfig",
+    toParams: (args) => ({ id: args?.id }),
+  },
+  core_proxies_save_custom: {
+    method: "proxies.saveCustom",
+    toParams: (args) => (args?.params ?? {}) as Record<string, unknown>,
+  },
+  core_proxies_save_custom_config: {
+    method: "proxies.saveCustomConfig",
+    toParams: (args) => (args?.input ?? {}) as Record<string, unknown>,
+  },
+  core_proxies_rename_custom: {
+    method: "proxies.renameCustom",
+    toParams: (args) => ({ id: args?.id, name: args?.name }),
+  },
+  core_proxies_rename_node: {
+    method: "proxies.renameNode",
+    toParams: (args) => ({ id: args?.id, name: args?.name }),
+  },
+  core_proxies_remove_custom: {
+    method: "proxies.removeCustom",
+    toParams: (args) => ({ id: args?.id }),
+  },
+  core_proxies_set_runtime_directory: {
+    method: "proxies.setRuntimeDirectory",
+    toParams: (args) => ({ directory: args?.directory }),
+  },
+  core_proxies_set_node_enabled: {
+    method: "proxies.setNodeEnabled",
+    toParams: (args) => ({ id: args?.id, enabled: args?.enabled }),
+  },
+  core_proxies_set_node_direct_outbound: {
+    method: "proxies.setNodeDirectOutbound",
+    toParams: (args) => (args?.input ?? {}) as Record<string, unknown>,
+  },
+  core_proxies_test_node: {
+    method: "proxies.testNode",
+    toParams: (args) => ({ id: args?.id }),
+  },
+  core_proxies_test_all: {
+    method: "proxies.testAll",
+    toParams: (args) => (args?.input ?? {}) as Record<string, unknown>,
+  },
+  core_mail_get_settings: { method: "mail.getSettings", toParams: () => ({}) },
+  core_mail_update_settings: {
+    method: "mail.updateSettings",
+    toParams: (args) => (args?.patch ?? {}) as Record<string, unknown>,
+  },
+  core_mail_test_connection: {
+    method: "mail.testConnection",
+    toParams: (args) => (args?.input ?? {}) as Record<string, unknown>,
+  },
 };
 
 export const DEFAULT_STARTUP_INFO = {

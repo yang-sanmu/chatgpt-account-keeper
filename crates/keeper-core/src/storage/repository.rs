@@ -2,7 +2,7 @@
 //!
 //! 单进程架构下已停写 24h `command_receipts`（仅保留旧表 DDL 兼容存量库）。
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -13,12 +13,19 @@ use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 
 use crate::dto::{
-    AccountPatch, AccountView, AppSettingsDto, AppSettingsPatch, CoreProxyStateDto,
-    CoreSchedulerStateDto, CreateAccountInput, CreateGroupInput, GroupDto, GroupPatch, JsonValue,
-    MihomoStatusSummaryDto, OperationDto, ProxyNodeSummaryDto, ProxyStatusSummaryDto,
-    RotationState, SchedulerAccountSummaryDto, SwitchRule,
+    AccountCredentialsInput, AccountPatch, AccountPlanSummaryDto, AccountPromoSummaryDto,
+    AccountView, AppSettingsDto, AppSettingsPatch, CoreSchedulerStateDto, CreateAccountInput,
+    CreateGroupInput, GroupDto, GroupPatch, JsonValue, MailSettingsDto, MailSettingsPatch,
+    OperationDto, RotationState, SchedulerAccountSummaryDto, SwitchRule,
 };
 use crate::error::{codes, ApiError, CoreError};
+use crate::mail::{
+    merge_partial_eligibility, normalize_totp_secret, ImapConfig, PromoCheckOutcome,
+};
+use crate::network::{
+    normalize_network_config, LegacySubscription, NetworkConfig, NetworkMode, ProxyStoreSnapshot,
+    StoredProxyNode, StoredSubscription,
+};
 use crate::storage::migrations::{apply_migrations, get_schema_version, SCHEMA_VERSION};
 use crate::storage::sealing::SealingBox;
 
@@ -63,6 +70,16 @@ impl OpenOptions {
             app_version: None,
         }
     }
+}
+
+struct MailSettingsRow {
+    imap_host: Option<String>,
+    imap_port: i64,
+    imap_tls: i64,
+    imap_user: Option<String>,
+    imap_sealed_password: Option<String>,
+    auto_relogin_default: i64,
+    relogin_headless: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -967,46 +984,86 @@ impl KeeperRepository {
     }
 
     // -------------------------------------------------------------------------
-    // 只读投影（供 P1 启动快照展示已有代理节点名与调度持久化状态）
+    // P2 代理与网络配置读写（proxy_settings / proxy_subscriptions / proxy_nodes）
     // -------------------------------------------------------------------------
 
-    pub fn read_proxy_state_summary(&self) -> Result<CoreProxyStateDto, CoreError> {
-        let clash_verge_dir: Option<String> = self
+    pub fn read_proxy_store(&self) -> Result<ProxyStoreSnapshot, CoreError> {
+        struct ProxySettingsRow {
+            sub_url: Option<String>,
+            sub_updated_at: Option<String>,
+            mihomo_path: Option<String>,
+            clash_verge_dir: Option<String>,
+            network_json: Option<String>,
+        }
+        let ProxySettingsRow {
+            sub_url,
+            sub_updated_at,
+            mihomo_path,
+            clash_verge_dir,
+            network_json,
+        } = self
             .conn
             .query_row(
-                "SELECT clash_verge_dir FROM proxy_settings WHERE singleton_id = 1",
+                "SELECT subscription_url, subscription_updated_at, mihomo_path, clash_verge_dir, network_config_json
+                 FROM proxy_settings WHERE singleton_id = 1",
                 [],
-                |row| row.get(0),
+                |row| {
+                    Ok(ProxySettingsRow {
+                        sub_url: row.get(0)?,
+                        sub_updated_at: row.get(1)?,
+                        mihomo_path: row.get(2)?,
+                        clash_verge_dir: row.get(3)?,
+                        network_json: row.get(4)?,
+                    })
+                },
             )
             .optional()?
-            .flatten();
+            .unwrap_or(ProxySettingsRow {
+                sub_url: None,
+                sub_updated_at: None,
+                mihomo_path: None,
+                clash_verge_dir: None,
+                network_json: None,
+            });
 
-        let mut stmt = self.conn.prepare(
+        let parsed_network: NetworkConfig = network_json
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<NetworkConfig>(s).ok())
+            .unwrap_or_default();
+        let network = normalize_network_config(&parsed_network).unwrap_or_default();
+
+        let mut sub_stmt = self.conn.prepare(
+            "SELECT id, name, url, link_revision, updated_at, attempted_at, error
+             FROM proxy_subscriptions ORDER BY rowid",
+        )?;
+        let subscriptions = sub_stmt
+            .query_map([], |row| {
+                Ok(StoredSubscription {
+                    id: row.get(0)?,
+                    name: row.get(1)?,
+                    url: row.get(2)?,
+                    link_revision: row.get::<_, Option<i32>>(3)?.unwrap_or(0),
+                    updated_at: row.get(4)?,
+                    attempted_at: row.get(5)?,
+                    error: row.get(6)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let mut node_stmt = self.conn.prepare(
             "SELECT id, sort_order, name, custom_name, source_id, port_slot,
                     enabled, missing, direct_outbound, raw_json
              FROM proxy_nodes ORDER BY sort_order, id",
         )?;
-        let nodes = stmt
+        let nodes = node_stmt
             .query_map([], |row| {
                 let raw_json: String = row.get(9)?;
-                let raw: serde_json::Value =
-                    serde_json::from_str(&raw_json).unwrap_or(serde_json::Value::Null);
-                let node_type = raw
-                    .get("type")
-                    .and_then(|v| v.as_str())
-                    .map(ToString::to_string);
-                let server = raw
-                    .get("server")
-                    .and_then(|v| v.as_str())
-                    .map(ToString::to_string);
-                let port = raw
-                    .get("port")
-                    .and_then(|v| v.as_u64())
-                    .and_then(|v| u16::try_from(v).ok());
+                let raw: serde_json::Value = serde_json::from_str(&raw_json)
+                    .unwrap_or(serde_json::Value::Object(Default::default()));
                 let custom_name: Option<String> = row.get(3)?;
                 let custom_name = custom_name.filter(|s| !s.trim().is_empty());
                 let port_slot: Option<i64> = row.get(5)?;
-                Ok(ProxyNodeSummaryDto {
+                Ok(StoredProxyNode {
                     id: row.get(0)?,
                     sort_order: row.get(1)?,
                     name: row.get(2)?,
@@ -1016,31 +1073,724 @@ impl KeeperRepository {
                     enabled: row.get::<_, i64>(6)? != 0,
                     missing: row.get::<_, i64>(7)? != 0,
                     direct_outbound: row.get::<_, i64>(8)? != 0,
-                    node_type,
-                    server,
-                    port,
+                    raw,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
 
-        let node_count = nodes.len() as u32;
-        Ok(CoreProxyStateDto {
+        let subscription = if subscriptions.is_empty() {
+            sub_url
+                .filter(|u| !u.trim().is_empty())
+                .map(|url| LegacySubscription {
+                    url,
+                    updated_at: sub_updated_at,
+                })
+        } else {
+            None
+        };
+
+        Ok(ProxyStoreSnapshot {
+            has_managed_subscriptions: !subscriptions.is_empty() || subscription.is_none(),
+            subscription,
+            subscriptions,
             nodes,
-            status: ProxyStatusSummaryDto {
-                running: false,
-                base_port: 7890,
-                base_port_shifted: false,
-                node_count,
-                routed_node_count: 0,
-                subscription: None,
-                clash_verge_dir,
-                mihomo: MihomoStatusSummaryDto {
-                    path: None,
-                    found: false,
+            mihomo_path,
+            clash_verge_dir,
+            network,
+        })
+    }
+
+    pub fn write_proxy_store(&mut self, data: &ProxyStoreSnapshot) -> Result<(), CoreError> {
+        let mut seen_ids = HashSet::with_capacity(data.nodes.len());
+        for node in &data.nodes {
+            if node.id.is_empty() || !seen_ids.insert(node.id.as_str()) {
+                return Err(CoreError::validation("代理节点 id 不能为空或重复"));
+            }
+        }
+        let network_json = serde_json::to_string(&data.network)
+            .map_err(|e| CoreError::internal(format!("序列化网络配置失败：{e}")))?;
+
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "UPDATE proxy_settings SET
+               subscription_url = ?1,
+               subscription_updated_at = ?2,
+               mihomo_path = ?3,
+               clash_verge_dir = ?4,
+               network_config_json = ?5
+             WHERE singleton_id = 1",
+            params![
+                data.subscription.as_ref().map(|s| s.url.as_str()),
+                data.subscription
+                    .as_ref()
+                    .and_then(|s| s.updated_at.as_deref()),
+                data.mihomo_path.as_deref(),
+                data.clash_verge_dir.as_deref(),
+                network_json,
+            ],
+        )?;
+
+        if data.has_managed_subscriptions {
+            let sub_ids: HashSet<&str> = data.subscriptions.iter().map(|s| s.id.as_str()).collect();
+            let existing_subs: Vec<String> = {
+                let mut stmt = tx.prepare("SELECT id FROM proxy_subscriptions")?;
+                let rows = stmt
+                    .query_map([], |row| row.get(0))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                rows
+            };
+            for id in existing_subs {
+                if !sub_ids.contains(id.as_str()) {
+                    tx.execute("DELETE FROM proxy_subscriptions WHERE id = ?1", [&id])?;
+                }
+            }
+            let mut upsert_sub = tx.prepare(
+                "INSERT INTO proxy_subscriptions(id, name, url, link_revision, updated_at, attempted_at, error)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT(id) DO UPDATE SET
+                   name = excluded.name,
+                   url = excluded.url,
+                   link_revision = excluded.link_revision,
+                   updated_at = excluded.updated_at,
+                   attempted_at = excluded.attempted_at,
+                   error = excluded.error",
+            )?;
+            for source in &data.subscriptions {
+                upsert_sub.execute(params![
+                    source.id,
+                    source.name,
+                    source.url,
+                    source.link_revision,
+                    source.updated_at,
+                    source.attempted_at,
+                    source.error,
+                ])?;
+            }
+        }
+
+        {
+            let mut upsert_node = tx.prepare(
+                "INSERT INTO proxy_nodes(
+                   id, sort_order, name, custom_name, raw_json, enabled, missing,
+                   direct_outbound, source_id, port_slot
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                 ON CONFLICT(id) DO UPDATE SET
+                   sort_order = excluded.sort_order,
+                   name = excluded.name,
+                   custom_name = excluded.custom_name,
+                   raw_json = excluded.raw_json,
+                   enabled = excluded.enabled,
+                   missing = excluded.missing,
+                   direct_outbound = excluded.direct_outbound,
+                   source_id = excluded.source_id,
+                   port_slot = excluded.port_slot",
+            )?;
+            for (index, node) in data.nodes.iter().enumerate() {
+                let raw_json =
+                    serde_json::to_string(&node.raw).unwrap_or_else(|_| "{}".to_string());
+                let custom_name = node
+                    .custom_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                upsert_node.execute(params![
+                    node.id,
+                    index as i32,
+                    node.name,
+                    custom_name,
+                    raw_json,
+                    i32::from(node.enabled),
+                    i32::from(node.missing),
+                    i32::from(node.direct_outbound),
+                    node.source_id,
+                    node.port_slot.map(i64::from),
+                ])?;
+            }
+        }
+
+        let existing_nodes: Vec<String> = {
+            let mut stmt = tx.prepare("SELECT id FROM proxy_nodes")?;
+            let rows = stmt
+                .query_map([], |row| row.get(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            rows
+        };
+        let relay_id = if data.network.mode == NetworkMode::Relay {
+            data.network.relay_proxy_id.as_deref()
+        } else {
+            None
+        };
+        for id in existing_nodes {
+            if seen_ids.contains(id.as_str()) {
+                continue;
+            }
+            let ref_count: i64 = tx.query_row(
+                "SELECT (SELECT COUNT(*) FROM groups WHERE proxy_id = ?1)
+                      + (SELECT COUNT(*) FROM temporary_windows WHERE proxy_id = ?1)",
+                [&id],
+                |row| row.get(0),
+            )?;
+            if ref_count > 0 || relay_id == Some(id.as_str()) {
+                tx.execute(
+                    "UPDATE proxy_nodes SET enabled = 0, missing = 1, raw_json = '{}' WHERE id = ?1",
+                    [&id],
+                )?;
+            } else {
+                tx.execute("DELETE FROM proxy_nodes WHERE id = ?1", [&id])?;
+            }
+        }
+
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn list_referenced_proxy_ids(
+        &self,
+        network: &NetworkConfig,
+    ) -> Result<HashSet<String>, CoreError> {
+        let mut ids = HashSet::new();
+        {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT proxy_id FROM groups WHERE proxy_id IS NOT NULL")?;
+            for row in stmt.query_map([], |r| r.get::<_, String>(0))? {
+                let id = row?;
+                if !id.is_empty() {
+                    ids.insert(id);
+                }
+            }
+        }
+        {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT proxy_id FROM temporary_windows WHERE proxy_id IS NOT NULL")?;
+            for row in stmt.query_map([], |r| r.get::<_, String>(0))? {
+                let id = row?;
+                if !id.is_empty() {
+                    ids.insert(id);
+                }
+            }
+        }
+        if network.mode == NetworkMode::Relay {
+            if let Some(ref relay_id) = network.relay_proxy_id {
+                if !relay_id.is_empty() {
+                    ids.insert(relay_id.clone());
+                }
+            }
+        }
+        Ok(ids)
+    }
+
+    pub fn binding_labels_for_proxy(
+        &self,
+        proxy_id: &str,
+        network: &NetworkConfig,
+    ) -> Result<Vec<String>, CoreError> {
+        let mut labels = Vec::new();
+        {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT name FROM groups WHERE proxy_id = ?1 ORDER BY sort_order, id")?;
+            for row in stmt.query_map([proxy_id], |r| r.get::<_, String>(0))? {
+                labels.push(format!("分组「{}」", row?));
+            }
+        }
+        {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT name FROM temporary_windows WHERE proxy_id = ?1 ORDER BY rowid")?;
+            for row in stmt.query_map([proxy_id], |r| r.get::<_, String>(0))? {
+                labels.push(format!("临时窗口「{}」", row?));
+            }
+        }
+        if network.mode == NetworkMode::Relay && network.relay_proxy_id.as_deref() == Some(proxy_id)
+        {
+            labels.push("网络中转".into());
+        }
+        Ok(labels)
+    }
+
+    pub fn save_group_detected_region(
+        &self,
+        group_id: &str,
+        proxy_id: &str,
+        timezone: Option<&str>,
+        locale: Option<&str>,
+    ) -> Result<bool, CoreError> {
+        let changed = self.conn.execute(
+            "UPDATE groups
+             SET timezone = COALESCE(timezone, ?1),
+                 locale = COALESCE(locale, ?2)
+             WHERE id = ?3 AND proxy_id = ?4 AND timezone_manual = 0",
+            params![timezone, locale, group_id, proxy_id],
+        )?;
+        Ok(changed > 0)
+    }
+
+    // -------------------------------------------------------------------------
+    // P2 接码邮箱设置、账号登录凭据与套餐/优惠持久化
+    // -------------------------------------------------------------------------
+
+    fn read_mail_settings_row(&self) -> Result<Option<MailSettingsRow>, CoreError> {
+        self.conn
+            .query_row(
+                "SELECT imap_host, imap_port, imap_tls, imap_user, imap_sealed_password,
+                        auto_relogin_default, relogin_headless
+                 FROM mail_settings WHERE singleton_id = 1",
+                [],
+                |r| {
+                    Ok(MailSettingsRow {
+                        imap_host: r.get(0)?,
+                        imap_port: r.get(1)?,
+                        imap_tls: r.get(2)?,
+                        imap_user: r.get(3)?,
+                        imap_sealed_password: r.get(4)?,
+                        auto_relogin_default: r.get(5)?,
+                        relogin_headless: r.get(6)?,
+                    })
                 },
-            },
-            subscription: None,
-            runtime: None,
+            )
+            .optional()
+            .map_err(CoreError::from)
+    }
+
+    pub fn get_mail_settings(&self, sealing: &SealingBox) -> Result<MailSettingsDto, CoreError> {
+        let Some(row) = self.read_mail_settings_row()? else {
+            return Ok(MailSettingsDto {
+                imap_host: None,
+                imap_port: 993,
+                imap_tls: true,
+                imap_user: None,
+                imap_password_configured: false,
+                auto_relogin_default: false,
+                relogin_headless: None,
+            });
+        };
+        let has_pw = row
+            .imap_sealed_password
+            .as_deref()
+            .and_then(|s| sealing.unseal_imap_password(s))
+            .is_some_and(|p| !p.is_empty());
+        Ok(MailSettingsDto {
+            imap_host: row.imap_host,
+            imap_port: u16::try_from(row.imap_port).unwrap_or(993),
+            imap_tls: row.imap_tls != 0,
+            imap_user: row.imap_user,
+            imap_password_configured: has_pw,
+            auto_relogin_default: row.auto_relogin_default != 0,
+            relogin_headless: row.relogin_headless.map(|v| v != 0),
+        })
+    }
+
+    pub fn get_imap_secret_config(
+        &self,
+        sealing: &SealingBox,
+    ) -> Result<Option<ImapConfig>, CoreError> {
+        let Some(row) = self.read_mail_settings_row()? else {
+            return Ok(None);
+        };
+        let (Some(host), Some(user), Some(sealed_pw)) =
+            (row.imap_host, row.imap_user, row.imap_sealed_password)
+        else {
+            return Ok(None);
+        };
+        let Some(password) = sealing.unseal_imap_password(&sealed_pw) else {
+            return Ok(None);
+        };
+        if host.trim().is_empty() || user.trim().is_empty() || password.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(ImapConfig {
+            host,
+            port: u16::try_from(row.imap_port).unwrap_or(993),
+            tls: row.imap_tls != 0,
+            user,
+            password,
+        }))
+    }
+
+    pub fn update_mail_settings(
+        &self,
+        sealing: &SealingBox,
+        patch: &MailSettingsPatch,
+    ) -> Result<MailSettingsDto, CoreError> {
+        let current = self.read_mail_settings_row()?.unwrap_or(MailSettingsRow {
+            imap_host: None,
+            imap_port: 993,
+            imap_tls: 1,
+            imap_user: None,
+            imap_sealed_password: None,
+            auto_relogin_default: 0,
+            relogin_headless: None,
+        });
+
+        let next_host = match &patch.imap_host {
+            None => current.imap_host,
+            Some(None) => None,
+            Some(Some(raw)) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    None
+                } else if trimmed.len() > 255
+                    || trimmed
+                        .chars()
+                        .any(|c| c.is_whitespace() || c == '\r' || c == '\n' || c == '\0')
+                {
+                    return Err(CoreError::validation("IMAP 服务器地址格式无效"));
+                } else {
+                    Some(trimmed.to_string())
+                }
+            }
+        };
+
+        let next_port = match patch.imap_port {
+            None => u16::try_from(current.imap_port).unwrap_or(993),
+            Some(0) => {
+                return Err(CoreError::validation(
+                    "imapPort 必须是 1 到 65535 之间的整数",
+                ))
+            }
+            Some(p) => p,
+        };
+
+        let next_tls = patch.imap_tls.unwrap_or(current.imap_tls != 0);
+
+        let next_user = match &patch.imap_user {
+            None => current.imap_user,
+            Some(None) => None,
+            Some(Some(raw)) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    None
+                } else if trimmed.len() > 320
+                    || trimmed.chars().any(|c| matches!(c, '\r' | '\n' | '\0'))
+                {
+                    return Err(CoreError::validation("IMAP 邮箱账号格式无效"));
+                } else {
+                    Some(trimmed.to_string())
+                }
+            }
+        };
+
+        let next_sealed_pw = match &patch.imap_password {
+            None => current.imap_sealed_password,
+            Some(None) => None,
+            Some(Some(pw)) if pw.is_empty() => None,
+            Some(Some(pw)) => {
+                if pw.chars().any(|c| matches!(c, '\r' | '\n' | '\0')) {
+                    return Err(CoreError::validation("IMAP 授权码不能包含换行符"));
+                }
+                Some(sealing.seal_imap_password(pw)?)
+            }
+        };
+
+        let next_auto_relogin = patch
+            .auto_relogin_default
+            .unwrap_or(current.auto_relogin_default != 0);
+        let next_headless = match patch.relogin_headless {
+            None => current.relogin_headless,
+            Some(None) => None,
+            Some(Some(v)) => Some(i64::from(v)),
+        };
+
+        let now = now_iso();
+        self.conn.execute(
+            "INSERT INTO mail_settings(
+               singleton_id, imap_host, imap_port, imap_tls, imap_user, imap_sealed_password,
+               auto_relogin_default, relogin_headless, updated_at
+             ) VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(singleton_id) DO UPDATE SET
+               imap_host = excluded.imap_host,
+               imap_port = excluded.imap_port,
+               imap_tls = excluded.imap_tls,
+               imap_user = excluded.imap_user,
+               imap_sealed_password = excluded.imap_sealed_password,
+               auto_relogin_default = excluded.auto_relogin_default,
+               relogin_headless = excluded.relogin_headless,
+               updated_at = excluded.updated_at",
+            params![
+                next_host,
+                i64::from(next_port),
+                i64::from(next_tls),
+                next_user,
+                next_sealed_pw,
+                i64::from(next_auto_relogin),
+                next_headless,
+                now,
+            ],
+        )?;
+        self.get_mail_settings(sealing)
+    }
+
+    pub fn set_account_credentials_full(
+        &self,
+        sealing: &SealingBox,
+        input: &AccountCredentialsInput,
+    ) -> Result<AccountView, CoreError> {
+        let id = input.id.trim();
+        if id.is_empty() {
+            return Err(CoreError::validation("id 不能为空"));
+        }
+        if self.get_account(id, sealing)?.is_none() {
+            return Err(CoreError::not_found("账号不存在"));
+        }
+
+        let next_email: Option<Option<String>> = match &input.email {
+            None => None,
+            Some(None) => Some(None),
+            Some(Some(raw)) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    Some(None)
+                } else {
+                    let valid = trimmed
+                        .split_once('@')
+                        .is_some_and(|(l, d)| !l.is_empty() && !d.is_empty() && d.contains('.'))
+                        && !trimmed.chars().any(char::is_whitespace);
+                    if !valid {
+                        return Err(CoreError::validation("邮箱格式无效"));
+                    }
+                    Some(Some(trimmed.to_string()))
+                }
+            }
+        };
+
+        if input.password.is_some() || input.totp_secret.is_some() {
+            let existing: Option<(Option<String>, Option<String>)> = self
+                .conn
+                .query_row(
+                    "SELECT sealed_password, sealed_totp_secret
+                     FROM account_credentials WHERE account_id = ?1",
+                    [id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            let mut next_pw = existing.as_ref().and_then(|e| e.0.clone());
+            let mut next_totp = existing.as_ref().and_then(|e| e.1.clone());
+
+            if let Some(ref pw_opt) = input.password {
+                next_pw = match pw_opt {
+                    None => None,
+                    Some(pw) if pw.is_empty() => None,
+                    Some(pw) => {
+                        if pw.chars().any(|c| matches!(c, '\r' | '\n' | '\0')) {
+                            return Err(CoreError::validation("账号密码不能包含换行符"));
+                        }
+                        Some(sealing.seal_account_password(id, pw)?)
+                    }
+                };
+            }
+            if let Some(ref totp_opt) = input.totp_secret {
+                next_totp = match totp_opt {
+                    None => None,
+                    Some(secret) if secret.trim().is_empty() => None,
+                    Some(secret) => {
+                        let normalized = normalize_totp_secret(secret)?;
+                        Some(sealing.seal_account_totp(id, &normalized)?)
+                    }
+                };
+            }
+
+            if next_pw.is_none() && next_totp.is_none() {
+                self.conn.execute(
+                    "DELETE FROM account_credentials WHERE account_id = ?1",
+                    [id],
+                )?;
+            } else {
+                let now = now_iso();
+                self.conn.execute(
+                    "INSERT INTO account_credentials(account_id, sealed_password, sealed_totp_secret, updated_at)
+                     VALUES (?1, ?2, ?3, ?4)
+                     ON CONFLICT(account_id) DO UPDATE SET
+                       sealed_password = excluded.sealed_password,
+                       sealed_totp_secret = excluded.sealed_totp_secret,
+                       updated_at = excluded.updated_at",
+                    params![id, next_pw, next_totp, now],
+                )?;
+            }
+        }
+
+        if let Some(email_val) = next_email {
+            self.conn.execute(
+                "UPDATE accounts SET email = ?1 WHERE id = ?2",
+                params![email_val, id],
+            )?;
+        }
+
+        self.get_account(id, sealing)?
+            .ok_or_else(|| CoreError::internal("更新账号凭据后未能读取记录"))
+    }
+
+    pub fn get_access_token_with_sealed(
+        &self,
+        sealing: &SealingBox,
+        account_id: &str,
+    ) -> Result<Option<(String, String)>, CoreError> {
+        let row: Option<(Option<String>, Option<i64>)> = self
+            .conn
+            .query_row(
+                "SELECT p.sealed_token,
+                        s.state = 'ok' AND lower(trim(s.email)) <> lower(trim(a.email)) AS identity_changed
+                 FROM account_plans p
+                 JOIN accounts a ON a.id = p.account_id
+                 LEFT JOIN account_status s ON s.account_id = p.account_id
+                 WHERE p.account_id = ?1",
+                [account_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((Some(sealed), identity_changed)) = row else {
+            return Ok(None);
+        };
+        if identity_changed == Some(1) {
+            return Ok(None);
+        }
+        let Some(token) = sealing.unseal_access_token(account_id, &sealed) else {
+            return Ok(None);
+        };
+        Ok(Some((sealed, token)))
+    }
+
+    pub fn get_account_plan_summary(
+        &self,
+        account_id: &str,
+    ) -> Result<AccountPlanSummaryDto, CoreError> {
+        struct PlanRow {
+            plan_type: Option<String>,
+            checked_at: Option<String>,
+            check_detail: Option<String>,
+            identity_changed: Option<i64>,
+        }
+        let row = self
+            .conn
+            .query_row(
+                "SELECT p.plan_type, p.checked_at, p.check_detail,
+                        s.state = 'ok' AND lower(trim(s.email)) <> lower(trim(a.email)) AS identity_changed
+                 FROM account_plans p
+                 JOIN accounts a ON a.id = p.account_id
+                 LEFT JOIN account_status s ON s.account_id = p.account_id
+                 WHERE p.account_id = ?1",
+                [account_id],
+                |r| {
+                    Ok(PlanRow {
+                        plan_type: r.get(0)?,
+                        checked_at: r.get(1)?,
+                        check_detail: r.get(2)?,
+                        identity_changed: r.get(3)?,
+                    })
+                },
+            )
+            .optional()?;
+        let Some(row) = row else {
+            return Ok(AccountPlanSummaryDto {
+                plan_type: None,
+                plan_checked_at: None,
+                plan_check_detail: None,
+            });
+        };
+        if row.identity_changed == Some(1) {
+            return Ok(AccountPlanSummaryDto {
+                plan_type: None,
+                plan_checked_at: None,
+                plan_check_detail: Some("登录账号已变更，请先巡检".into()),
+            });
+        }
+        Ok(AccountPlanSummaryDto {
+            plan_type: row.plan_type,
+            plan_checked_at: row.checked_at,
+            plan_check_detail: row.check_detail,
+        })
+    }
+
+    /// 持久化套餐查询结果：当 `plan_type` 为 `None`（例如 HTTP 403 / 限流 / 网络失败）时，
+    /// 保留上次可信 `plan_type` 与 `checked_at`，仅更新 `check_detail`。
+    pub fn save_plan(
+        &self,
+        account_id: &str,
+        expected_sealed: &str,
+        plan_type: Option<&str>,
+        detail: Option<&str>,
+    ) -> Result<bool, CoreError> {
+        let identity_changed: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT s.state = 'ok' AND lower(trim(s.email)) <> lower(trim(a.email))
+                 FROM account_plans p
+                 JOIN accounts a ON a.id = p.account_id
+                 LEFT JOIN account_status s ON s.account_id = p.account_id
+                 WHERE p.account_id = ?1",
+                [account_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        if identity_changed == Some(1) {
+            return Ok(false);
+        }
+        let now = now_iso();
+        let changed = self.conn.execute(
+            "UPDATE account_plans
+             SET plan_type = COALESCE(?1, plan_type),
+                 checked_at = CASE WHEN ?1 IS NULL THEN checked_at ELSE ?2 END,
+                 check_detail = ?3
+             WHERE account_id = ?4 AND sealed_token = ?5",
+            params![plan_type, now, detail, account_id, expected_sealed],
+        )?;
+        Ok(changed > 0)
+    }
+
+    pub fn set_cached_promo(
+        &self,
+        account_id: &str,
+        promo: &PromoCheckOutcome,
+    ) -> Result<AccountPromoSummaryDto, CoreError> {
+        let existing: Option<(Option<String>, Option<String>)> = self
+            .conn
+            .query_row(
+                "SELECT promo_eligibility, promo_checked_at FROM account_status WHERE account_id = ?1",
+                [account_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let prev_elig = existing.as_ref().and_then(|e| e.0.as_deref());
+        let prev_checked = existing.as_ref().and_then(|e| e.1.clone());
+        let now = now_iso();
+
+        let (next_elig, next_checked, next_stale, next_detail) = if promo.ok {
+            (promo.eligibility.clone(), Some(now), false, None)
+        } else {
+            let merged = merge_partial_eligibility(prev_elig, promo.eligibility.as_deref());
+            let checked = if promo.eligibility.is_some() {
+                Some(now)
+            } else {
+                prev_checked
+            };
+            (merged, checked, true, promo.detail.clone())
+        };
+
+        self.conn.execute(
+            "INSERT INTO account_status(
+               account_id, promo_eligibility, promo_checked_at, promo_stale, promo_check_detail
+             ) VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(account_id) DO UPDATE SET
+               promo_eligibility = excluded.promo_eligibility,
+               promo_checked_at = excluded.promo_checked_at,
+               promo_stale = excluded.promo_stale,
+               promo_check_detail = excluded.promo_check_detail",
+            params![
+                account_id,
+                next_elig,
+                next_checked,
+                i64::from(next_stale),
+                next_detail,
+            ],
+        )?;
+
+        Ok(AccountPromoSummaryDto {
+            promo_eligibility: next_elig,
+            promo_checked_at: next_checked,
+            promo_stale: next_stale,
+            promo_check_detail: next_detail,
         })
     }
 
@@ -1695,5 +2445,78 @@ mod tests {
         drop(reopened);
         drop(repo);
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn save_plan_preserves_last_trusted_plan_on_403_and_respects_identity_change() {
+        let mut repo = KeeperRepository::open_in_memory(Some("test")).unwrap();
+        let sealing = test_sealing();
+        let acc = repo
+            .create_account(&CreateAccountInput::default(), &sealing)
+            .unwrap();
+        repo.set_account_credentials_full(
+            &sealing,
+            &AccountCredentialsInput {
+                id: acc.id.clone(),
+                email: Some(Some("alice@example.com".into())),
+                password: Some(Some("pw-123".into())),
+                totp_secret: Some(Some("jbsw-y3dp ehpk 3pxp".into())),
+            },
+        )
+        .unwrap();
+        repo.save_access_token(&sealing, &acc.id, "token-v1")
+            .unwrap();
+        let (sealed, token) = repo
+            .get_access_token_with_sealed(&sealing, &acc.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(token, "token-v1");
+
+        // 1) 首次查套餐成功写入 plus
+        assert!(repo
+            .save_plan(&acc.id, &sealed, Some("plus"), None)
+            .unwrap());
+        let first = repo.get_account_plan_summary(&acc.id).unwrap();
+        assert_eq!(first.plan_type.as_deref(), Some("plus"));
+        assert!(first.plan_checked_at.is_some());
+        assert!(first.plan_check_detail.is_none());
+
+        // 2) 后续 403（plan_type = None）必须保留上次可信 plan_type 与 checked_at，同时记录 detail
+        assert!(repo
+            .save_plan(
+                &acc.id,
+                &sealed,
+                None,
+                Some("套餐接口拒绝请求（HTTP 403），请检查所选节点")
+            )
+            .unwrap());
+        let after_403 = repo.get_account_plan_summary(&acc.id).unwrap();
+        assert_eq!(after_403.plan_type.as_deref(), Some("plus"));
+        assert_eq!(after_403.plan_checked_at, first.plan_checked_at);
+        assert_eq!(
+            after_403.plan_check_detail.as_deref(),
+            Some("套餐接口拒绝请求（HTTP 403），请检查所选节点")
+        );
+
+        // 3) 若 account_status 登录邮箱与 accounts.email 不一致（identity_changed），拒绝读写
+        repo.conn
+            .execute(
+                "INSERT INTO account_status(account_id, state, email) VALUES (?1, 'ok', 'other@example.com')",
+                [&acc.id],
+            )
+            .unwrap();
+        assert!(repo
+            .get_access_token_with_sealed(&sealing, &acc.id)
+            .unwrap()
+            .is_none());
+        assert!(!repo
+            .save_plan(&acc.id, &sealed, Some("free"), None)
+            .unwrap());
+        let changed_summary = repo.get_account_plan_summary(&acc.id).unwrap();
+        assert!(changed_summary.plan_type.is_none());
+        assert_eq!(
+            changed_summary.plan_check_detail.as_deref(),
+            Some("登录账号已变更，请先巡检")
+        );
     }
 }

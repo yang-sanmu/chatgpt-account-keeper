@@ -75,8 +75,9 @@ pub fn run() {
             let core_paths = paths.to_core_paths();
             let app_version = handle.package_info().version.to_string();
 
-            let core_state = Arc::new(core_bridge::CoreState::new(
+            let core_state = Arc::new(core_bridge::CoreState::with_resource_root(
                 core_paths,
+                handle.path().resource_dir().ok(),
                 desktop_settings.clone(),
                 app_version,
             ));

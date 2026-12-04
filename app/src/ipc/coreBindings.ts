@@ -17,6 +17,37 @@ export const commands = {
 	coreGetSettings: (options?: InvokeOptions) => __TAURI_INVOKE<AppSettingsDto>("core_get_settings", undefined, options),
 	coreUpdateSettings: (patch: AppSettingsPatch, options?: InvokeOptions) => __TAURI_INVOKE<AppSettingsDto>("core_update_settings", { patch }, options),
 	coreResetKeyAndSecrets: (confirm: boolean, options?: InvokeOptions) => __TAURI_INVOKE<CoreBootstrapDto>("core_reset_key_and_secrets", { confirm }, options),
+	coreNetworkGetCapabilities: (options?: InvokeOptions) => __TAURI_INVOKE<StrictNetworkCapabilitiesDto>("core_network_get_capabilities", undefined, options),
+	coreNetworkGetConfig: (options?: InvokeOptions) => __TAURI_INVOKE<NetworkConfigResultDto>("core_network_get_config", undefined, options),
+	coreNetworkUpdateConfig: (config: NetworkConfig, options?: InvokeOptions) => __TAURI_INVOKE<NetworkConfigResultDto>("core_network_update_config", { config }, options),
+	coreProxiesGetState: (options?: InvokeOptions) => __TAURI_INVOKE<CoreProxyStateDto>("core_proxies_get_state", undefined, options),
+	coreProxiesImportSubscription: (url: string, options?: InvokeOptions) => __TAURI_INVOKE<OperationDto>("core_proxies_import_subscription", { url }, options),
+	coreProxiesAddSubscriptions: (input: AddSubscriptionsInput, options?: InvokeOptions) => __TAURI_INVOKE<OperationDto>("core_proxies_add_subscriptions", { input }, options),
+	coreProxiesUpdateSubscription: (input: UpdateSubscriptionInput, options?: InvokeOptions) => __TAURI_INVOKE<OperationDto>("core_proxies_update_subscription", { input }, options),
+	coreProxiesRefreshSubscriptions: (input: RefreshSubscriptionsInput, options?: InvokeOptions) => __TAURI_INVOKE<OperationDto>("core_proxies_refresh_subscriptions", { input }, options),
+	coreProxiesRemoveSubscription: (id: string, options?: InvokeOptions) => __TAURI_INVOKE<OperationDto>("core_proxies_remove_subscription", { id }, options),
+	coreProxiesRefreshSubscription: (options?: InvokeOptions) => __TAURI_INVOKE<OperationDto>("core_proxies_refresh_subscription", undefined, options),
+	coreProxiesImportCustom: (input: ImportCustomProxyInput, options?: InvokeOptions) => __TAURI_INVOKE<OperationDto>("core_proxies_import_custom", { input }, options),
+	coreProxiesPreviewCustomConfig: (input: string, options?: InvokeOptions) => __TAURI_INVOKE<CustomConfigPreviewResultDto>("core_proxies_preview_custom_config", { input }, options),
+	coreProxiesGetCustom: (id: string, options?: InvokeOptions) => __TAURI_INVOKE<CustomProxyDetailsDto>("core_proxies_get_custom", { id }, options),
+	coreProxiesGetCustomConfig: (id: string, options?: InvokeOptions) => __TAURI_INVOKE<CustomConfigDetailsDto>("core_proxies_get_custom_config", { id }, options),
+	coreProxiesSaveCustom: (params: CustomProxyDetailsDto, options?: InvokeOptions) => __TAURI_INVOKE<OperationDto>("core_proxies_save_custom", { params }, options),
+	coreProxiesSaveCustomConfig: (input: SaveCustomConfigInput, options?: InvokeOptions) => __TAURI_INVOKE<OperationDto>("core_proxies_save_custom_config", { input }, options),
+	coreProxiesRenameCustom: (id: string, name: string, options?: InvokeOptions) => __TAURI_INVOKE<OperationDto>("core_proxies_rename_custom", { id, name }, options),
+	coreProxiesRenameNode: (id: string, name: string | null, options?: InvokeOptions) => __TAURI_INVOKE<OperationDto>("core_proxies_rename_node", { id, name }, options),
+	coreProxiesRemoveCustom: (id: string, options?: InvokeOptions) => __TAURI_INVOKE<OperationDto>("core_proxies_remove_custom", { id }, options),
+	coreProxiesSetRuntimeDirectory: (directory: string | null, options?: InvokeOptions) => __TAURI_INVOKE<OperationDto>("core_proxies_set_runtime_directory", { directory }, options),
+	coreProxiesSetNodeEnabled: (id: string, enabled: boolean, options?: InvokeOptions) => __TAURI_INVOKE<OperationDto>("core_proxies_set_node_enabled", { id, enabled }, options),
+	coreProxiesSetNodeDirectOutbound: (input: SetNodeDirectOutboundInput, options?: InvokeOptions) => __TAURI_INVOKE<OperationDto>("core_proxies_set_node_direct_outbound", { input }, options),
+	coreProxiesTestNode: (id: string, options?: InvokeOptions) => __TAURI_INVOKE<OperationDto>("core_proxies_test_node", { id }, options),
+	coreProxiesTestAll: (input: TestAllNodesInput, options?: InvokeOptions) => __TAURI_INVOKE<OperationDto>("core_proxies_test_all", { input }, options),
+	coreMailGetSettings: (options?: InvokeOptions) => __TAURI_INVOKE<MailSettingsDto>("core_mail_get_settings", undefined, options),
+	coreMailUpdateSettings: (patch: MailSettingsPatch, options?: InvokeOptions) => __TAURI_INVOKE<MailSettingsDto>("core_mail_update_settings", { patch }, options),
+	coreMailTestConnection: (input: MailTestInput, options?: InvokeOptions) => __TAURI_INVOKE<MailTestResultDto>("core_mail_test_connection", { input }, options),
+	coreAccountsSetCredentials: (input: AccountCredentialsInput, options?: InvokeOptions) => __TAURI_INVOKE<AccountView>("core_accounts_set_credentials", { input }, options),
+	coreAccountsReadAccessTokens: (ids: string[], options?: InvokeOptions) => __TAURI_INVOKE<AccountTokensResultDto>("core_accounts_read_access_tokens", { ids }, options),
+	coreAccountsCheckPlans: (input: AccountPlanQueryInput, options?: InvokeOptions) => __TAURI_INVOKE<OperationDto>("core_accounts_check_plans", { input }, options),
+	coreAccountsCheckPromos: (input: AccountPromoQueryInput, options?: InvokeOptions) => __TAURI_INVOKE<OperationDto>("core_accounts_check_promos", { input }, options),
 	getStartupInfo: (options?: InvokeOptions) => __TAURI_INVOKE<StartupInfo>("get_startup_info", undefined, options),
 	connectAgent: (start: boolean, options?: InvokeOptions) => __TAURI_INVOKE<ConnectionSnapshot>("connect_agent", { start }, options),
 	refreshBootstrap: (options?: InvokeOptions) => __TAURI_INVOKE<null>("refresh_bootstrap", undefined, options),
@@ -35,6 +66,13 @@ export const commands = {
 };
 
 /* Types */
+export type AccountCredentialsInput = {
+	id: string,
+	email?: string | null,
+	password?: string | null,
+	totpSecret?: string | null,
+};
+
 export type AccountPatch = {
 	note?: string | null,
 	groupId?: string | null,
@@ -42,6 +80,21 @@ export type AccountPatch = {
 	switchRule?: SwitchRule | null,
 	minWindows?: number | null,
 	maxWindows?: number | null,
+};
+
+export type AccountPlanQueryInput = {
+	ids: string[],
+	proxyId: string,
+	single?: boolean | null,
+};
+
+export type AccountPromoQueryInput = {
+	ids: string[],
+	proxyId: string,
+};
+
+export type AccountTokensResultDto = {
+	tokens: string[],
 };
 
 /**  对外公开的账号视图（与现有前端 `AccountResult` / `normalizeAccount` 保持字段对齐）。 */
@@ -94,6 +147,11 @@ export type AccountView = {
 	running: boolean,
 	lastRunOk: boolean | null,
 	lastRunReason: string | null,
+};
+
+export type AddSubscriptionsInput = {
+	urls: string[],
+	names?: (string | null)[] | null,
 };
 
 /**  前端与壳层可见的稳定错误载荷。 */
@@ -160,11 +218,14 @@ export type CoreBootstrapDto = {
 	draining: boolean,
 };
 
+/**  代理与网络完整状态快照（与前端 `ProxyStateResult` 形状严格对齐）。 */
 export type CoreProxyStateDto = {
-	nodes: ProxyNodeSummaryDto[],
-	status: ProxyStatusSummaryDto,
-	subscription: JsonValue | null,
-	runtime: JsonValue | null,
+	network?: NetworkConfigResultDto | null,
+	subscriptions?: ProxySubscriptionItemDto[] | null,
+	nodes: ProxyNodeDto[],
+	status: ProxyStatusDto,
+	subscription: LegacySubscriptionSummaryDto | null,
+	runtime: MihomoInfoDto | null,
 };
 
 export type CoreSchedulerStateDto = {
@@ -188,6 +249,39 @@ export type CreateGroupInput = {
 	proxyId?: string | null,
 	timezone?: string | null,
 	locale?: string | null,
+};
+
+export type CustomConfigDetailsDto = {
+	id: string,
+	name: string,
+	type: string,
+	server: string,
+	port: number,
+	yaml: string,
+};
+
+export type CustomConfigPreviewNodeDto = {
+	name: string,
+	type: string,
+	server: string,
+	port: number,
+	yaml: string,
+	udpOnly: boolean,
+};
+
+export type CustomConfigPreviewResultDto = {
+	nodes: CustomConfigPreviewNodeDto[],
+	skipped: number,
+};
+
+export type CustomProxyDetailsDto = {
+	id?: string | null,
+	name: string,
+	protocol: string,
+	server: string,
+	port: number,
+	username: string,
+	password: string,
 };
 
 export type DataRootCheck = {
@@ -232,6 +326,11 @@ export type GroupPatch = {
 	locale?: string | null,
 };
 
+export type ImportCustomProxyInput = {
+	input: string,
+	protocol?: string | null,
+};
+
 /**
  *  安装流程的阶段。取消只在前两个阶段可用。
  * 
@@ -253,10 +352,92 @@ export type InstallStage =
 /**  与 JavaScript/JSON 数值精度完全对齐的通用 JSON 值（不暴露 64 位整型枚举给 TypeScript）。 */
 export type JsonValue = null | boolean | number | null | string | JsonValue[] | { [key in string]: JsonValue };
 
-export type MihomoStatusSummaryDto = {
+export type LegacySubscriptionSummaryDto = {
+	configured: boolean,
+	host: string,
+	updatedAt: string | null,
+	count: number,
+};
+
+export type MailSettingsDto = {
+	imapHost: string | null,
+	imapPort: number,
+	imapTls: boolean,
+	imapUser: string | null,
+	imapPasswordConfigured: boolean,
+	autoReloginDefault: boolean,
+	reloginHeadless: boolean | null,
+};
+
+export type MailSettingsPatch = {
+	imapHost?: string | null,
+	imapPort?: number | null,
+	imapTls?: boolean | null,
+	imapUser?: string | null,
+	imapPassword?: string | null,
+	autoReloginDefault?: boolean | null,
+	reloginHeadless?: boolean | null,
+};
+
+export type MailTestInput = {
+	imapHost?: string | null,
+	imapPort?: number | null,
+	imapTls?: boolean | null,
+	imapUser?: string | null,
+	imapPassword?: string | null,
+};
+
+export type MailTestResultDto = {
+	ok: boolean,
+	folders: string[],
+	inboxMessages: number,
+	message: string,
+};
+
+export type MihomoInfoDto = {
 	path: string | null,
 	found: boolean,
+	version?: string | null,
 };
+
+export type NetworkConfig = {
+	mode: NetworkMode,
+	relayProxyId: string | null,
+	systemProxyUrl: string | null,
+	outboundInterface: string | null,
+	autoOutboundInterface?: boolean,
+};
+
+export type NetworkConfigResultDto = {
+	config: NetworkConfig,
+	systemProxy: SystemProxyInfo,
+	environment: NetworkEnvironmentDto,
+};
+
+export type NetworkEnvironmentDto = {
+	/**  `"windows-powershell" | "os-network-interfaces"` */
+	source: string,
+	interfaces: NetworkInterfaceDto[],
+	recommendedInterface: string | null,
+	effectiveOutboundInterface: string | null,
+	/**  `"manual" | "auto" | "none"` */
+	outboundInterfaceSource: string,
+	outboundInterfaceWarning: string | null,
+	tunConflict: TunConflictDto,
+};
+
+export type NetworkInterfaceDto = {
+	name: string,
+	description: string | null,
+	/**  `"up" | "down" | "unknown"` */
+	status: string,
+	ipv4: string | null,
+	gateway: string | null,
+	metric: number | null,
+	recommended: boolean,
+};
+
+export type NetworkMode = "direct" | "system" | "relay";
 
 /**  持久化任务记录（`operations` 表）。 */
 export type OperationDto = {
@@ -275,31 +456,53 @@ export type OperationDto = {
 	error: ApiError | null,
 };
 
-/**  P1 启动快照里仅供账号与分组只读展示的代理节点摘要（不含密钥与节点 CRUD）。 */
-export type ProxyNodeSummaryDto = {
+export type ProxyNodeDto = {
 	id: string,
-	sortOrder: number,
+	sourceId?: string | null,
 	name: string,
-	customName?: string | null,
-	sourceId: string | null,
-	portSlot?: number | null,
-	enabled: boolean,
-	missing: boolean,
-	directOutbound: boolean,
+	originalName?: string | null,
+	customNamed?: boolean | null,
+	customKind?: string | null,
 	type: string | null,
 	server: string | null,
 	port: number | null,
+	enabled: boolean,
+	missing: boolean,
+	directOutbound: boolean,
+	udpOnly: boolean,
+	udpSupported: boolean,
+	latencyMs: number | null,
+	latencyOk: boolean | null,
+	latencyMessage: string | null,
+	latencyTestedAt: string | null,
+	localPort: number | null,
 };
 
-export type ProxyStatusSummaryDto = {
+export type ProxyStatusDto = {
 	running: boolean,
-	basePort: number,
-	basePortShifted: boolean,
+	mihomo: MihomoInfoDto,
 	nodeCount: number,
 	routedNodeCount: number,
-	subscription: JsonValue | null,
+	subscription: LegacySubscriptionSummaryDto | null,
 	clashVergeDir: string | null,
-	mihomo: MihomoStatusSummaryDto,
+	basePort: number,
+	basePortShifted: boolean,
+};
+
+export type ProxySubscriptionItemDto = {
+	id: string,
+	name: string,
+	configured: boolean,
+	host: string | null,
+	updatedAt: string | null,
+	attemptedAt: string | null,
+	error: string | null,
+	count: number,
+	missingCount: number,
+};
+
+export type RefreshSubscriptionsInput = {
+	ids?: string[] | null,
 };
 
 export type RemoveAccountResult = {
@@ -316,10 +519,27 @@ export type RotationState = {
 	windowsTarget: number,
 };
 
+export type SaveCustomConfigInput = {
+	id?: string | null,
+	items: SaveCustomConfigItemInput[],
+};
+
+export type SaveCustomConfigItemInput = {
+	name: string,
+	yaml: string,
+	directOutbound?: boolean | null,
+};
+
 export type SchedulerAccountSummaryDto = {
 	nextAt: string | null,
 	lastAt: string | null,
 	busy: boolean,
+};
+
+export type SetNodeDirectOutboundInput = {
+	id?: string | null,
+	ids?: string[] | null,
+	directOutbound: boolean,
 };
 
 export type StartupInfo = {
@@ -337,7 +557,36 @@ export type StartupInfo = {
 	settings: DesktopSettings,
 };
 
+export type StrictNetworkCapabilitiesDto = {
+	platform: string,
+	available: boolean,
+	status: string,
+	reason: string,
+	message: string,
+};
+
 export type SwitchRule = "random" | "sequential";
+
+export type SystemProxyInfo = {
+	server: string | null,
+	/**  `"manual" | "windows" | "environment" | "pac" | "unavailable" | "none"` */
+	source: string,
+	detail: string,
+};
+
+export type TestAllNodesInput = {
+	scope?: string | null,
+	sourceId?: string | null,
+	ids?: string[] | null,
+};
+
+export type TunConflictDto = {
+	detected: boolean,
+	adapterName: string | null,
+	description: string | null,
+	fakeIpDetected: boolean,
+	detail: string | null,
+};
 
 /**
  *  更新策略。
@@ -360,4 +609,10 @@ export type UpdateStatus = {
 	stage: InstallStage | null,
 	percent: number | null,
 	canCancel: boolean,
+};
+
+export type UpdateSubscriptionInput = {
+	id: string,
+	name?: string | null,
+	url?: string | null,
 };

@@ -5,6 +5,10 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::error::ApiError;
+use crate::network::{
+    LegacySubscriptionSummaryDto, MihomoInfoDto, NetworkConfigResultDto, ProxyNodeDto,
+    ProxyStatusDto, ProxySubscriptionItemDto,
+};
 
 /// 与 JavaScript/JSON 数值精度完全对齐的通用 JSON 值（不暴露 64 位整型枚举给 TypeScript）。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -311,58 +315,21 @@ pub struct OperationDto {
     pub error: Option<ApiError>,
 }
 
-/// P1 启动快照里仅供账号与分组只读展示的代理节点摘要（不含密钥与节点 CRUD）。
+/// 代理与网络完整状态快照（与前端 `ProxyStateResult` 形状严格对齐）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-#[cfg_attr(feature = "specta", derive(specta::Type))]
-pub struct ProxyNodeSummaryDto {
-    pub id: String,
-    pub sort_order: i32,
-    pub name: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub custom_name: Option<String>,
-    pub source_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub port_slot: Option<u32>,
-    pub enabled: bool,
-    pub missing: bool,
-    pub direct_outbound: bool,
-    #[serde(rename = "type")]
-    pub node_type: Option<String>,
-    pub server: Option<String>,
-    pub port: Option<u16>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-#[cfg_attr(feature = "specta", derive(specta::Type))]
-pub struct MihomoStatusSummaryDto {
-    pub path: Option<String>,
-    pub found: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-#[cfg_attr(feature = "specta", derive(specta::Type))]
-pub struct ProxyStatusSummaryDto {
-    pub running: bool,
-    pub base_port: u16,
-    pub base_port_shifted: bool,
-    pub node_count: u32,
-    pub routed_node_count: u32,
-    pub subscription: Option<JsonValue>,
-    pub clash_verge_dir: Option<String>,
-    pub mihomo: MihomoStatusSummaryDto,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 #[cfg_attr(feature = "specta", derive(specta::Type))]
 pub struct CoreProxyStateDto {
-    pub nodes: Vec<ProxyNodeSummaryDto>,
-    pub status: ProxyStatusSummaryDto,
-    pub subscription: Option<JsonValue>,
-    pub runtime: Option<JsonValue>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "specta", specta(optional))]
+    pub network: Option<NetworkConfigResultDto>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "specta", specta(optional))]
+    pub subscriptions: Option<Vec<ProxySubscriptionItemDto>>,
+    pub nodes: Vec<ProxyNodeDto>,
+    pub status: ProxyStatusDto,
+    pub subscription: Option<LegacySubscriptionSummaryDto>,
+    pub runtime: Option<MihomoInfoDto>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -403,4 +370,223 @@ pub struct CoreBootstrapDto {
     pub active_operations: Vec<OperationDto>,
     pub history_accounts: Vec<JsonValue>,
     pub draining: bool,
+}
+
+// -----------------------------------------------------------------------------
+// P2 邮件 / 账号凭据 / 套餐与优惠查询 / 代理命令入参与回执 DTO
+// -----------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+pub struct MailSettingsDto {
+    pub imap_host: Option<String>,
+    pub imap_port: u16,
+    pub imap_tls: bool,
+    pub imap_user: Option<String>,
+    pub imap_password_configured: bool,
+    pub auto_relogin_default: bool,
+    pub relogin_headless: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+pub struct MailSettingsPatch {
+    #[serde(default, deserialize_with = "deserialize_nullable_patch")]
+    #[cfg_attr(feature = "specta", specta(optional, type = Option<String>))]
+    pub imap_host: Option<Option<String>>,
+    #[serde(default)]
+    #[cfg_attr(feature = "specta", specta(optional))]
+    pub imap_port: Option<u16>,
+    #[serde(default)]
+    #[cfg_attr(feature = "specta", specta(optional))]
+    pub imap_tls: Option<bool>,
+    #[serde(default, deserialize_with = "deserialize_nullable_patch")]
+    #[cfg_attr(feature = "specta", specta(optional, type = Option<String>))]
+    pub imap_user: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_nullable_patch")]
+    #[cfg_attr(feature = "specta", specta(optional, type = Option<String>))]
+    pub imap_password: Option<Option<String>>,
+    #[serde(default)]
+    #[cfg_attr(feature = "specta", specta(optional))]
+    pub auto_relogin_default: Option<bool>,
+    #[serde(default, deserialize_with = "deserialize_nullable_patch")]
+    #[cfg_attr(feature = "specta", specta(optional, type = Option<bool>))]
+    pub relogin_headless: Option<Option<bool>>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+pub struct MailTestInput {
+    #[serde(default)]
+    #[cfg_attr(feature = "specta", specta(optional))]
+    pub imap_host: Option<String>,
+    #[serde(default)]
+    #[cfg_attr(feature = "specta", specta(optional))]
+    pub imap_port: Option<u16>,
+    #[serde(default)]
+    #[cfg_attr(feature = "specta", specta(optional))]
+    pub imap_tls: Option<bool>,
+    #[serde(default)]
+    #[cfg_attr(feature = "specta", specta(optional))]
+    pub imap_user: Option<String>,
+    #[serde(default)]
+    #[cfg_attr(feature = "specta", specta(optional))]
+    pub imap_password: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+pub struct AccountCredentialsInput {
+    pub id: String,
+    #[serde(default, deserialize_with = "deserialize_nullable_patch")]
+    #[cfg_attr(feature = "specta", specta(optional, type = Option<String>))]
+    pub email: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_nullable_patch")]
+    #[cfg_attr(feature = "specta", specta(optional, type = Option<String>))]
+    pub password: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_nullable_patch")]
+    #[cfg_attr(feature = "specta", specta(optional, type = Option<String>))]
+    pub totp_secret: Option<Option<String>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+pub struct AccountTokensResultDto {
+    pub tokens: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+pub struct AccountCheckFailureDto {
+    pub id: String,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+pub struct AccountCheckResultDto {
+    pub total: u32,
+    pub succeeded: u32,
+    pub success_ids: Vec<String>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub promo_results: BTreeMap<String, String>,
+    pub failures: Vec<AccountCheckFailureDto>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+pub struct AccountPlanQueryInput {
+    pub ids: Vec<String>,
+    pub proxy_id: String,
+    #[serde(default)]
+    #[cfg_attr(feature = "specta", specta(optional))]
+    pub single: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+pub struct AccountPromoQueryInput {
+    pub ids: Vec<String>,
+    pub proxy_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountPlanSummaryDto {
+    pub plan_type: Option<String>,
+    pub plan_checked_at: Option<String>,
+    pub plan_check_detail: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountPromoSummaryDto {
+    pub promo_eligibility: Option<String>,
+    pub promo_checked_at: Option<String>,
+    pub promo_stale: bool,
+    pub promo_check_detail: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountStatusPatchEventDto {
+    pub id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plan_type: Option<Option<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plan_checked_at: Option<Option<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plan_check_detail: Option<Option<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub promo_eligibility: Option<Option<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub promo_checked_at: Option<Option<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub promo_stale: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub promo_check_detail: Option<Option<String>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+pub struct AddSubscriptionsInput {
+    pub urls: Vec<String>,
+    #[serde(default)]
+    #[cfg_attr(feature = "specta", specta(optional))]
+    pub names: Option<Vec<Option<String>>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+pub struct UpdateSubscriptionInput {
+    pub id: String,
+    #[serde(default)]
+    #[cfg_attr(feature = "specta", specta(optional))]
+    pub name: Option<String>,
+    #[serde(default)]
+    #[cfg_attr(feature = "specta", specta(optional))]
+    pub url: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+pub struct RefreshSubscriptionsInput {
+    #[serde(default)]
+    #[cfg_attr(feature = "specta", specta(optional))]
+    pub ids: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+pub struct ImportCustomProxyInput {
+    pub input: String,
+    #[serde(default)]
+    #[cfg_attr(feature = "specta", specta(optional))]
+    pub protocol: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+pub struct SetNodeDirectOutboundInput {
+    #[serde(default)]
+    #[cfg_attr(feature = "specta", specta(optional))]
+    pub id: Option<String>,
+    #[serde(default)]
+    #[cfg_attr(feature = "specta", specta(optional))]
+    pub ids: Option<Vec<String>>,
+    pub direct_outbound: bool,
 }

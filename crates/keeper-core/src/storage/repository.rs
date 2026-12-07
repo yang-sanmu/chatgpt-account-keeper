@@ -1296,11 +1296,22 @@ impl KeeperRepository {
             }
         }
         {
-            let mut stmt = self
-                .conn
-                .prepare("SELECT name FROM temporary_windows WHERE proxy_id = ?1 ORDER BY rowid")?;
-            for row in stmt.query_map([proxy_id], |r| r.get::<_, String>(0))? {
-                labels.push(format!("临时窗口「{}」", row?));
+            let mut stmt = self.conn.prepare(
+                "SELECT id, config_json FROM temporary_windows WHERE proxy_id = ?1 ORDER BY rowid",
+            )?;
+            for row in stmt.query_map([proxy_id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })? {
+                let (id, cfg_json) = row?;
+                let name = serde_json::from_str::<serde_json::Value>(&cfg_json)
+                    .ok()
+                    .and_then(|v| {
+                        v.get("name")
+                            .and_then(|n| n.as_str())
+                            .map(ToString::to_string)
+                    })
+                    .unwrap_or(id);
+                labels.push(format!("临时窗口「{name}」"));
             }
         }
         if network.mode == NetworkMode::Relay && network.relay_proxy_id.as_deref() == Some(proxy_id)
@@ -1794,6 +1805,553 @@ impl KeeperRepository {
         })
     }
 
+    // -------------------------------------------------------------------------
+    // P3a 账号状态、Token 绑定、浏览器环境与临时窗口持久化
+    // -------------------------------------------------------------------------
+
+    pub fn update_account_profile_identity(
+        &self,
+        account_id: &str,
+        email: Option<&str>,
+        gpt_name: Option<&str>,
+    ) -> Result<bool, CoreError> {
+        let email_val = normalize_optional_str(email);
+        let name_val = normalize_optional_str(gpt_name);
+        if email_val.is_none() && name_val.is_none() {
+            return Ok(false);
+        }
+        let changed = self.conn.execute(
+            "UPDATE accounts
+             SET email = COALESCE(?1, email),
+                 gpt_name = COALESCE(?2, gpt_name)
+             WHERE id = ?3",
+            params![email_val, name_val, account_id],
+        )?;
+        Ok(changed > 0)
+    }
+
+    pub fn get_account_status(
+        &self,
+        account_id: &str,
+    ) -> Result<Option<crate::browser::AccountStatusRecord>, CoreError> {
+        self.conn
+            .query_row(
+                "SELECT state, email, detail, checked_at,
+                        last_check_state, last_check_detail,
+                        confirmed_state, confirmed_at,
+                        consecutive_unknowns, unknown_since, stale,
+                        promo_eligibility, promo_checked_at, promo_stale, promo_check_detail
+                 FROM account_status WHERE account_id = ?1",
+                [account_id],
+                status_record_from_row,
+            )
+            .optional()
+            .map_err(CoreError::from)
+    }
+
+    pub fn list_all_account_statuses(
+        &self,
+    ) -> Result<BTreeMap<String, crate::browser::AccountStatusRecord>, CoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT s.account_id, s.state, s.email, s.detail, s.checked_at,
+                    s.last_check_state, s.last_check_detail,
+                    s.confirmed_state, s.confirmed_at,
+                    s.consecutive_unknowns, s.unknown_since, s.stale,
+                    s.promo_eligibility, s.promo_checked_at, s.promo_stale, s.promo_check_detail
+             FROM account_status s
+             JOIN accounts a ON a.id = s.account_id
+             ORDER BY a.sort_order, a.id",
+        )?;
+        let mut out = BTreeMap::new();
+        let rows = stmt.query_map([], |row| {
+            let id: String = row.get(0)?;
+            let state: Option<String> = row.get(1)?;
+            let rec = crate::browser::AccountStatusRecord {
+                logged_in: state.as_deref() == Some("ok"),
+                state,
+                email: row.get(2)?,
+                detail: row.get(3)?,
+                checked_at: row.get(4)?,
+                last_check_state: row.get(5)?,
+                last_check_detail: row.get(6)?,
+                confirmed_state: row.get(7)?,
+                confirmed_at: row.get(8)?,
+                consecutive_unknowns: row.get::<_, Option<u32>>(9)?.unwrap_or(0),
+                unknown_since: row.get(10)?,
+                stale: row
+                    .get::<_, Option<i64>>(11)?
+                    .map(|v| v != 0)
+                    .unwrap_or(true),
+                promo_eligibility: row.get(12)?,
+                promo_checked_at: row.get(13)?,
+                promo_stale: row
+                    .get::<_, Option<i64>>(14)?
+                    .map(|v| v != 0)
+                    .unwrap_or(false),
+                promo_check_detail: row.get(15)?,
+            };
+            Ok((id, rec))
+        })?;
+        for row in rows {
+            let (id, rec) = row?;
+            out.insert(id, rec);
+        }
+        Ok(out)
+    }
+
+    pub fn save_account_status(
+        &self,
+        account_id: &str,
+        record: &crate::browser::AccountStatusRecord,
+    ) -> Result<(), CoreError> {
+        self.conn.execute(
+            "INSERT INTO account_status(
+               account_id, state, email, detail, checked_at,
+               last_check_state, last_check_detail, confirmed_state, confirmed_at,
+               consecutive_unknowns, unknown_since, stale,
+               promo_eligibility, promo_checked_at, promo_stale, promo_check_detail
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+             ON CONFLICT(account_id) DO UPDATE SET
+               state = excluded.state,
+               email = excluded.email,
+               detail = excluded.detail,
+               checked_at = excluded.checked_at,
+               last_check_state = excluded.last_check_state,
+               last_check_detail = excluded.last_check_detail,
+               confirmed_state = excluded.confirmed_state,
+               confirmed_at = excluded.confirmed_at,
+               consecutive_unknowns = excluded.consecutive_unknowns,
+               unknown_since = excluded.unknown_since,
+               stale = excluded.stale,
+               promo_eligibility = excluded.promo_eligibility,
+               promo_checked_at = excluded.promo_checked_at,
+               promo_stale = excluded.promo_stale,
+               promo_check_detail = excluded.promo_check_detail",
+            params![
+                account_id,
+                record.state,
+                record.email,
+                record.detail,
+                record.checked_at,
+                record.last_check_state,
+                record.last_check_detail,
+                record.confirmed_state,
+                record.confirmed_at,
+                record.consecutive_unknowns,
+                record.unknown_since,
+                i64::from(record.stale),
+                record.promo_eligibility,
+                record.promo_checked_at,
+                i64::from(record.promo_stale),
+                record.promo_check_detail,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// 仅当 `accounts.email` 与本次核验邮箱一致时保存加密 `accessToken`，返回密文供后续 `save_plan` 校验。
+    /// 若库中已存密文解密后与本次明文完全相同，直接复用原密文，避免打断并发在途套餐/优惠查询的 CAS 回写。
+    pub fn save_access_token_for_email(
+        &self,
+        sealing: &SealingBox,
+        account_id: &str,
+        expected_email: &str,
+        token: &str,
+    ) -> Result<Option<String>, CoreError> {
+        let email = expected_email.trim();
+        if email.is_empty() || token.trim().is_empty() {
+            return Ok(None);
+        }
+        let matched: Option<Option<String>> = self
+            .conn
+            .query_row(
+                "SELECT p.sealed_token
+                 FROM accounts a
+                 LEFT JOIN account_plans p ON p.account_id = a.id
+                 WHERE a.id = ?1 AND lower(trim(coalesce(a.email, ''))) = lower(trim(?2))",
+                params![account_id, email],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(existing_sealed) = matched else {
+            return Ok(None);
+        };
+        if let Some(existing) = existing_sealed.filter(|s| !s.is_empty()) {
+            if sealing
+                .unseal_access_token(account_id, &existing)
+                .as_deref()
+                == Some(token)
+            {
+                return Ok(Some(existing));
+            }
+        }
+        let sealed = sealing.seal_access_token(account_id, token)?;
+        self.conn.execute(
+            "INSERT INTO account_plans(account_id, sealed_token)
+             VALUES (?1, ?2)
+             ON CONFLICT(account_id) DO UPDATE SET sealed_token = excluded.sealed_token",
+            params![account_id, sealed],
+        )?;
+        Ok(Some(sealed))
+    }
+
+    /// 清除已失效会话的 `sealed_token`，若此前有缓存套餐则保留套餐并提示“会话已失效，请巡检后重新查询”。
+    pub fn clear_access_token(&self, account_id: &str) -> Result<(), CoreError> {
+        self.conn.execute(
+            "UPDATE account_plans
+             SET sealed_token = NULL,
+                 check_detail = CASE
+                   WHEN plan_type IS NOT NULL THEN '会话已失效，请巡检后重新查询'
+                   ELSE check_detail
+                 END
+             WHERE account_id = ?1",
+            [account_id],
+        )?;
+        Ok(())
+    }
+
+    // --- 账号浏览器环境配置（乐观版本控制） ---
+
+    pub fn get_account_environment(
+        &self,
+        account_id: &str,
+    ) -> Result<Option<crate::dto::EnvironmentConfigurationDto>, CoreError> {
+        self.conn
+            .query_row(
+                "SELECT account_id, mode, locale, timezone, version, updated_at
+                 FROM account_environments WHERE account_id = ?1",
+                [account_id],
+                |row| {
+                    Ok(crate::dto::EnvironmentConfigurationDto {
+                        account_id: row.get(0)?,
+                        mode: row.get(1)?,
+                        locale: row.get(2)?,
+                        timezone: row.get(3)?,
+                        version: row.get::<_, u32>(4)?,
+                        updated_at: row.get(5)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(CoreError::from)
+    }
+
+    pub fn update_account_environment(
+        &self,
+        account_id: &str,
+        locale: &str,
+        timezone: &str,
+        expected_version: u32,
+    ) -> Result<crate::dto::EnvironmentConfigurationDto, CoreError> {
+        let now = now_iso();
+        let current = self.get_account_environment(account_id)?;
+        let current_version = current.as_ref().map(|c| c.version).unwrap_or(0);
+        if current_version != expected_version {
+            return Err(CoreError::conflict(
+                "环境配置已被其它操作更新，请刷新后重试",
+            ));
+        }
+        let next_version = current_version + 1;
+        if current.is_some() {
+            let changed = self.conn.execute(
+                "UPDATE account_environments
+                 SET mode = 'fixed', locale = ?1, timezone = ?2, version = ?3, updated_at = ?4
+                 WHERE account_id = ?5 AND version = ?6",
+                params![
+                    locale,
+                    timezone,
+                    next_version,
+                    now,
+                    account_id,
+                    expected_version
+                ],
+            )?;
+            if changed == 0 {
+                return Err(CoreError::conflict(
+                    "环境配置已被其它操作更新，请刷新后重试",
+                ));
+            }
+        } else {
+            self.conn.execute(
+                "INSERT INTO account_environments(account_id, mode, locale, timezone, version, updated_at)
+                 VALUES (?1, 'fixed', ?2, ?3, ?4, ?5)",
+                params![account_id, locale, timezone, next_version, now],
+            )?;
+        }
+        self.get_account_environment(account_id)?
+            .ok_or_else(|| CoreError::internal("更新环境配置后未能读取记录"))
+    }
+
+    pub fn reset_account_environment(
+        &self,
+        account_id: &str,
+        expected_version: u32,
+    ) -> Result<crate::dto::EnvironmentConfigurationDto, CoreError> {
+        let now = now_iso();
+        let current = self.get_account_environment(account_id)?;
+        let current_version = current.as_ref().map(|c| c.version).unwrap_or(0);
+        if current_version != expected_version {
+            return Err(CoreError::conflict(
+                "环境配置已被其它操作更新，请刷新后重试",
+            ));
+        }
+        let next_version = current_version + 1;
+        if current.is_some() {
+            let changed = self.conn.execute(
+                "UPDATE account_environments
+                 SET mode = 'inherit', locale = NULL, timezone = NULL, version = ?1, updated_at = ?2
+                 WHERE account_id = ?3 AND version = ?4",
+                params![next_version, now, account_id, expected_version],
+            )?;
+            if changed == 0 {
+                return Err(CoreError::conflict(
+                    "环境配置已被其它操作更新，请刷新后重试",
+                ));
+            }
+        } else {
+            self.conn.execute(
+                "INSERT INTO account_environments(account_id, mode, locale, timezone, version, updated_at)
+                 VALUES (?1, 'inherit', NULL, NULL, ?2, ?3)",
+                params![account_id, next_version, now],
+            )?;
+        }
+        self.get_account_environment(account_id)?
+            .ok_or_else(|| CoreError::internal("重置环境配置后未能读取记录"))
+    }
+
+    // --- 临时窗口、回收站与主页预设 ---
+
+    pub fn list_temporary_windows(
+        &self,
+    ) -> Result<Vec<crate::browser::StoredTemporaryWindow>, CoreError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT config_json FROM temporary_windows ORDER BY rowid")?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut out = Vec::with_capacity(rows.len());
+        for raw in rows {
+            let parsed = serde_json::from_str(&raw)
+                .map_err(|e| CoreError::internal(format!("解析临时窗口配置失败：{e}")))?;
+            out.push(parsed);
+        }
+        Ok(out)
+    }
+
+    pub fn get_temporary_window(
+        &self,
+        id: &str,
+    ) -> Result<Option<crate::browser::StoredTemporaryWindow>, CoreError> {
+        let raw: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT config_json FROM temporary_windows WHERE id = ?1",
+                [id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match raw {
+            Some(s) => serde_json::from_str(&s)
+                .map(Some)
+                .map_err(|e| CoreError::internal(format!("解析临时窗口配置失败：{e}"))),
+            None => Ok(None),
+        }
+    }
+
+    pub fn save_temporary_window(
+        &self,
+        value: &crate::browser::StoredTemporaryWindow,
+    ) -> Result<(), CoreError> {
+        let json_str = serde_json::to_string(value)
+            .map_err(|e| CoreError::internal(format!("序列化临时窗口配置失败：{e}")))?;
+        self.conn.execute(
+            "INSERT INTO temporary_windows(id, proxy_id, config_json) VALUES (?1, ?2, ?3)
+             ON CONFLICT(id) DO UPDATE SET
+               proxy_id = excluded.proxy_id,
+               config_json = excluded.config_json",
+            params![value.id, value.proxy_id, json_str],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_temporary_window_trash(
+        &self,
+    ) -> Result<Vec<crate::browser::StoredTemporaryWindowTrash>, CoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, deleted_at, proxy_name_snapshot, config_json
+             FROM temporary_windows_trash
+             ORDER BY deleted_at DESC, rowid DESC",
+        )?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut out = Vec::with_capacity(rows.len());
+        for (id, deleted_at, proxy_name_snapshot, raw) in rows {
+            let config = serde_json::from_str(&raw)
+                .map_err(|e| CoreError::internal(format!("解析回收站临时窗口失败：{e}")))?;
+            out.push(crate::browser::StoredTemporaryWindowTrash {
+                id,
+                deleted_at,
+                proxy_name_snapshot,
+                config,
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn get_temporary_window_trash(
+        &self,
+        id: &str,
+    ) -> Result<Option<crate::browser::StoredTemporaryWindowTrash>, CoreError> {
+        let row: Option<(String, String, Option<String>, String)> = self
+            .conn
+            .query_row(
+                "SELECT id, deleted_at, proxy_name_snapshot, config_json
+                 FROM temporary_windows_trash WHERE id = ?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?;
+        let Some((id, deleted_at, proxy_name_snapshot, raw)) = row else {
+            return Ok(None);
+        };
+        let config = serde_json::from_str(&raw)
+            .map_err(|e| CoreError::internal(format!("解析回收站临时窗口失败：{e}")))?;
+        Ok(Some(crate::browser::StoredTemporaryWindowTrash {
+            id,
+            deleted_at,
+            proxy_name_snapshot,
+            config,
+        }))
+    }
+
+    pub fn move_temporary_window_to_trash(
+        &mut self,
+        id: &str,
+        deleted_at: &str,
+        proxy_name_snapshot: Option<&str>,
+        config: &crate::browser::StoredTemporaryWindow,
+    ) -> Result<(), CoreError> {
+        let json_str = serde_json::to_string(config)
+            .map_err(|e| CoreError::internal(format!("序列化临时窗口配置失败：{e}")))?;
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "INSERT INTO temporary_windows_trash(id, deleted_at, proxy_name_snapshot, config_json)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(id) DO UPDATE SET
+               deleted_at = excluded.deleted_at,
+               proxy_name_snapshot = excluded.proxy_name_snapshot,
+               config_json = excluded.config_json",
+            params![id, deleted_at, proxy_name_snapshot, json_str],
+        )?;
+        tx.execute("DELETE FROM temporary_windows WHERE id = ?1", [id])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn restore_temporary_window_from_trash(
+        &mut self,
+        id: &str,
+        value: &crate::browser::StoredTemporaryWindow,
+    ) -> Result<(), CoreError> {
+        let json_str = serde_json::to_string(value)
+            .map_err(|e| CoreError::internal(format!("序列化临时窗口配置失败：{e}")))?;
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "INSERT INTO temporary_windows(id, proxy_id, config_json) VALUES (?1, ?2, ?3)",
+            params![value.id, value.proxy_id, json_str],
+        )?;
+        tx.execute("DELETE FROM temporary_windows_trash WHERE id = ?1", [id])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn mark_temporary_window_trash_purging(&self, id: &str) -> Result<bool, CoreError> {
+        let Some(mut entry) = self.get_temporary_window_trash(id)? else {
+            return Ok(false);
+        };
+        if entry.config.purging == Some(true) {
+            return Ok(true);
+        }
+        entry.config.purging = Some(true);
+        let json_str = serde_json::to_string(&entry.config)
+            .map_err(|e| CoreError::internal(format!("序列化回收站配置失败：{e}")))?;
+        self.conn.execute(
+            "UPDATE temporary_windows_trash SET config_json = ?1 WHERE id = ?2",
+            params![json_str, id],
+        )?;
+        Ok(true)
+    }
+
+    pub fn remove_temporary_window_trash(&self, id: &str) -> Result<bool, CoreError> {
+        let changed = self
+            .conn
+            .execute("DELETE FROM temporary_windows_trash WHERE id = ?1", [id])?;
+        Ok(changed > 0)
+    }
+
+    pub fn list_homepage_presets(
+        &self,
+    ) -> Result<Vec<crate::dto::TemporaryWindowHomepagePresetDto>, CoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, label, url, created_at
+             FROM temporary_window_homepage_presets
+             ORDER BY sort_order ASC, created_at ASC, rowid ASC",
+        )?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok(crate::dto::TemporaryWindowHomepagePresetDto {
+                    id: row.get(0)?,
+                    label: row.get(1)?,
+                    url: row.get(2)?,
+                    created_at: row.get(3)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn add_homepage_preset(
+        &mut self,
+        id: &str,
+        label: &str,
+        url: &str,
+        created_at: &str,
+    ) -> Result<Vec<crate::dto::TemporaryWindowHomepagePresetDto>, CoreError> {
+        let tx = self.conn.transaction()?;
+        let max_order: i64 = tx.query_row(
+            "SELECT COALESCE(MAX(sort_order), -1) FROM temporary_window_homepage_presets",
+            [],
+            |r| r.get(0),
+        )?;
+        tx.execute(
+            "INSERT INTO temporary_window_homepage_presets(id, label, url, sort_order, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![id, label, url, max_order + 1, created_at],
+        )?;
+        tx.commit()?;
+        self.list_homepage_presets()
+    }
+
+    pub fn remove_homepage_preset(
+        &self,
+        id: &str,
+    ) -> Result<(bool, Vec<crate::dto::TemporaryWindowHomepagePresetDto>), CoreError> {
+        let changed = self.conn.execute(
+            "DELETE FROM temporary_window_homepage_presets WHERE id = ?1",
+            [id],
+        )?;
+        Ok((changed > 0, self.list_homepage_presets()?))
+    }
+
     pub fn read_scheduler_summary(&self) -> Result<CoreSchedulerStateDto, CoreError> {
         let settings = self.get_settings()?;
         let mut stmt = self.conn.prepare(
@@ -1907,6 +2465,36 @@ impl KeeperRepository {
 // -----------------------------------------------------------------------------
 // 行映射与工具函数
 // -----------------------------------------------------------------------------
+
+fn status_record_from_row(
+    row: &rusqlite::Row<'_>,
+) -> rusqlite::Result<crate::browser::AccountStatusRecord> {
+    let state: Option<String> = row.get(0)?;
+    Ok(crate::browser::AccountStatusRecord {
+        logged_in: state.as_deref() == Some("ok"),
+        state,
+        email: row.get(1)?,
+        detail: row.get(2)?,
+        checked_at: row.get(3)?,
+        last_check_state: row.get(4)?,
+        last_check_detail: row.get(5)?,
+        confirmed_state: row.get(6)?,
+        confirmed_at: row.get(7)?,
+        consecutive_unknowns: row.get::<_, Option<u32>>(8)?.unwrap_or(0),
+        unknown_since: row.get(9)?,
+        stale: row
+            .get::<_, Option<i64>>(10)?
+            .map(|v| v != 0)
+            .unwrap_or(true),
+        promo_eligibility: row.get(11)?,
+        promo_checked_at: row.get(12)?,
+        promo_stale: row
+            .get::<_, Option<i64>>(13)?
+            .map(|v| v != 0)
+            .unwrap_or(false),
+        promo_check_detail: row.get(14)?,
+    })
+}
 
 fn group_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<GroupDto> {
     Ok(GroupDto {

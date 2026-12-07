@@ -2,17 +2,24 @@
 //!
 //! 严禁在单进程模式下启动或连接旧 Node Agent，防止双进程并发写同一 SQLite 库。
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 
 use keeper_core::dto::{
-    AccountCredentialsInput, AccountPatch, AccountPlanQueryInput, AccountPromoQueryInput,
+    AccountCredentialsInput, AccountInspectInput, AccountPatch, AccountPlanQueryInput,
+    AccountPromoQueryInput, AccountRefreshStatusInput, AccountStatusResultDto,
     AccountTokensResultDto, AccountView, AddSubscriptionsInput, AppSettingsDto, AppSettingsPatch,
-    CoreBootstrapDto, CoreProxyStateDto, CreateAccountInput, CreateGroupInput, GroupDto,
-    GroupPatch, ImportCustomProxyInput, JsonValue, MailSettingsDto, MailSettingsPatch,
-    MailTestInput, OperationDto, RefreshSubscriptionsInput, RemoveAccountResult, RemoveGroupResult,
-    SetNodeDirectOutboundInput, UpdateSubscriptionInput,
+    BrowserRunCloseResultDto, BrowserRunListResultDto, ChromeProfileImportParamsInput,
+    ChromeProfileScanParamsInput, CoreBootstrapDto, CoreProxyStateDto, CreateAccountInput,
+    CreateGroupInput, EnvironmentResetInput, EnvironmentStateResultDto, EnvironmentUpdateInput,
+    GroupDto, GroupPatch, ImportCustomProxyInput, JsonValue, MailSettingsDto, MailSettingsPatch,
+    MailTestInput, OpenPageEntryDto, OperationDto, RefreshSubscriptionsInput, RemoveAccountResult,
+    RemoveGroupResult, SetNodeDirectOutboundInput, TemporaryWindowClearDataInput,
+    TemporaryWindowHomepagePresetAddInput, TemporaryWindowHomepagePresetDto,
+    TemporaryWindowRestoreInput, TemporaryWindowResultDto, TemporaryWindowSaveInput,
+    TemporaryWindowTrashItemDto, UpdateSubscriptionInput,
 };
 use keeper_core::error::{codes, ApiError};
 use keeper_core::mail::MailTestResultDto;
@@ -45,6 +52,8 @@ pub struct CoreState {
     core: RwLock<Option<Arc<KeeperCore>>>,
     startup_error: RwLock<Option<ApiError>>,
     event_seq: AtomicU64,
+    event_forwarder_instance: Mutex<Option<String>>,
+    exiting: AtomicBool,
 }
 
 impl CoreState {
@@ -66,7 +75,44 @@ impl CoreState {
             core: RwLock::new(None),
             startup_error: RwLock::new(None),
             event_seq: AtomicU64::new(0),
+            event_forwarder_instance: Mutex::new(None),
+            exiting: AtomicBool::new(false),
         }
+    }
+
+    /// 为当前 `KeeperCore` 实例启动唯一的核内事件转发协程，将 `BrowserRun`、打开网页采样与临时窗口状态推送至前端。
+    pub fn ensure_event_forwarder(self: &Arc<Self>, app: &AppHandle, core: &Arc<KeeperCore>) {
+        let instance_id = core.instance_id().to_string();
+        if let Ok(mut guard) = self.event_forwarder_instance.lock() {
+            if guard.as_deref() == Some(instance_id.as_str()) {
+                return;
+            }
+            *guard = Some(instance_id);
+        }
+        let mut rx = core.subscribe_events();
+        let app = app.clone();
+        let state = Arc::clone(self);
+        let core_ref = Arc::clone(core);
+        tauri::async_runtime::spawn(async move {
+            loop {
+                match rx.recv().await {
+                    Ok(evt) => {
+                        let is_tmp_run = evt.name == "browserRun.changed"
+                            && evt
+                                .payload
+                                .get("accountId")
+                                .and_then(|v| v.as_str())
+                                .is_some_and(|id| id.starts_with("tmp_"));
+                        state.emit_event(&app, &core_ref, evt.name, &evt.payload);
+                        if is_tmp_run {
+                            core_ref.temporary_windows().emit_changed();
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        });
     }
 
     pub fn current_core(&self) -> Option<Arc<KeeperCore>> {
@@ -223,6 +269,12 @@ impl CoreState {
             "payload": payload,
         });
         let _ = app.emit(events::AGENT_EVENT, envelope);
+    }
+
+    pub async fn shutdown_async(&self) {
+        if let Some(core) = self.core.write().ok().and_then(|mut guard| guard.take()) {
+            let _ = core.shutdown_async().await;
+        }
     }
 
     pub fn shutdown(&self) {
@@ -460,6 +512,7 @@ pub fn core_reset_key_and_secrets(
         ));
     }
     let core = state.reset_key_and_open()?;
+    state.ensure_event_forwarder(&app, &core);
     let conn = state.connected_snapshot(&core);
     state.emit_connection(&app, &conn);
     state.emit_bootstrap(&app)
@@ -569,6 +622,8 @@ where
             | "proxy-refresh"
             | "proxy-subscription-remove" => {
                 emit_proxy_reference_accounts(app, state, core, None);
+                core.temporary_windows().emit_changed();
+                core.temporary_windows().emit_trash_changed();
             }
             "proxy-custom-save"
             | "proxy-custom-rename"
@@ -576,6 +631,8 @@ where
             | "proxy-custom-remove"
             | "proxy-node-toggle" => {
                 emit_proxy_reference_accounts(app, state, core, op.resource_id.as_deref());
+                core.temporary_windows().emit_changed();
+                core.temporary_windows().emit_trash_changed();
             }
             _ => {}
         }
@@ -1335,6 +1392,801 @@ pub async fn core_accounts_check_promos(
 }
 
 // -----------------------------------------------------------------------------
+// P3a BrowserRun / 打开网页 / 状态与优惠巡检 / 浏览器环境 / 临时窗口与 Profile 导入
+// -----------------------------------------------------------------------------
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_async_operation<T, F, Fut>(
+    app: AppHandle,
+    state: Arc<CoreState>,
+    core: Arc<KeeperCore>,
+    kind: &str,
+    resource_id: Option<String>,
+    blocks_update: bool,
+    initial_message: Option<String>,
+    work: F,
+) -> OperationDto
+where
+    T: serde::Serialize + Send + 'static,
+    F: FnOnce(String) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = Result<T, keeper_core::error::CoreError>> + Send + 'static,
+{
+    let started_at = now_iso();
+    let initial = OperationDto {
+        id: uuid::Uuid::new_v4().to_string(),
+        kind: kind.into(),
+        resource_id,
+        state: "running".into(),
+        stage: Some("running".into()),
+        message: initial_message,
+        progress: Some(0.0),
+        blocks_update,
+        started_at: started_at.clone(),
+        updated_at: started_at,
+        finished_at: None,
+        result: None,
+        error: None,
+    };
+    let _ = core.save_operation(&initial);
+    state.emit_event(&app, &core, "operation.changed", &initial);
+
+    let mut bg_op = initial.clone();
+    let op_id = initial.id.clone();
+    tokio::spawn(async move {
+        let res = work(op_id).await;
+        let finished = now_iso();
+        match res {
+            Ok(value) => {
+                bg_op.state = "succeeded".into();
+                bg_op.stage = None;
+                bg_op.progress = Some(1.0);
+                bg_op.blocks_update = false;
+                bg_op.updated_at = finished.clone();
+                bg_op.finished_at = Some(finished);
+                bg_op.result = to_json_value(&value);
+            }
+            Err(err) => {
+                let api_err = ApiError::from(err);
+                bg_op.state = if api_err.code == codes::CANCELLED {
+                    "cancelled".into()
+                } else {
+                    "failed".into()
+                };
+                bg_op.stage = None;
+                bg_op.blocks_update = false;
+                bg_op.message = Some(api_err.message.clone());
+                bg_op.updated_at = finished.clone();
+                bg_op.finished_at = Some(finished);
+                bg_op.error = Some(api_err);
+            }
+        }
+        let _ = core.save_operation(&bg_op);
+        state.emit_event(&app, &core, "operation.changed", &bg_op);
+    });
+
+    initial
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn core_browser_runs_list(
+    state: State<'_, Arc<CoreState>>,
+) -> Result<BrowserRunListResultDto, ApiError> {
+    let core = state.require_core()?;
+    Ok(core.list_browser_runs())
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn core_browser_runs_close(
+    state: State<'_, Arc<CoreState>>,
+    browser_run_id: String,
+) -> Result<BrowserRunCloseResultDto, ApiError> {
+    let core = state.require_core()?;
+    Ok(core.close_browser_run(&browser_run_id).await)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn core_browser_list_open_pages(
+    state: State<'_, Arc<CoreState>>,
+) -> Result<BTreeMap<String, OpenPageEntryDto>, ApiError> {
+    let core = state.require_core()?;
+    Ok(core.list_open_pages())
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn core_browser_open_page(
+    app: AppHandle,
+    state: State<'_, Arc<CoreState>>,
+    account_id: String,
+    url: Option<String>,
+) -> Result<OperationDto, ApiError> {
+    let core = state.require_core()?;
+    state.ensure_event_forwarder(&app, &core);
+    let core_bg = Arc::clone(&core);
+    let aid_bg = account_id.clone();
+    Ok(spawn_async_operation(
+        app,
+        Arc::clone(&state),
+        core,
+        "open-page-start",
+        Some(account_id),
+        false,
+        Some("正在启动 Chrome 窗口".into()),
+        move |op_id| async move {
+            core_bg
+                .open_page(&aid_bg, url.as_deref(), Some(op_id))
+                .await
+        },
+    ))
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn core_browser_close_page(
+    state: State<'_, Arc<CoreState>>,
+    account_id: String,
+) -> Result<RemoveAccountResult, ApiError> {
+    let core = state.require_core()?;
+    let closed = core.close_page(&account_id).await.map_err(ApiError::from)?;
+    Ok(RemoveAccountResult { ok: closed })
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn core_accounts_get_status(
+    state: State<'_, Arc<CoreState>>,
+    id: String,
+) -> Result<AccountStatusResultDto, ApiError> {
+    let core = state.require_core()?;
+    core.get_account_status(&id).map_err(ApiError::from)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn core_accounts_refresh_status(
+    app: AppHandle,
+    state: State<'_, Arc<CoreState>>,
+    input: AccountRefreshStatusInput,
+) -> Result<OperationDto, ApiError> {
+    let core = state.require_core()?;
+    state.ensure_event_forwarder(&app, &core);
+    let core_bg = Arc::clone(&core);
+    let id = input.id.clone();
+    let proxy_id = input.proxy_id.clone();
+    let started_at = now_iso();
+    let initial = OperationDto {
+        id: uuid::Uuid::new_v4().to_string(),
+        kind: "account-status-refresh".into(),
+        resource_id: Some(input.id),
+        state: "running".into(),
+        stage: Some("running".into()),
+        message: Some("正在巡检账号登录状态".into()),
+        progress: Some(0.0),
+        blocks_update: true,
+        started_at: started_at.clone(),
+        updated_at: started_at,
+        finished_at: None,
+        result: None,
+        error: None,
+    };
+    let _ = core.save_operation(&initial);
+    state.emit_event(&app, &core, "operation.changed", &initial);
+
+    let bg_state = Arc::clone(&state);
+    let mut bg_op = initial.clone();
+    let op_id = initial.id.clone();
+    tokio::spawn(async move {
+        let res = core_bg
+            .refresh_account_status(&id, proxy_id.as_deref(), Some(op_id), None)
+            .await;
+        let finished = now_iso();
+        match res {
+            Ok(status) => {
+                if let Some(failure) =
+                    keeper_core::browser::inspection::status_refresh_failure(&status)
+                {
+                    bg_op.state = "failed".into();
+                    bg_op.stage = None;
+                    bg_op.blocks_update = false;
+                    bg_op.message = Some(failure);
+                } else {
+                    bg_op.state = "succeeded".into();
+                    bg_op.stage = None;
+                    bg_op.progress = Some(1.0);
+                    bg_op.blocks_update = false;
+                }
+                bg_op.updated_at = finished.clone();
+                bg_op.finished_at = Some(finished);
+                bg_op.result = to_json_value(&status);
+            }
+            Err(err) => {
+                let api_err = ApiError::from(err);
+                bg_op.state = if api_err.code == codes::CANCELLED {
+                    "cancelled".into()
+                } else {
+                    "failed".into()
+                };
+                bg_op.stage = None;
+                bg_op.blocks_update = false;
+                bg_op.message = Some(api_err.message.clone());
+                bg_op.updated_at = finished.clone();
+                bg_op.finished_at = Some(finished);
+                bg_op.error = Some(api_err);
+            }
+        }
+        let _ = core_bg.save_operation(&bg_op);
+        bg_state.emit_event(&app, &core_bg, "operation.changed", &bg_op);
+    });
+
+    Ok(initial)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn core_accounts_inspect(
+    app: AppHandle,
+    state: State<'_, Arc<CoreState>>,
+    input: AccountInspectInput,
+) -> Result<OperationDto, ApiError> {
+    let core = state.require_core()?;
+    state.ensure_event_forwarder(&app, &core);
+    let total_count = input.ids.len();
+    let resource_id = (total_count == 1).then(|| input.ids[0].clone());
+    let started_at = now_iso();
+    let initial = OperationDto {
+        id: uuid::Uuid::new_v4().to_string(),
+        kind: "account-inspection".into(),
+        resource_id: resource_id.clone(),
+        state: "running".into(),
+        stage: Some("checking".into()),
+        message: Some(format!("准备巡检 {total_count} 个账号")),
+        progress: Some(0.0),
+        blocks_update: true,
+        started_at: started_at.clone(),
+        updated_at: started_at,
+        finished_at: None,
+        result: None,
+        error: None,
+    };
+    let _ = core.save_operation(&initial);
+    state.emit_event(&app, &core, "operation.changed", &initial);
+
+    let bg_state = Arc::clone(&state);
+    let bg_core = Arc::clone(&core);
+    let mut bg_op = initial.clone();
+    tokio::spawn(async move {
+        let app_p = app.clone();
+        let state_p = Arc::clone(&bg_state);
+        let core_p = Arc::clone(&bg_core);
+        let op_id = bg_op.id.clone();
+        let op_res = resource_id.clone();
+        let op_started = bg_op.started_at.clone();
+
+        let res = bg_core
+            .inspect_accounts(
+                &input.ids,
+                input.proxy_id.as_deref(),
+                input.auto_relogin == Some(true),
+                Some(bg_op.id.clone()),
+                None,
+                move |done, total, succeeded, failed| {
+                    let tick = OperationDto {
+                        id: op_id.clone(),
+                        kind: "account-inspection".into(),
+                        resource_id: op_res.clone(),
+                        state: "running".into(),
+                        stage: Some("checking".into()),
+                        message: Some(format!(
+                            "已巡检 {done}/{total} 个账号，在线 {succeeded} 个，异常 {failed} 个"
+                        )),
+                        progress: Some(f64::from(done) / f64::from(total.max(1))),
+                        blocks_update: true,
+                        started_at: op_started.clone(),
+                        updated_at: now_iso(),
+                        finished_at: None,
+                        result: None,
+                        error: None,
+                    };
+                    state_p.emit_event(&app_p, &core_p, "operation.changed", &tick);
+                },
+            )
+            .await;
+
+        let finished = now_iso();
+        match res {
+            Ok(summary) => {
+                bg_op.state = "succeeded".into();
+                bg_op.stage = None;
+                bg_op.progress = Some(1.0);
+                bg_op.blocks_update = false;
+                bg_op.message = Some(format!(
+                    "已巡检 {}/{} 个账号，在线 {} 个，异常 {} 个",
+                    summary.total,
+                    summary.total,
+                    summary.succeeded,
+                    summary.failures.len()
+                ));
+                bg_op.updated_at = finished.clone();
+                bg_op.finished_at = Some(finished);
+                bg_op.result = to_json_value(&summary);
+            }
+            Err(err) => {
+                let api_err = ApiError::from(err);
+                bg_op.state = "failed".into();
+                bg_op.stage = None;
+                bg_op.blocks_update = false;
+                bg_op.message = Some(api_err.message.clone());
+                bg_op.updated_at = finished.clone();
+                bg_op.finished_at = Some(finished);
+                bg_op.error = Some(api_err);
+            }
+        }
+        let _ = bg_core.save_operation(&bg_op);
+        bg_state.emit_event(&app, &bg_core, "operation.changed", &bg_op);
+    });
+
+    Ok(initial)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn core_environments_get(
+    state: State<'_, Arc<CoreState>>,
+    account_id: String,
+) -> Result<EnvironmentStateResultDto, ApiError> {
+    let core = state.require_core()?;
+    core.get_account_environment(&account_id)
+        .map_err(ApiError::from)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn core_environments_update(
+    state: State<'_, Arc<CoreState>>,
+    input: EnvironmentUpdateInput,
+) -> Result<EnvironmentStateResultDto, ApiError> {
+    let core = state.require_core()?;
+    core.update_account_environment(&input)
+        .map_err(ApiError::from)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn core_environments_reset(
+    state: State<'_, Arc<CoreState>>,
+    input: EnvironmentResetInput,
+) -> Result<EnvironmentStateResultDto, ApiError> {
+    let core = state.require_core()?;
+    core.reset_account_environment(&input)
+        .map_err(ApiError::from)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn core_temporary_windows_list(
+    state: State<'_, Arc<CoreState>>,
+) -> Result<Vec<TemporaryWindowResultDto>, ApiError> {
+    let core = state.require_core()?;
+    core.temporary_windows().list().map_err(ApiError::from)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn core_temporary_windows_save(
+    app: AppHandle,
+    state: State<'_, Arc<CoreState>>,
+    input: TemporaryWindowSaveInput,
+) -> Result<TemporaryWindowResultDto, ApiError> {
+    let core = state.require_core()?;
+    state.ensure_event_forwarder(&app, &core);
+    let saved = core
+        .temporary_windows()
+        .save(&input)
+        .map_err(ApiError::from)?;
+    spawn_proxy_reconcile(app, Arc::clone(&state), core, None);
+    Ok(saved)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn core_temporary_windows_open(
+    app: AppHandle,
+    state: State<'_, Arc<CoreState>>,
+    id: String,
+) -> Result<OperationDto, ApiError> {
+    let core = state.require_core()?;
+    state.ensure_event_forwarder(&app, &core);
+    let core_bg = Arc::clone(&core);
+    let id_bg = id.clone();
+    Ok(spawn_async_operation(
+        app,
+        Arc::clone(&state),
+        core,
+        "temporary-window-open",
+        Some(id),
+        false,
+        Some("正在启动临时窗口".into()),
+        move |op_id| async move {
+            let ok = core_bg
+                .temporary_windows()
+                .open(&id_bg, Some(op_id))
+                .await?;
+            Ok(RemoveAccountResult { ok })
+        },
+    ))
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn core_temporary_windows_close(
+    app: AppHandle,
+    state: State<'_, Arc<CoreState>>,
+    id: String,
+) -> Result<OperationDto, ApiError> {
+    let core = state.require_core()?;
+    state.ensure_event_forwarder(&app, &core);
+    let core_bg = Arc::clone(&core);
+    let id_bg = id.clone();
+    Ok(spawn_async_operation(
+        app,
+        Arc::clone(&state),
+        core,
+        "temporary-window-close",
+        Some(id),
+        false,
+        Some("正在关闭临时窗口".into()),
+        move |_| async move {
+            let ok = core_bg.temporary_windows().close(&id_bg).await?;
+            Ok(RemoveAccountResult { ok })
+        },
+    ))
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn core_temporary_windows_remove(
+    app: AppHandle,
+    state: State<'_, Arc<CoreState>>,
+    id: String,
+) -> Result<OperationDto, ApiError> {
+    let core = state.require_core()?;
+    state.ensure_event_forwarder(&app, &core);
+    let core_bg = Arc::clone(&core);
+    let id_bg = id.clone();
+    let app_reconcile = app.clone();
+    let state_reconcile = Arc::clone(&state);
+    Ok(spawn_async_operation(
+        app,
+        Arc::clone(&state),
+        core,
+        "temporary-window-remove",
+        Some(id),
+        true,
+        Some("正在移入回收站".into()),
+        move |_| async move {
+            let ok = core_bg.temporary_windows().remove(&id_bg).await?;
+            spawn_proxy_reconcile(app_reconcile, state_reconcile, Arc::clone(&core_bg), None);
+            Ok(RemoveAccountResult { ok })
+        },
+    ))
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn core_temporary_windows_detect_region(
+    app: AppHandle,
+    state: State<'_, Arc<CoreState>>,
+    id: String,
+) -> Result<OperationDto, ApiError> {
+    let core = state.require_core()?;
+    state.ensure_event_forwarder(&app, &core);
+    let core_bg = Arc::clone(&core);
+    let id_bg = id.clone();
+    Ok(spawn_async_operation(
+        app,
+        Arc::clone(&state),
+        core,
+        "temporary-window-detectRegion",
+        Some(id),
+        false,
+        Some("正在探测出口地区与时区".into()),
+        move |_| async move { core_bg.temporary_windows().detect_region(&id_bg).await },
+    ))
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn core_temporary_windows_clear_data(
+    app: AppHandle,
+    state: State<'_, Arc<CoreState>>,
+    input: TemporaryWindowClearDataInput,
+) -> Result<OperationDto, ApiError> {
+    let core = state.require_core()?;
+    state.ensure_event_forwarder(&app, &core);
+    let core_bg = Arc::clone(&core);
+    let id_bg = input.id.clone();
+    let clear_linked = input.clear_linked_accounts == Some(true);
+    Ok(spawn_async_operation(
+        app,
+        Arc::clone(&state),
+        core,
+        "temporary-window-clearData",
+        Some(input.id),
+        true,
+        Some("正在清空临时窗口数据".into()),
+        move |_| async move {
+            let ok = core_bg
+                .temporary_windows()
+                .clear_data(&id_bg, clear_linked)
+                .await?;
+            Ok(RemoveAccountResult { ok })
+        },
+    ))
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn core_temporary_windows_scan_chrome_profiles(
+    app: AppHandle,
+    state: State<'_, Arc<CoreState>>,
+    input: ChromeProfileScanParamsInput,
+) -> Result<OperationDto, ApiError> {
+    let core = state.require_core()?;
+    state.ensure_event_forwarder(&app, &core);
+    let core_bg = Arc::clone(&core);
+    Ok(spawn_async_operation(
+        app,
+        Arc::clone(&state),
+        core,
+        "temporary-window-scanChromeProfiles",
+        None,
+        false,
+        Some("正在扫描本机 Chrome Profile".into()),
+        move |_| async move {
+            core_bg
+                .temporary_windows()
+                .scan_chrome_profiles(input.user_data_dir)
+                .await
+        },
+    ))
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn core_temporary_windows_import_chrome_profiles(
+    app: AppHandle,
+    state: State<'_, Arc<CoreState>>,
+    input: ChromeProfileImportParamsInput,
+) -> Result<OperationDto, ApiError> {
+    let core = state.require_core()?;
+    state.ensure_event_forwarder(&app, &core);
+    let started_at = now_iso();
+    let initial = OperationDto {
+        id: uuid::Uuid::new_v4().to_string(),
+        kind: "temporary-window-importChromeProfiles".into(),
+        resource_id: None,
+        state: "running".into(),
+        stage: Some("importing".into()),
+        message: Some("正在准备导入 Chrome Profile".into()),
+        progress: Some(0.0),
+        blocks_update: true,
+        started_at: started_at.clone(),
+        updated_at: started_at,
+        finished_at: None,
+        result: None,
+        error: None,
+    };
+    let _ = core.save_operation(&initial);
+    state.emit_event(&app, &core, "operation.changed", &initial);
+
+    let bg_state = Arc::clone(&state);
+    let bg_core = Arc::clone(&core);
+    let mut bg_op = initial.clone();
+    tokio::spawn(async move {
+        let app_p = app.clone();
+        let state_p = Arc::clone(&bg_state);
+        let core_p = Arc::clone(&bg_core);
+        let op_id = bg_op.id.clone();
+        let op_started = bg_op.started_at.clone();
+
+        let res = bg_core
+            .temporary_windows()
+            .import_chrome_profiles(input, bg_op.id.clone(), move |stage, msg, progress| {
+                let tick = OperationDto {
+                    id: op_id.clone(),
+                    kind: "temporary-window-importChromeProfiles".into(),
+                    resource_id: None,
+                    state: "running".into(),
+                    stage: Some(stage.to_string()),
+                    message: Some(msg),
+                    progress: Some(progress),
+                    blocks_update: true,
+                    started_at: op_started.clone(),
+                    updated_at: now_iso(),
+                    finished_at: None,
+                    result: None,
+                    error: None,
+                };
+                state_p.emit_event(&app_p, &core_p, "operation.changed", &tick);
+            })
+            .await;
+
+        let finished = now_iso();
+        match res {
+            Ok(summary) => {
+                bg_op.state = "succeeded".into();
+                bg_op.stage = None;
+                bg_op.progress = Some(1.0);
+                bg_op.blocks_update = false;
+                bg_op.message = Some(if summary.failed_count > 0 {
+                    format!(
+                        "已完成导入：成功 {} 个，失败 {} 个",
+                        summary.succeeded_count, summary.failed_count
+                    )
+                } else {
+                    format!("成功导入 {} 个 Chrome Profile", summary.succeeded_count)
+                });
+                bg_op.updated_at = finished.clone();
+                bg_op.finished_at = Some(finished);
+                bg_op.result = to_json_value(&summary);
+                spawn_proxy_reconcile(
+                    app.clone(),
+                    Arc::clone(&bg_state),
+                    Arc::clone(&bg_core),
+                    None,
+                );
+            }
+            Err(err) => {
+                let api_err = ApiError::from(err);
+                bg_op.state = "failed".into();
+                bg_op.stage = None;
+                bg_op.blocks_update = false;
+                bg_op.message = Some(api_err.message.clone());
+                bg_op.updated_at = finished.clone();
+                bg_op.finished_at = Some(finished);
+                bg_op.error = Some(api_err);
+            }
+        }
+        let _ = bg_core.save_operation(&bg_op);
+        bg_state.emit_event(&app, &bg_core, "operation.changed", &bg_op);
+    });
+
+    Ok(initial)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn core_temporary_windows_list_trash(
+    state: State<'_, Arc<CoreState>>,
+) -> Result<Vec<TemporaryWindowTrashItemDto>, ApiError> {
+    let core = state.require_core()?;
+    core.temporary_windows()
+        .list_trash()
+        .map_err(ApiError::from)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn core_temporary_windows_restore(
+    app: AppHandle,
+    state: State<'_, Arc<CoreState>>,
+    input: TemporaryWindowRestoreInput,
+) -> Result<OperationDto, ApiError> {
+    let core = state.require_core()?;
+    state.ensure_event_forwarder(&app, &core);
+    let core_bg = Arc::clone(&core);
+    let id_bg = input.id.clone();
+    let app_reconcile = app.clone();
+    let state_reconcile = Arc::clone(&state);
+    Ok(spawn_async_operation(
+        app,
+        Arc::clone(&state),
+        core,
+        "temporary-window-restore",
+        Some(input.id),
+        true,
+        Some("正在恢复临时窗口".into()),
+        move |_| async move {
+            let restored = core_bg
+                .temporary_windows()
+                .restore(&id_bg, input.proxy_id.as_deref())
+                .await?;
+            spawn_proxy_reconcile(app_reconcile, state_reconcile, Arc::clone(&core_bg), None);
+            Ok(restored)
+        },
+    ))
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn core_temporary_windows_purge_trash(
+    app: AppHandle,
+    state: State<'_, Arc<CoreState>>,
+    id: String,
+) -> Result<OperationDto, ApiError> {
+    let core = state.require_core()?;
+    state.ensure_event_forwarder(&app, &core);
+    let core_bg = Arc::clone(&core);
+    let id_bg = id.clone();
+    Ok(spawn_async_operation(
+        app,
+        Arc::clone(&state),
+        core,
+        "temporary-window-purgeTrash",
+        Some(id),
+        true,
+        Some("正在彻底删除临时窗口".into()),
+        move |_| async move {
+            let ok = core_bg.temporary_windows().purge_trash(&id_bg).await?;
+            Ok(RemoveAccountResult { ok })
+        },
+    ))
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn core_temporary_windows_empty_trash(
+    app: AppHandle,
+    state: State<'_, Arc<CoreState>>,
+) -> Result<OperationDto, ApiError> {
+    let core = state.require_core()?;
+    state.ensure_event_forwarder(&app, &core);
+    let core_bg = Arc::clone(&core);
+    Ok(spawn_async_operation(
+        app,
+        Arc::clone(&state),
+        core,
+        "temporary-window-emptyTrash",
+        None,
+        true,
+        Some("正在清空临时窗口回收站".into()),
+        move |_| async move { core_bg.temporary_windows().empty_trash().await },
+    ))
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn core_temporary_windows_list_homepage_presets(
+    state: State<'_, Arc<CoreState>>,
+) -> Result<Vec<TemporaryWindowHomepagePresetDto>, ApiError> {
+    let core = state.require_core()?;
+    core.temporary_windows()
+        .list_homepage_presets()
+        .map_err(ApiError::from)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn core_temporary_windows_add_homepage_preset(
+    app: AppHandle,
+    state: State<'_, Arc<CoreState>>,
+    input: TemporaryWindowHomepagePresetAddInput,
+) -> Result<Vec<TemporaryWindowHomepagePresetDto>, ApiError> {
+    let core = state.require_core()?;
+    state.ensure_event_forwarder(&app, &core);
+    core.temporary_windows()
+        .add_homepage_preset(input.label.as_deref(), &input.url)
+        .map_err(ApiError::from)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn core_temporary_windows_remove_homepage_preset(
+    app: AppHandle,
+    state: State<'_, Arc<CoreState>>,
+    id: String,
+) -> Result<Vec<TemporaryWindowHomepagePresetDto>, ApiError> {
+    let core = state.require_core()?;
+    state.ensure_event_forwarder(&app, &core);
+    core.temporary_windows()
+        .remove_homepage_preset(&id)
+        .map_err(ApiError::from)
+}
+
+// -----------------------------------------------------------------------------
 // 壳层命令（统一纳入 tauri-specta 导出与调用分发）
 // -----------------------------------------------------------------------------
 
@@ -1382,6 +2234,7 @@ pub async fn connect_agent(
 
     match state.try_open_core() {
         Ok(core) => {
+            state.ensure_event_forwarder(&app, &core);
             let snapshot = state.connected_snapshot(&core);
             state.emit_connection(&app, &snapshot);
             state.emit_bootstrap(&app)?;
@@ -1442,7 +2295,13 @@ pub async fn exit_all(
     state: State<'_, Arc<CoreState>>,
     force: Option<bool>,
 ) -> Result<(), ApiError> {
+    // 幂等：普通退出仅允许首次调用负责排空并退出，避免重复点击跳过正在进行的排空清理。
+    if state.exiting.swap(true, Ordering::AcqRel) && force != Some(true) {
+        return Ok(());
+    }
     if force != Some(true) {
+        state.shutdown_async().await;
+    } else {
         state.shutdown();
     }
     app.exit(0);
@@ -1586,7 +2445,7 @@ pub async fn agent_call(
     let _ = (params, command_id);
     Err(ApiError::new(
         codes::NOT_IMPLEMENTED,
-        format!("方法 {method} 将在后续单进程阶段（P3~P4）迁移，当前阶段已启用账号、分组、设置、网络代理、接码邮箱与套餐/优惠查询单进程链路"),
+        format!("方法 {method} 将在后续单进程阶段（P3b~P4）迁移，当前阶段已启用账号、分组、设置、网络代理、接码邮箱、查套餐/优惠、打开网页、临时窗口、状态巡检与 BrowserRun 单进程链路"),
         false,
     ))
 }
@@ -1639,6 +2498,33 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
             core_accounts_read_access_tokens,
             core_accounts_check_plans,
             core_accounts_check_promos,
+            core_browser_runs_list,
+            core_browser_runs_close,
+            core_browser_list_open_pages,
+            core_browser_open_page,
+            core_browser_close_page,
+            core_accounts_get_status,
+            core_accounts_refresh_status,
+            core_accounts_inspect,
+            core_environments_get,
+            core_environments_update,
+            core_environments_reset,
+            core_temporary_windows_list,
+            core_temporary_windows_save,
+            core_temporary_windows_open,
+            core_temporary_windows_close,
+            core_temporary_windows_remove,
+            core_temporary_windows_detect_region,
+            core_temporary_windows_clear_data,
+            core_temporary_windows_scan_chrome_profiles,
+            core_temporary_windows_import_chrome_profiles,
+            core_temporary_windows_list_trash,
+            core_temporary_windows_restore,
+            core_temporary_windows_purge_trash,
+            core_temporary_windows_empty_trash,
+            core_temporary_windows_list_homepage_presets,
+            core_temporary_windows_add_homepage_preset,
+            core_temporary_windows_remove_homepage_preset,
             get_startup_info,
             connect_agent,
             refresh_bootstrap,

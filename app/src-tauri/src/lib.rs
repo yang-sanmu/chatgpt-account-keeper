@@ -85,7 +85,9 @@ pub fn run() {
             // 已有数据库时启动期立即按 fail-closed 规则校验 ipc.key 并打开核心；
             // 若坏钥/缺钥则停写并保留 startup_error 给前端恢复界面，绝不静默重建。
             if core_state.paths.data_directory_initialized() {
-                let _ = core_state.try_open_core();
+                if let Ok(core) = core_state.try_open_core() {
+                    core_state.ensure_event_forwarder(&handle, &core);
+                }
             }
 
             app.manage(Arc::clone(&core_state));

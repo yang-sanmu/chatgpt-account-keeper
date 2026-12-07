@@ -48,6 +48,33 @@ export const commands = {
 	coreAccountsReadAccessTokens: (ids: string[], options?: InvokeOptions) => __TAURI_INVOKE<AccountTokensResultDto>("core_accounts_read_access_tokens", { ids }, options),
 	coreAccountsCheckPlans: (input: AccountPlanQueryInput, options?: InvokeOptions) => __TAURI_INVOKE<OperationDto>("core_accounts_check_plans", { input }, options),
 	coreAccountsCheckPromos: (input: AccountPromoQueryInput, options?: InvokeOptions) => __TAURI_INVOKE<OperationDto>("core_accounts_check_promos", { input }, options),
+	coreBrowserRunsList: (options?: InvokeOptions) => __TAURI_INVOKE<BrowserRunListResultDto>("core_browser_runs_list", undefined, options),
+	coreBrowserRunsClose: (browserRunId: string, options?: InvokeOptions) => __TAURI_INVOKE<BrowserRunCloseResultDto>("core_browser_runs_close", { browserRunId }, options),
+	coreBrowserListOpenPages: (options?: InvokeOptions) => __TAURI_INVOKE<{ [key in string]: OpenPageEntryDto }>("core_browser_list_open_pages", undefined, options),
+	coreBrowserOpenPage: (accountId: string, url: string | null, options?: InvokeOptions) => __TAURI_INVOKE<OperationDto>("core_browser_open_page", { accountId, url }, options),
+	coreBrowserClosePage: (accountId: string, options?: InvokeOptions) => __TAURI_INVOKE<RemoveAccountResult>("core_browser_close_page", { accountId }, options),
+	coreAccountsGetStatus: (id: string, options?: InvokeOptions) => __TAURI_INVOKE<AccountStatusResultDto>("core_accounts_get_status", { id }, options),
+	coreAccountsRefreshStatus: (input: AccountRefreshStatusInput, options?: InvokeOptions) => __TAURI_INVOKE<OperationDto>("core_accounts_refresh_status", { input }, options),
+	coreAccountsInspect: (input: AccountInspectInput, options?: InvokeOptions) => __TAURI_INVOKE<OperationDto>("core_accounts_inspect", { input }, options),
+	coreEnvironmentsGet: (accountId: string, options?: InvokeOptions) => __TAURI_INVOKE<EnvironmentStateResultDto>("core_environments_get", { accountId }, options),
+	coreEnvironmentsUpdate: (input: EnvironmentUpdateInput, options?: InvokeOptions) => __TAURI_INVOKE<EnvironmentStateResultDto>("core_environments_update", { input }, options),
+	coreEnvironmentsReset: (input: EnvironmentResetInput, options?: InvokeOptions) => __TAURI_INVOKE<EnvironmentStateResultDto>("core_environments_reset", { input }, options),
+	coreTemporaryWindowsList: (options?: InvokeOptions) => __TAURI_INVOKE<TemporaryWindowResultDto[]>("core_temporary_windows_list", undefined, options),
+	coreTemporaryWindowsSave: (input: TemporaryWindowSaveInput, options?: InvokeOptions) => __TAURI_INVOKE<TemporaryWindowResultDto>("core_temporary_windows_save", { input }, options),
+	coreTemporaryWindowsOpen: (id: string, options?: InvokeOptions) => __TAURI_INVOKE<OperationDto>("core_temporary_windows_open", { id }, options),
+	coreTemporaryWindowsClose: (id: string, options?: InvokeOptions) => __TAURI_INVOKE<OperationDto>("core_temporary_windows_close", { id }, options),
+	coreTemporaryWindowsRemove: (id: string, options?: InvokeOptions) => __TAURI_INVOKE<OperationDto>("core_temporary_windows_remove", { id }, options),
+	coreTemporaryWindowsDetectRegion: (id: string, options?: InvokeOptions) => __TAURI_INVOKE<OperationDto>("core_temporary_windows_detect_region", { id }, options),
+	coreTemporaryWindowsClearData: (input: TemporaryWindowClearDataInput, options?: InvokeOptions) => __TAURI_INVOKE<OperationDto>("core_temporary_windows_clear_data", { input }, options),
+	coreTemporaryWindowsScanChromeProfiles: (input: ChromeProfileScanParamsInput, options?: InvokeOptions) => __TAURI_INVOKE<OperationDto>("core_temporary_windows_scan_chrome_profiles", { input }, options),
+	coreTemporaryWindowsImportChromeProfiles: (input: ChromeProfileImportParamsInput, options?: InvokeOptions) => __TAURI_INVOKE<OperationDto>("core_temporary_windows_import_chrome_profiles", { input }, options),
+	coreTemporaryWindowsListTrash: (options?: InvokeOptions) => __TAURI_INVOKE<TemporaryWindowTrashItemDto[]>("core_temporary_windows_list_trash", undefined, options),
+	coreTemporaryWindowsRestore: (input: TemporaryWindowRestoreInput, options?: InvokeOptions) => __TAURI_INVOKE<OperationDto>("core_temporary_windows_restore", { input }, options),
+	coreTemporaryWindowsPurgeTrash: (id: string, options?: InvokeOptions) => __TAURI_INVOKE<OperationDto>("core_temporary_windows_purge_trash", { id }, options),
+	coreTemporaryWindowsEmptyTrash: (options?: InvokeOptions) => __TAURI_INVOKE<OperationDto>("core_temporary_windows_empty_trash", undefined, options),
+	coreTemporaryWindowsListHomepagePresets: (options?: InvokeOptions) => __TAURI_INVOKE<TemporaryWindowHomepagePresetDto[]>("core_temporary_windows_list_homepage_presets", undefined, options),
+	coreTemporaryWindowsAddHomepagePreset: (input: TemporaryWindowHomepagePresetAddInput, options?: InvokeOptions) => __TAURI_INVOKE<TemporaryWindowHomepagePresetDto[]>("core_temporary_windows_add_homepage_preset", { input }, options),
+	coreTemporaryWindowsRemoveHomepagePreset: (id: string, options?: InvokeOptions) => __TAURI_INVOKE<TemporaryWindowHomepagePresetDto[]>("core_temporary_windows_remove_homepage_preset", { id }, options),
 	getStartupInfo: (options?: InvokeOptions) => __TAURI_INVOKE<StartupInfo>("get_startup_info", undefined, options),
 	connectAgent: (start: boolean, options?: InvokeOptions) => __TAURI_INVOKE<ConnectionSnapshot>("connect_agent", { start }, options),
 	refreshBootstrap: (options?: InvokeOptions) => __TAURI_INVOKE<null>("refresh_bootstrap", undefined, options),
@@ -73,6 +100,12 @@ export type AccountCredentialsInput = {
 	totpSecret?: string | null,
 };
 
+export type AccountInspectInput = {
+	ids: string[],
+	proxyId?: string | null,
+	autoRelogin?: boolean | null,
+};
+
 export type AccountPatch = {
 	note?: string | null,
 	groupId?: string | null,
@@ -91,6 +124,40 @@ export type AccountPlanQueryInput = {
 export type AccountPromoQueryInput = {
 	ids: string[],
 	proxyId: string,
+};
+
+export type AccountRefreshStatusInput = {
+	id: string,
+	proxyId?: string | null,
+};
+
+export type AccountStatusResultDto = {
+	id: string,
+	state: string | null,
+	loggedIn: boolean,
+	email: string | null,
+	detail: string | null,
+	checkedAt: string | null,
+	stale: boolean,
+	lastCheckState: string | null,
+	lastCheckDetail: string | null,
+	confirmedState: string | null,
+	confirmedAt: string | null,
+	consecutiveUnknowns: number,
+	unknownSince: string | null,
+	promoEligibility: string | null,
+	promoCheckedAt: string | null,
+	promoStale: boolean,
+	promoCheckDetail: string | null,
+	planType?: string | null,
+	planCheckedAt?: string | null,
+	planCheckDetail?: string | null,
+	hasAccessToken?: boolean | null,
+	accessTokenExpiresAt?: string | null,
+	tokenStatus?: string | null,
+	skipped: boolean,
+	skipKind: string | null,
+	skipReason: string | null,
 };
 
 export type AccountTokensResultDto = {
@@ -190,6 +257,60 @@ export type AppSettingsPatch = {
 
 export type AppTheme = "dark" | "light" | "system";
 
+export type BrowserRunCloseResultDto = {
+	ok: boolean,
+	run: BrowserRunDto | null,
+};
+
+export type BrowserRunDto = {
+	browserRunId: string,
+	accountId: string,
+	operationId: string | null,
+	purpose: string,
+	effectiveSource: string | null,
+	profilePath: string | null,
+	rootPid: number | null,
+	rootStartTime: number | null,
+	debugEndpointFingerprint: string | null,
+	launcherRunToken: string | null,
+	brokerGenerationId: string | null,
+	startedAt: string,
+	state: string,
+	closeReason: string | null,
+	closeError: string | null,
+};
+
+export type BrowserRunListResultDto = {
+	active: BrowserRunDto[],
+	recent: BrowserRunDto[],
+	chromeOccupancy: number,
+	quarantined: QuarantinedAccountDto[],
+};
+
+export type ChromeProfileImportItemInput = {
+	directory: string,
+	name: string,
+	note?: string | null,
+	homepage?: string | null,
+	proxyId: string,
+	timezoneMode?: string | null,
+	localeMode?: string | null,
+	timezone?: string | null,
+	locale?: string | null,
+	linkedAccounts?: TemporaryWindowSiteAccountsDto[] | null,
+};
+
+export type ChromeProfileImportParamsInput = {
+	userDataDir?: string | null,
+	skipCache?: boolean | null,
+	clearSessions?: boolean | null,
+	items: ChromeProfileImportItemInput[],
+};
+
+export type ChromeProfileScanParamsInput = {
+	userDataDir?: string | null,
+};
+
 export type CloseBehavior = "ask" | "minimizeToTray" | "exitAll";
 
 export type ConnectionSnapshot = {
@@ -206,7 +327,10 @@ export type CoreBootstrapDto = {
 	revision: number,
 	accounts: AccountView[],
 	statuses: { [key in string]: JsonValue },
-	openPages: { [key in string]: JsonValue },
+	openPages: { [key in string]: OpenPageEntryDto },
+	temporaryWindows: TemporaryWindowResultDto[],
+	temporaryWindowsTrash: TemporaryWindowTrashItemDto[],
+	temporaryWindowHomepagePresets: TemporaryWindowHomepagePresetDto[],
 	groups: GroupDto[],
 	proxies: CoreProxyStateDto,
 	conversations: { [key in string]: JsonValue },
@@ -307,6 +431,45 @@ export type DesktopSettings = {
 	 *  旧项目根目录要写在这里（配置目录，不随数据目录切换）。
 	 */
 	pendingLegacyImportRoot?: string | null,
+};
+
+export type EnvironmentConfigurationDto = {
+	accountId: string,
+	mode: string,
+	locale: string | null,
+	timezone: string | null,
+	version: number,
+	updatedAt: string | null,
+};
+
+export type EnvironmentResetInput = {
+	accountId: string,
+	expectedVersion: number,
+};
+
+export type EnvironmentSnapshotDto = {
+	mode: string,
+	version: number,
+	groupId: string | null,
+	locale: string,
+	timezoneId: string | null,
+	localeSource: string,
+	timezoneSource: string,
+};
+
+export type EnvironmentStateResultDto = {
+	configuration: EnvironmentConfigurationDto,
+	next: EnvironmentSnapshotDto,
+	running: EnvironmentSnapshotDto[],
+	pending: boolean,
+	probePending: boolean,
+};
+
+export type EnvironmentUpdateInput = {
+	accountId: string,
+	expectedVersion: number,
+	locale: string,
+	timezone: string,
 };
 
 export type GroupDto = {
@@ -439,6 +602,11 @@ export type NetworkInterfaceDto = {
 
 export type NetworkMode = "direct" | "system" | "relay";
 
+export type OpenPageEntryDto = {
+	url: string,
+	openedAt: string,
+};
+
 /**  持久化任务记录（`operations` 表）。 */
 export type OperationDto = {
 	id: string,
@@ -499,6 +667,11 @@ export type ProxySubscriptionItemDto = {
 	error: string | null,
 	count: number,
 	missingCount: number,
+};
+
+export type QuarantinedAccountDto = {
+	accountId: string,
+	reason: string,
 };
 
 export type RefreshSubscriptionsInput = {
@@ -572,6 +745,93 @@ export type SystemProxyInfo = {
 	/**  `"manual" | "windows" | "environment" | "pac" | "unavailable" | "none"` */
 	source: string,
 	detail: string,
+};
+
+export type TemporaryWindowClearDataInput = {
+	id: string,
+	clearLinkedAccounts?: boolean | null,
+};
+
+export type TemporaryWindowHomepagePresetAddInput = {
+	label?: string | null,
+	url: string,
+};
+
+export type TemporaryWindowHomepagePresetDto = {
+	id: string,
+	label: string,
+	url: string,
+	createdAt: string,
+};
+
+export type TemporaryWindowRestoreInput = {
+	id: string,
+	proxyId?: string | null,
+};
+
+export type TemporaryWindowResultDto = {
+	id: string,
+	name: string,
+	note: string,
+	homepage: string,
+	browserEngine?: string | null,
+	proxyId: string,
+	timezoneMode?: string | null,
+	localeMode?: string | null,
+	linkedAccounts?: TemporaryWindowSiteAccountsDto[] | null,
+	pendingProxyExtensionCheck?: boolean | null,
+	createdAt: string,
+	updatedAt: string,
+	timezone: string | null,
+	locale: string | null,
+	exitIp: string | null,
+	detectedAt: string | null,
+	proxyName: string | null,
+	proxyUnavailable: boolean,
+	state: string,
+	openedAt: string | null,
+};
+
+export type TemporaryWindowSaveInput = {
+	id?: string | null,
+	name: string,
+	note?: string | null,
+	homepage?: string | null,
+	browserEngine?: string | null,
+	proxyId: string,
+	timezoneMode?: string | null,
+	localeMode?: string | null,
+	timezone?: string | null,
+	locale?: string | null,
+	linkedAccounts?: TemporaryWindowSiteAccountsDto[] | null,
+};
+
+export type TemporaryWindowSiteAccountsDto = {
+	site: string,
+	accounts: string[],
+};
+
+export type TemporaryWindowTrashItemDto = {
+	id: string,
+	name: string,
+	note: string,
+	homepage: string,
+	browserEngine?: string | null,
+	proxyId: string,
+	timezoneMode: string,
+	localeMode: string,
+	linkedAccounts: TemporaryWindowSiteAccountsDto[],
+	pendingProxyExtensionCheck: boolean,
+	createdAt: string,
+	updatedAt: string,
+	deletedAt: string,
+	timezone: string | null,
+	locale: string | null,
+	exitIp: string | null,
+	detectedAt: string | null,
+	proxyName: string | null,
+	proxyExists: boolean,
+	proxyUnavailable: boolean,
 };
 
 export type TestAllNodesInput = {

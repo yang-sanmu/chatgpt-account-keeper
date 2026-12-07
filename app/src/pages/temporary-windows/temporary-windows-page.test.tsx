@@ -44,7 +44,7 @@ it("creates a named window with a node selected directly, then starts automatic 
     localeMode: "auto",
   }));
   await waitFor(() => expect(tauri.methodSequence()).toContain("temporaryWindows.detectRegion"));
-  expect(tauri.calls.find(call => call.args?.method === "temporaryWindows.save")?.args?.commandId).toBeDefined();
+  expect(tauri.calls.find(call => call.command === "core_temporary_windows_save")).toBeDefined();
 });
 
 it("creates a fixed timezone/locale window without running exit detection and disables probe action", async () => {
@@ -186,7 +186,7 @@ it("cleans only the selected window after explicit checkbox confirmation, keepin
   await user.click(screen.getByRole("checkbox", { name: /我确认永久清理/ }));
   expect(screen.getByRole("button", { name: "确认清理" })).toBeEnabled();
   await user.click(screen.getByRole("button", { name: "确认清理" }));
-  await waitFor(() => expect(tauri.calls.find(call => call.args?.method === "temporaryWindows.clearData")?.args?.params).toEqual({ id: "tmp_a" }));
+  await waitFor(() => expect(tauri.calls.find(call => call.command === "core_temporary_windows_clear_data")?.args?.input).toEqual({ id: "tmp_a" }));
   expect(screen.getByRole("heading", { name: "日本窗口" })).toBeInTheDocument();
   expect(tauri.methodSequence()).not.toContain("temporaryWindows.remove");
 });
@@ -340,7 +340,7 @@ it("supports optional clearing of linked accounts without letting another window
   await user.click(screen.getByRole("checkbox", { name: /我确认永久清理/ }));
   await user.click(screen.getByRole("button", { name: "确认清理" }));
   await waitFor(() =>
-    expect(tauri.calls.find((call) => call.args?.method === "temporaryWindows.clearData")?.args?.params).toEqual({
+    expect(tauri.calls.find((call) => call.command === "core_temporary_windows_clear_data")?.args?.input).toEqual({
       id: "tmp_a",
       clearLinkedAccounts: true,
     })
@@ -516,7 +516,7 @@ it("moves deleted windows to recycle bin, supports restore (including proxy reas
   expect(screen.getByRole("alertdialog")).toHaveTextContent("1 个网站 · 1 个账号");
   await user.click(screen.getByRole("button", { name: "确认移入回收站" }));
   await waitFor(() =>
-    expect(tauri.calls.find((call) => call.args?.method === "temporaryWindows.remove")?.args?.params).toEqual({
+    expect(tauri.calls.find((call) => call.command === "core_temporary_windows_remove")?.args).toEqual({
       id: "tmp_a",
     })
   );
@@ -531,7 +531,7 @@ it("moves deleted windows to recycle bin, supports restore (including proxy reas
   // 3. Direct restore when original proxy exists.
   await user.click(card1.getByRole("button", { name: "恢复" }));
   await waitFor(() =>
-    expect(tauri.calls.find((call) => call.args?.method === "temporaryWindows.restore")?.args?.params).toEqual({
+    expect(tauri.calls.find((call) => call.command === "core_temporary_windows_restore")?.args?.input).toEqual({
       id: "tmp_trash_1",
     })
   );
@@ -542,7 +542,7 @@ it("moves deleted windows to recycle bin, supports restore (including proxy reas
   await user.click(screen.getByRole("button", { name: "确认恢复" }));
   await waitFor(() =>
     expect(
-      tauri.calls.filter((call) => call.args?.method === "temporaryWindows.restore")[1]?.args?.params
+      tauri.calls.filter((call) => call.command === "core_temporary_windows_restore")[1]?.args?.input
     ).toEqual({
       id: "tmp_trash_2",
       proxyId: "custom_jp",
@@ -556,7 +556,7 @@ it("moves deleted windows to recycle bin, supports restore (including proxy reas
   expect(screen.getByRole("button", { name: "永久删除" })).toBeEnabled();
   await user.click(screen.getByRole("button", { name: "永久删除" }));
   await waitFor(() =>
-    expect(tauri.calls.find((call) => call.args?.method === "temporaryWindows.purgeTrash")?.args?.params).toEqual({
+    expect(tauri.calls.find((call) => call.command === "core_temporary_windows_purge_trash")?.args).toEqual({
       id: "tmp_trash_1",
     })
   );

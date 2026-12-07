@@ -27,9 +27,54 @@
 | **P0** | 清理死代码 + 两大隔离验证（OOPIF 薄 CDP & 套餐 TLS） | 无 | 3~5 天 | `DONE` | 删 `desktop/`、`network-isolation/`、旧 Express；双源 OOPIF 零重发 + UA-CH/重登/chat 夹具通过；记录 TLS 对照结论 |
 | **P1** | **垂直打通首条链路（旧库副本 → `keeper-core` → Tauri → UI）** | P0 | 5~7 天 | `DONE` | Workspace 根 `unwind`、共享配置根 `ipc.key` 坏钥停写 + `sealedBox`、全量 SQLite v1..v19 含 v14 特例、`tauri-specta` 壳层、UI 用隔离副本跑通账号/分组/设置读写与托盘 `hide` |
 | **P2** | 系统与网络层（进程树纳管 + `mihomo`/代理/Geo + 邮件/查套餐） | P1 | 5~7 天 | `DONE` | Windows 强杀宿主验 Chrome 孙进程与 `mihomo` 退出；`yaml-rust2` 代理/订阅/网络模式；IMAP/OTP/TOTP；`reqwest` 查套餐 |
-| **P3a** | 薄 CDP 生产层 + `BrowserRun` 接入 + 轻量浏览器功能 | P0, P2 | 5~7 天 | `NOT_STARTED` | 首次启动 Chrome 即接 `BrowserRun` 登记/回收；`chatgpt-health/promo.js`；打开网页、临时窗口、巡检（匹配账号时回填套餐） |
+| **P3a** | 薄 CDP 生产层 + `BrowserRun` 接入 + 轻量浏览器功能 | P0, P2 | 5~7 天 | `DONE` | 首次启动 Chrome 即接 `BrowserRun` 登记/回收；`chatgpt-health/promo.js`；打开网页、临时窗口、巡检（匹配账号时回填套餐） |
 | **P3b** | 核心重自动化流（登录 / 对话 / 自检 / 重登 / iCloud） | P3a | 7~10 天 | `NOT_STARTED` | `chatgpt-chat/relogin.js`、`icloud-hme.js`；登录、对话、自动重登、iCloud 双源 OOPIF 集成测试与零重发全绿 |
 | **P4** | 编排闭环 + 全量切壳拆桥 + 发布与存量升级验收 | P3b | 5~7 天 | `NOT_STARTED` | 队列/调度/锁/Profile/任务 `JoinError` 收口；删 `src/`、`contracts/`、`chrome-launcher`、私有 Node 与 .NET CI；包体 ~45 MB；0.2.x 副本升级全绿 |
+
+---
+
+## 1.5 后续阶段开新窗口提示词（直接整块复制，无需另拟）
+
+> P0、P1、P2、P3a 均已 `DONE`。后续每开启一个新窗口，直接复制对应阶段的整块提示词即可；提示词已强制要求读取前序交接日志与后续工单（`[F*]`），并在收尾时自动回填本文件。
+
+### 启动 `P3a`（复制以下整块）
+
+```markdown
+请先阅读 `docs/SINGLE_PROCESS_ARCHITECTURE.md`（重点 §4）和 `docs/SINGLE_PROCESS_ROADMAP.md`（重点 P3a 施工单，以及文末 P0~P2 交接记录中的「P3a 必看」与「下一窗口（P3a）注意」），执行阶段 `P3a`（生产级薄 CDP 层、首次启动 Chrome 即接入 `BrowserRun` 登记/回收、`chatgpt-health.js` 与 `chatgpt-promo.js` 抽离，以及打开网页、临时窗口、健康与优惠/巡检套餐回填）。
+
+执行约束：
+1. 直接承接 P0 `app/src-tauri/examples/cdp_oopif_spike.rs` 已验证的薄 CDP 方案与 `Target.targetInfoChanged` 父会话竞态处理；
+2. 直接复用 P2 已落地的 `process::launch`、`ProxyManager`（`ensure_running` / `proxy_for_node` / `resolve_region_for_group` / `get_mihomo_info`）与 `save_plan` 回填套餐；
+3. 严禁重新接入旧 Node Agent，新增命令统一走 `crates/keeper-core` + `core_bridge.rs`（`tauri-specta`）并同步更新 `app/src/ipc/coreBindings.ts`。
+
+完成后跑通 P3a 全部验收门禁（`cargo fmt`/`clippy`/`cargo test --workspace`、`app/` Vitest `page-scripts` 单测与 build、以及本机真实 Chrome 冒烟），更新 `docs/SINGLE_PROCESS_ROADMAP.md` 进度表并在文末追加 P3a 交接日志（含「下一窗口（P3b）注意」）。
+```
+
+### 启动 `P3b`（复制以下整块）
+
+```markdown
+请先阅读 `docs/SINGLE_PROCESS_ARCHITECTURE.md`（重点 §4）和 `docs/SINGLE_PROCESS_ROADMAP.md`（重点 P3b 施工单，以及文末 P0~P3a 交接记录中的「下一窗口（P3b）注意」与新增工单），执行阶段 `P3b`（重自动化流：`chatgpt-chat.js`、`chatgpt-relogin.js`、`icloud-hme.js` 抽离，以及登录、自动对话、选择器自检、自动重登、iCloud 隐私邮箱全功能）。
+
+执行约束：
+1. 直接复用 P3a 建成的生产级 `cdp/` 层（OOPIF 独立 `sessionId`、`(sessionId, requestId)` 响应读取、按需 `Fetch` 逃生阀）、`BrowserRunRegistry` 与 P2 的 `SharedInboxRegistry` / `totp` / `ProxyManager`；
+2. 严格守住硬验收线：iCloud 提交前落盘 durable intent、丢回包仅查列表核对且零重发、`-41015` 冷却与批量“停用→永久删除”；`chat` 延迟回显仅单次提交；`autoRelogin` 跨页跳转可可靠取消；
+3. 严禁重新接入旧 Node Agent，新增命令统一走 `core_bridge.rs`（`tauri-specta`）并同步更新 `app/src/ipc/coreBindings.ts`。
+
+完成后跑通 P3b 全部验收门禁（`cargo fmt`/`clippy`/`cargo test --workspace`、`app/` Vitest 与 build、以及双源 OOPIF iCloud 本地拦截与 ChatGPT DOM 真实受控 Chrome 集成测试），更新 `docs/SINGLE_PROCESS_ROADMAP.md` 进度表并在文末追加 P3b 交接日志（含「下一窗口（P4）注意」）。
+```
+
+### 启动 `P4`（复制以下整块）
+
+```markdown
+请先阅读 `docs/SINGLE_PROCESS_ARCHITECTURE.md` 和 `docs/SINGLE_PROCESS_ROADMAP.md`（重点 P4 施工单、文末全部 P0~P3b 交接记录及所有未闭环的后续工单 `[F1]`~`[F*]`），执行最终阶段 `P4`（编排闭环 + 全量单进程切壳 + 彻底拆桥删除 Node/IPC/C# `chrome-launcher` 与私有 Node/.NET CI 打包链 + 发布验收）。
+
+执行约束：
+1. 完成 `KeeperCore` 编排闭环（`locks`、`resourceSlots`、`backgroundQueue`、`operations` 含后台任务 `JoinError` 自动收口、`scheduler`、`statusMonitor`、`profileManager`、进程内 `prepare_update` 与有序 `drain_and_shutdown`），并逐一核销或收口前序交接记录里的 `[F1]`~`[F*]` 工单（含 `accounts.remove` Profile 清理、CI 根 `target/` 路径、依赖次版本对齐等）；
+2. `app/src-tauri` 全量接入 `Arc<KeeperCore>`，由 Rust 直接同步托盘调度状态；清理 `app/src/store/keeperStore.ts` 的 Agent 断线/重连分支与旧 `app/src/ipc/generated.ts`；
+3. 彻底删除 `src/`、`contracts/`、`tools/chrome-launcher/`、`test/`（保留并确认 `page-scripts` 单测已在 `app/` Vitest 中）、`app/src-tauri/src/{ipc,agent}/`、旧 Node 脚本与私有 Node 24 / `.NET 10` CI 打包链路，更新 `README.md` / `THIRD_PARTY_NOTICES.md` / `SOURCE.md`。
+
+完成后跑通 P4 全部发布门禁（四项编译/lint/全量测试/前端构建、`release-resources` ~45-50 MB 与 `verify-package`、隔离数据根+隔离配置根 0.2.x 存量升级冒烟、Windows 强杀宿主验全树退出），将全部阶段标为 `DONE` 并追加最终 P4 交接日志。
+```
 
 ---
 
@@ -174,8 +219,7 @@
 - `app/` Vitest 中 `chatgpt-health.js` / `chatgpt-promo.js` 单测全绿；
 - 本机真实 Chrome 冒烟：Headless 身份探测 + 打开临时窗口，**Windows 验正常关闭与 Job 异常强杀回收均零残留，POSIX 验有序退出回收零残留**。
 
-**开新窗口 Prompt**：
-> 请先阅读 `docs/SINGLE_PROCESS_ARCHITECTURE.md`（重点 §4）和 `docs/SINGLE_PROCESS_ROADMAP.md`（含 P0~P2 交接记录），执行阶段 `P3a`（生产级薄 CDP 层、首次启动 Chrome 即接入 `BrowserRun` 登记/回收、`chatgpt-health/promo.js` 抽离，以及打开网页、临时窗口、健康与优惠/巡检套餐回填）。完成后更新交接记录。
+**开新窗口 Prompt**：直接复制上方 `§1.5` 中的「启动 `P3a`」整块提示词。
 
 ---
 
@@ -203,8 +247,7 @@
 - `cargo test -p keeper-core` 全绿（移植 `icloud`、`autoRelogin`、`chat`、`selectorCheck`、`login` 核心状态机测试）；
 - **真实受控 Chrome 本地拦截集成测试全绿**：双源 OOPIF iCloud 全流程（正常创建、丢回包核对零重发、`-41015` 限额与冷却、批量删除）+ ChatGPT DOM 对话集成测试。
 
-**开新窗口 Prompt**：
-> 请先阅读 `docs/SINGLE_PROCESS_ARCHITECTURE.md` 和 `docs/SINGLE_PROCESS_ROADMAP.md`（含 P0~P3a 交接记录），执行阶段 `P3b`（重自动化流：`chatgpt-chat/relogin.js`、`icloud-hme.js` 抽离，以及登录、自动对话、选择器自检、自动重登、iCloud 隐私邮箱全功能与双源 OOPIF 集成测试）。完成后更新交接记录。
+**开新窗口 Prompt**：直接复制上方 `§1.5` 中的「启动 `P3b`」整块提示词。
 
 ---
 
@@ -243,8 +286,7 @@
    - 打开网页、状态巡检（含套餐回填）、对话、iCloud 同步、托盘 `hide`（保草稿）与后台调度全部正常；
    - Windows 上直接强杀 `keeper-app` 进程，验证活动 Chrome（含孙进程）与 `mihomo` 全部自动退出，零孤儿进程（POSIX 验有序退出零残留）。
 
-**开新窗口 Prompt**：
-> 请先阅读 `docs/SINGLE_PROCESS_ARCHITECTURE.md` 和 `docs/SINGLE_PROCESS_ROADMAP.md`（含 P0~P3b 交接记录），执行最终阶段 `P4`（编排闭环 + 后台任务 `JoinError` 收口 + 全量切壳 + 彻底删除 Node/IPC/C# `chrome-launcher` 与私有 Node/.NET CI 打包链 + 体积/强杀/存量 0.2.x 副本升级验收）。完成后将所有阶段标记为 `DONE`。
+**开新窗口 Prompt**：直接复制上方 `§1.5` 中的「启动 `P4`」整块提示词。
 
 ---
 
@@ -323,6 +365,26 @@
 - **下一窗口（P3a）注意**：
   - `KeeperCore` 已持有 `ProxyManager` 与 `SharedInboxRegistry`，P3a 落地 `cdp/` 与 `BrowserRun` 时直接复用 `process::launch`（返回 `ManagedProcess`）与 `ProxyManager` 实际入口：先调用 `ensure_running` 确保边车就绪，再调用 `proxy_for_node` 取节点本地代理地址，按需调用 `resolve_region_for_group` 获取时区/语言、调用 `get_mihomo_info` 查内核信息；
   - `accounts.checkPlans` 在 403 场景下仅更新 `check_detail` 并保留上次可信值，P3a Chrome 巡检拿到匹配当前账号的套餐结果时继续复用 `save_plan` 回填。
+
+### P3a 交接与 ADR-004（2026-12-07）
+- **状态**：`DONE`（已完成首轮自检修复及四轮双边复审达成 `READY_TO_CLOSE` 共识、全量 Rust/前端门禁与真实本机 Chrome 冒烟并正式收网）
+- **改动摘要**：
+  - **生产级薄 CDP 层**（`crates/keeper-core/src/cdp/{mod,client,endpoint,target,identity,network,manual}.rs`）：承接 P0 OOPIF 与 `Target.targetInfoChanged` 按 `targetInfo.targetId` 更新的竞态处理；`CdpClient` 实现单连接多路复用、`Target.detachedFromTarget` 即时拒绝在途命令、单入口总预算 `navigate_and_wait` 与基于 `watch::Receiver<bool>` 的 `wait_closed()` 断线速退；`HeadlessIdentityCache` 实现本机真实 Chrome 本地回环 UA-CH 探测、5 分钟 single-flight 缓存、`ProbeCleanup` RAII 清理与停机 `drain()` 排空；`IdentityBarrier` 先并发执行 5 项环境初始化并校验结果，全通过后再 `Runtime.runIfWaitingForDebugger` 并 `mark_ready`，任一失败写入 `AttachedTarget.error` 经 `wait_for_target` 向等待方传播；`ManualBrowser` 仅订阅 `Target.*`（零常驻 `Runtime`/`Network`/`Log`），采样与导航按需 attach→执行→detach；`network.rs` 提供 `(sessionId, requestId)` 响应体读取与按需 `Fetch` 逃生阀辅助；
+  - **浏览器启动器、`BrowserRunRegistry` 与进程树归零**（`crates/keeper-core/src/browser/{mod,executable,profile_prefs,locks,environment,runs,launcher}.rs` + `process/{mod,windows,unix}.rs`）：新增 `ManagedProcess::is_tree_empty()`，Windows 强杀仅在确认 Job 成员归零时关闭句柄（超时或查询失败保留句柄交给 `close_failed` 指数退避复检）；`BrowserRunRegistry` 严格执行“先登记再启动 → CDP `Browser.close` 优雅落盘 → 等待树归零 → 超时强杀核验 → 未证归零隔离”，并以 `watch::channel(false)` 消除并发 `close()` 丢失唤醒，`attach_process` / `mark_running` 禁止回写已进入关闭流程的 Run；`launch_automation_with_close_reason` 在启动失败收尾时保留 `close_reason` 供上层区分抢占/主动关闭与真实启动故障；复用 `jiff = "0.2"` IANA TZDB 校验固定时区名称；
+  - **纯浏览器脚本抽离与轻量业务迁移**（`crates/keeper-core/page-scripts/{chatgpt-health.js,chatgpt-promo.js}` + `browser/{page_scripts,health,promo,inspection,open_page,chrome_profile_import,temporary_windows}.rs`）：实现四态健康采样与 WAF 迟滞合并、`status_refresh_failure` 单账号终态判定、开启优惠检查遇未登录/WAF 标 `promo_stale=true`、`save_access_token_for_email` 相同明文复用原密文（不破坏并发 `save_plan` CAS）及 `should_backfill_plan` 身份核验后复用 `save_plan` 回填套餐；批量巡检按批次单次复用 `with_plan_proxy` 隧道；`OpenPageManager` 在同一 `sessions` 临界区内原子配对 `insert+mark_held` 与 `release_held+remove`、保持占位直至 `handle.close()` 完成、未抢占到已登记 Run 时非阻塞 `try_acquire_short` 立即返回 `RESOURCE_BUSY`、主动中止巡检不污染持久化观测；临时窗口完整落地 CRUD / Chrome & Edge 内核锁定 / 回收站 / 清理数据 / 出口探测 / 主页预设 / 本机 Chrome Profile 扫描与导入，`shutdown()` 经 `watch::Sender<usize>` 等待在途文件与导入任务收尾；
+  - **存储、事件、壳层与前端桥接**：新增 `crates/keeper-core/src/events.rs`（`CoreEvent` 广播）与 `AGENT_DRAINING` 错误码，补齐 `account_status` / `account_environments`（乐观版本）/ `temporary_windows*` SQLite CRUD（同步修复 P2 遗留的 `binding_labels_for_proxy` 查询不存在的 `temporary_windows.name` 列的 SQLite bug）；所有对外返回或广播的完整 `AccountView` 统一回填 `page_open`；`app/src-tauri/src/core_bridge.rs` 新增 27 个 P3a `tauri-specta` 命令、核内事件转发（含 `tmp_*` Run 联动刷新 `temporaryWindows.changed`）、对齐全部前端 `OperationDto.kind` 字符串，并在 `CoreState::exit_all` 增加 `exiting: AtomicBool` 防止重复普通退出绕过首次 `shutdown_async()` 排空；同步更新 `app/src/ipc/coreBindings.ts`、`app/src/ipc/bridge.ts`、`app/src/test/harness.ts` 及 2 个历史前端测试断言，全程零回接旧 Node Agent。
+- **实测证据 / ADR-004 口径**：
+  - **本机真实 Chrome 冒烟与抢占回归**（`crates/keeper-core/tests/browser_chrome_smoke.rs`，2/2 全绿）：① Headless UA-CH 探测与 5 分钟缓存命中 + `IdentityBarrier`（UA / `navigator.webdriver === undefined` / `America/New_York`）+ 真实 Chrome 执行 `chatgpt-health.js` 与 `chatgpt-promo.js` 对接本地回环 Mock + 正常 CDP 关闭零残留 + `ManualBrowser` 有头启动/导航/关闭 + Windows Job Object 强杀回收归零；② 真实 Chrome 巡检触发 `browserRun.changed(state="launching")` 后分别执行 `open_page` 抢占与 `browserRuns.close` 主动关闭，验证返回 `skipped(held)` / `CANCELLED` 且保留原有健康与优惠观测；
+  - **P3a 核心集成测试**（`crates/keeper-core/tests/p3a_browser_core.rs`，9/9 全绿）：覆盖 `BrowserRun` 预登记/并发关闭无挂起、`save_access_token_for_email` 同明文密文复用与 `save_plan` 身份回填、乐观锁与 IANA 时区拼写校验、临时窗口全生命周期与 Chrome Profile 导入、`IdentityBarrier` 初始化顺序与失败传播、WS 断线导航速退、单预算导航超时、停机拒绝身份探测、短任务占锁未登记 Run 时 `open_page` 立即返回 `RESOURCE_BUSY`、`status_refresh_failure` 与未确认优惠标 `promo_stale`；
+  - **全量验收门禁**：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`（`keeper-app` 143 含 `exported_typescript_bindings_are_up_to_date`、`keeper-core` 60、`browser_chrome_smoke` 2、`p3a_browser_core` 9、`node_interop` 3、`process_containment_windows` 2）、`cargo test -p keeper-core --features specta --lib`（60/60）全绿；`app/` `npm run typecheck`、`npx vitest run --maxWorkers=2`（36 文件 / 324 用例，含 `chatgpt-health.test.ts` 6 项与 `chatgpt-promo.test.ts` 5 项）与 `npm run build` 全绿；
+  - **ADR-004（一次性身份探测 Chrome 纳管口径）**：`probe_headless_identity` 仅使用一次性临时目录且无业务账号/临时窗口 Profile，已受 `process::launch`（Windows Job `KILL_ON_JOB_CLOSE`）托管、失败/取消由 `ProbeCleanup` 即时清理且停机由 `HeadlessIdentityCache::drain()` 等待退出与删目录；与原 Node 实现一致，不登记入业务 `BrowserRunRegistry`（避免向 UI `browserRuns.list` 注入无账号占位行与误触发隔离）。
+- **后续工单（不阻塞 P3a）**：
+  - 沿用既有 **`[F2]`**（`accounts.remove` 删除账号后的磁盘 Profile 清理，留待 P4 `ProfileManager` 收口）；
+  - **[F10]** 关闭账号已打开网页的首个标签页后，若同一窗口仍有其他标签页存活，`is_page_open` 保持为真，但重复调用 `open_page` 因仅激活初始 `primary_target_id` 会返回“窗口正在关闭”（与旧 `src/openPage.js:126` 行为一致；位于 `crates/keeper-core/src/browser/open_page.rs:618`）。后续可在初始 target 消失时改选窗口内仍存活的页面 target 置前。
+- **下一窗口（P3b）注意**：
+  - 直接复用 P3a 已建成的生产级组件：`cdp/`（`CdpClient`、`IdentityBarrier`、`TargetRegistry` 含 `mark_failed` 错误传播、`network.rs` 的 `(sessionId, requestId)` 响应体读取与按需 `Fetch` 逃生阀）、`BrowserLauncher`（`prepare_account_spec`、`launch_automation` / `launch_automation_with_close_reason`、`launch_manual`）、`BrowserRunRegistry`、`AccountLockRegistry`（`core.account_locks()`）、`OpenPageManager`、以及 P2 的 `ProxyManager` / `SharedInboxRegistry` / `totp`；
+  - `KeeperCore` 已具备 `events_tx`（`CoreEvent`）广播与 `shutdown_cancel`，新增业务事件在 `app/src-tauri/src/core_bridge.rs::ensure_event_forwarder` 会自动转发至前端；新增异步操作的 `OperationDto.kind` 务必逐字核对 `app/src/lib/operation-labels.ts` 与前端页面过滤常量，避免再次出现 `kind` 命名偏差；
+  - 若 P3b 新增或修改 `dto.rs` / `core_bridge.rs` 导出类型，务必运行 `UPDATE_SPECTA_BINDINGS=1 cargo test -p keeper-app exported_typescript_bindings_are_up_to_date` 同步 `app/src/ipc/coreBindings.ts` 并保持 LF 换行。
 
 <!-- 后续阶段按如下格式追加：
 ### P0 交接（YYYY-MM-DD）

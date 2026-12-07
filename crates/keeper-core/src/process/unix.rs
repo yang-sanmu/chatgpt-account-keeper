@@ -65,6 +65,17 @@ impl GroupProcess {
         }
     }
 
+    pub fn is_tree_empty(&self) -> Result<bool, ProcessError> {
+        let group = self.pid as i32;
+        if group <= 0 {
+            return Ok(true);
+        }
+        if let Ok(mut child) = self.child.lock() {
+            let _ = child.try_wait();
+        }
+        Ok(!group_has_members(group))
+    }
+
     pub fn loopback_listener_ports(&self) -> Vec<u16> {
         Vec::new()
     }

@@ -42,6 +42,16 @@ import {
   type SaveCustomConfigInput as CoreSaveCustomConfigInput,
   type SetNodeDirectOutboundInput as CoreSetNodeDirectOutboundInput,
   type TestAllNodesInput as CoreTestAllNodesInput,
+  type AccountInspectInput as CoreAccountInspectInput,
+  type AccountRefreshStatusInput as CoreAccountRefreshStatusInput,
+  type ChromeProfileImportParamsInput as CoreChromeProfileImportParamsInput,
+  type ChromeProfileScanParamsInput as CoreChromeProfileScanParamsInput,
+  type EnvironmentResetInput as CoreEnvironmentResetInput,
+  type EnvironmentUpdateInput as CoreEnvironmentUpdateInput,
+  type TemporaryWindowClearDataInput as CoreTemporaryWindowClearDataInput,
+  type TemporaryWindowHomepagePresetAddInput as CoreTemporaryWindowHomepagePresetAddInput,
+  type TemporaryWindowRestoreInput as CoreTemporaryWindowRestoreInput,
+  type TemporaryWindowSaveInput as CoreTemporaryWindowSaveInput,
   type UpdateSubscriptionInput as CoreUpdateSubscriptionInput,
 } from "./coreBindings";
 
@@ -237,6 +247,103 @@ export async function agentCall<M extends IpcMethod>(
       case "mail.testConnection":
         return (await coreCommands.coreMailTestConnection(
           raw as CoreMailTestInput
+        )) as unknown as IpcResult<M>;
+      case "browserRuns.list":
+        return (await coreCommands.coreBrowserRunsList()) as unknown as IpcResult<M>;
+      case "browserRuns.close":
+        return (await coreCommands.coreBrowserRunsClose(
+          String(raw.browserRunId ?? "")
+        )) as unknown as IpcResult<M>;
+      case "browser.listOpenPages":
+        return (await coreCommands.coreBrowserListOpenPages()) as unknown as IpcResult<M>;
+      case "browser.openPage":
+        return (await coreCommands.coreBrowserOpenPage(
+          String(raw.accountId ?? ""),
+          raw.url == null ? null : String(raw.url)
+        )) as unknown as IpcResult<M>;
+      case "browser.closePage":
+        return (await coreCommands.coreBrowserClosePage(
+          String(raw.accountId ?? "")
+        )) as unknown as IpcResult<M>;
+      case "accounts.getStatus":
+        return (await coreCommands.coreAccountsGetStatus(
+          String(raw.id ?? "")
+        )) as unknown as IpcResult<M>;
+      case "accounts.refreshStatus":
+        return (await coreCommands.coreAccountsRefreshStatus(
+          raw as unknown as CoreAccountRefreshStatusInput
+        )) as unknown as IpcResult<M>;
+      case "accounts.inspect":
+        return (await coreCommands.coreAccountsInspect(
+          raw as unknown as CoreAccountInspectInput
+        )) as unknown as IpcResult<M>;
+      case "environments.get":
+        return (await coreCommands.coreEnvironmentsGet(
+          String(raw.accountId ?? "")
+        )) as unknown as IpcResult<M>;
+      case "environments.update":
+        return (await coreCommands.coreEnvironmentsUpdate(
+          raw as unknown as CoreEnvironmentUpdateInput
+        )) as unknown as IpcResult<M>;
+      case "environments.reset":
+        return (await coreCommands.coreEnvironmentsReset(
+          raw as unknown as CoreEnvironmentResetInput
+        )) as unknown as IpcResult<M>;
+      case "temporaryWindows.list":
+        return (await coreCommands.coreTemporaryWindowsList()) as unknown as IpcResult<M>;
+      case "temporaryWindows.save":
+        return (await coreCommands.coreTemporaryWindowsSave(
+          raw as unknown as CoreTemporaryWindowSaveInput
+        )) as unknown as IpcResult<M>;
+      case "temporaryWindows.open":
+        return (await coreCommands.coreTemporaryWindowsOpen(
+          String(raw.id ?? "")
+        )) as unknown as IpcResult<M>;
+      case "temporaryWindows.close":
+        return (await coreCommands.coreTemporaryWindowsClose(
+          String(raw.id ?? "")
+        )) as unknown as IpcResult<M>;
+      case "temporaryWindows.remove":
+        return (await coreCommands.coreTemporaryWindowsRemove(
+          String(raw.id ?? "")
+        )) as unknown as IpcResult<M>;
+      case "temporaryWindows.detectRegion":
+        return (await coreCommands.coreTemporaryWindowsDetectRegion(
+          String(raw.id ?? "")
+        )) as unknown as IpcResult<M>;
+      case "temporaryWindows.clearData":
+        return (await coreCommands.coreTemporaryWindowsClearData(
+          raw as unknown as CoreTemporaryWindowClearDataInput
+        )) as unknown as IpcResult<M>;
+      case "temporaryWindows.scanChromeProfiles":
+        return (await coreCommands.coreTemporaryWindowsScanChromeProfiles(
+          raw as unknown as CoreChromeProfileScanParamsInput
+        )) as unknown as IpcResult<M>;
+      case "temporaryWindows.importChromeProfiles":
+        return (await coreCommands.coreTemporaryWindowsImportChromeProfiles(
+          raw as unknown as CoreChromeProfileImportParamsInput
+        )) as unknown as IpcResult<M>;
+      case "temporaryWindows.listTrash":
+        return (await coreCommands.coreTemporaryWindowsListTrash()) as unknown as IpcResult<M>;
+      case "temporaryWindows.restore":
+        return (await coreCommands.coreTemporaryWindowsRestore(
+          raw as unknown as CoreTemporaryWindowRestoreInput
+        )) as unknown as IpcResult<M>;
+      case "temporaryWindows.purgeTrash":
+        return (await coreCommands.coreTemporaryWindowsPurgeTrash(
+          String(raw.id ?? "")
+        )) as unknown as IpcResult<M>;
+      case "temporaryWindows.emptyTrash":
+        return (await coreCommands.coreTemporaryWindowsEmptyTrash()) as unknown as IpcResult<M>;
+      case "temporaryWindows.listHomepagePresets":
+        return (await coreCommands.coreTemporaryWindowsListHomepagePresets()) as unknown as IpcResult<M>;
+      case "temporaryWindows.addHomepagePreset":
+        return (await coreCommands.coreTemporaryWindowsAddHomepagePreset(
+          raw as unknown as CoreTemporaryWindowHomepagePresetAddInput
+        )) as unknown as IpcResult<M>;
+      case "temporaryWindows.removeHomepagePreset":
+        return (await coreCommands.coreTemporaryWindowsRemoveHomepagePreset(
+          String(raw.id ?? "")
         )) as unknown as IpcResult<M>;
       default:
         return (await coreCommands.agentCall(

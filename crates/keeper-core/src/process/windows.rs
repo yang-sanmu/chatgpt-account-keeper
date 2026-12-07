@@ -103,6 +103,10 @@ impl JobProcess {
         query_job_process_ids(self.job)
     }
 
+    pub fn is_tree_empty(&self) -> Result<bool, ProcessError> {
+        Ok(self.process_ids()?.is_empty())
+    }
+
     pub fn loopback_listener_ports(&self) -> Vec<u16> {
         let Ok(pids) = self.process_ids() else {
             return Vec::new();
@@ -114,17 +118,17 @@ impl JobProcess {
     }
 
     pub fn terminate_and_wait(&mut self, timeout: Duration) -> bool {
-        if !self.job.is_invalid() {
-            unsafe {
-                let _ = TerminateJobObject(self.job, 1);
-            }
+        if self.job.is_invalid() {
+            return true;
+        }
+        unsafe {
+            let _ = TerminateJobObject(self.job, 1);
         }
         let deadline = Instant::now() + timeout;
         let empty = loop {
             match self.process_ids() {
                 Ok(pids) if pids.is_empty() => break true,
-                Err(_) => break !self.is_running(),
-                Ok(_) => {
+                Ok(_) | Err(_) => {
                     if Instant::now() >= deadline {
                         break false;
                     }
@@ -132,8 +136,10 @@ impl JobProcess {
                 }
             }
         };
-        // 关闭进程与 Job 句柄，确保不再滞留任何 OS 句柄。
-        self.close_handles();
+        if empty {
+            // 仅在确认 Job 成员归零后才关闭句柄；超时或查询失败时保留 Job 句柄供后续 close_failed 复检。
+            self.close_handles();
+        }
         empty
     }
 

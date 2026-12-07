@@ -360,7 +360,10 @@ pub struct CoreBootstrapDto {
     pub revision: u32,
     pub accounts: Vec<AccountView>,
     pub statuses: BTreeMap<String, JsonValue>,
-    pub open_pages: BTreeMap<String, JsonValue>,
+    pub open_pages: BTreeMap<String, OpenPageEntryDto>,
+    pub temporary_windows: Vec<TemporaryWindowResultDto>,
+    pub temporary_windows_trash: Vec<TemporaryWindowTrashItemDto>,
+    pub temporary_window_homepage_presets: Vec<TemporaryWindowHomepagePresetDto>,
     pub groups: Vec<GroupDto>,
     pub proxies: CoreProxyStateDto,
     pub conversations: BTreeMap<String, JsonValue>,
@@ -589,4 +592,487 @@ pub struct SetNodeDirectOutboundInput {
     #[cfg_attr(feature = "specta", specta(optional))]
     pub ids: Option<Vec<String>>,
     pub direct_outbound: bool,
+}
+
+// -----------------------------------------------------------------------------
+// P3a BrowserRun / 打开网页 / 状态巡检 / 浏览器环境 / 临时窗口与 Chrome Profile 导入 DTO
+// -----------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+pub struct BrowserRunDto {
+    pub browser_run_id: String,
+    pub account_id: String,
+    pub operation_id: Option<String>,
+    pub purpose: String,
+    pub effective_source: Option<String>,
+    pub profile_path: Option<String>,
+    pub root_pid: Option<u32>,
+    pub root_start_time: Option<f64>,
+    pub debug_endpoint_fingerprint: Option<String>,
+    pub launcher_run_token: Option<String>,
+    pub broker_generation_id: Option<String>,
+    pub started_at: String,
+    pub state: String,
+    pub close_reason: Option<String>,
+    pub close_error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+pub struct QuarantinedAccountDto {
+    pub account_id: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+pub struct BrowserRunListResultDto {
+    pub active: Vec<BrowserRunDto>,
+    pub recent: Vec<BrowserRunDto>,
+    pub chrome_occupancy: u32,
+    pub quarantined: Vec<QuarantinedAccountDto>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+pub struct BrowserRunCloseResultDto {
+    pub ok: bool,
+    pub run: Option<BrowserRunDto>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+pub struct OpenPageEntryDto {
+    pub url: String,
+    pub opened_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+pub struct OpenPageResultDto {
+    pub ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "specta", specta(optional))]
+    pub url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "specta", specta(optional))]
+    pub message: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "specta", specta(optional))]
+    pub reused: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+pub struct AccountStatusResultDto {
+    pub id: String,
+    pub state: Option<String>,
+    pub logged_in: bool,
+    pub email: Option<String>,
+    pub detail: Option<String>,
+    pub checked_at: Option<String>,
+    pub stale: bool,
+    pub last_check_state: Option<String>,
+    pub last_check_detail: Option<String>,
+    pub confirmed_state: Option<String>,
+    pub confirmed_at: Option<String>,
+    pub consecutive_unknowns: u32,
+    pub unknown_since: Option<String>,
+    pub promo_eligibility: Option<String>,
+    pub promo_checked_at: Option<String>,
+    pub promo_stale: bool,
+    pub promo_check_detail: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "specta", specta(optional))]
+    pub plan_type: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "specta", specta(optional))]
+    pub plan_checked_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "specta", specta(optional))]
+    pub plan_check_detail: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "specta", specta(optional))]
+    pub has_access_token: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "specta", specta(optional))]
+    pub access_token_expires_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "specta", specta(optional))]
+    pub token_status: Option<String>,
+    pub skipped: bool,
+    pub skip_kind: Option<String>,
+    pub skip_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+pub struct AccountRefreshStatusInput {
+    pub id: String,
+    #[serde(default)]
+    #[cfg_attr(feature = "specta", specta(optional))]
+    pub proxy_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+pub struct AccountInspectInput {
+    pub ids: Vec<String>,
+    #[serde(default)]
+    #[cfg_attr(feature = "specta", specta(optional))]
+    pub proxy_id: Option<String>,
+    #[serde(default)]
+    #[cfg_attr(feature = "specta", specta(optional))]
+    pub auto_relogin: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+pub struct EnvironmentConfigurationDto {
+    pub account_id: String,
+    pub mode: String,
+    pub locale: Option<String>,
+    pub timezone: Option<String>,
+    pub version: u32,
+    pub updated_at: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+pub struct EnvironmentSnapshotDto {
+    pub mode: String,
+    pub version: u32,
+    pub group_id: Option<String>,
+    pub locale: String,
+    pub timezone_id: Option<String>,
+    pub locale_source: String,
+    pub timezone_source: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+pub struct EnvironmentStateResultDto {
+    pub configuration: EnvironmentConfigurationDto,
+    pub next: EnvironmentSnapshotDto,
+    pub running: Vec<EnvironmentSnapshotDto>,
+    pub pending: bool,
+    pub probe_pending: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+pub struct EnvironmentUpdateInput {
+    pub account_id: String,
+    pub expected_version: u32,
+    pub locale: String,
+    pub timezone: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+pub struct EnvironmentResetInput {
+    pub account_id: String,
+    pub expected_version: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+pub struct TemporaryWindowSiteAccountsDto {
+    pub site: String,
+    pub accounts: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+pub struct TemporaryWindowSaveInput {
+    #[serde(default)]
+    #[cfg_attr(feature = "specta", specta(optional))]
+    pub id: Option<String>,
+    pub name: String,
+    #[serde(default)]
+    #[cfg_attr(feature = "specta", specta(optional))]
+    pub note: Option<String>,
+    #[serde(default)]
+    #[cfg_attr(feature = "specta", specta(optional))]
+    pub homepage: Option<String>,
+    #[serde(default)]
+    #[cfg_attr(feature = "specta", specta(optional))]
+    pub browser_engine: Option<String>,
+    pub proxy_id: String,
+    #[serde(default)]
+    #[cfg_attr(feature = "specta", specta(optional))]
+    pub timezone_mode: Option<String>,
+    #[serde(default)]
+    #[cfg_attr(feature = "specta", specta(optional))]
+    pub locale_mode: Option<String>,
+    #[serde(default)]
+    #[cfg_attr(feature = "specta", specta(optional))]
+    pub timezone: Option<String>,
+    #[serde(default)]
+    #[cfg_attr(feature = "specta", specta(optional))]
+    pub locale: Option<String>,
+    #[serde(default)]
+    #[cfg_attr(feature = "specta", specta(optional))]
+    pub linked_accounts: Option<Vec<TemporaryWindowSiteAccountsDto>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+pub struct TemporaryWindowResultDto {
+    pub id: String,
+    pub name: String,
+    pub note: String,
+    pub homepage: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "specta", specta(optional))]
+    pub browser_engine: Option<String>,
+    pub proxy_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "specta", specta(optional))]
+    pub timezone_mode: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "specta", specta(optional))]
+    pub locale_mode: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "specta", specta(optional))]
+    pub linked_accounts: Option<Vec<TemporaryWindowSiteAccountsDto>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "specta", specta(optional))]
+    pub pending_proxy_extension_check: Option<bool>,
+    pub created_at: String,
+    pub updated_at: String,
+    pub timezone: Option<String>,
+    pub locale: Option<String>,
+    pub exit_ip: Option<String>,
+    pub detected_at: Option<String>,
+    pub proxy_name: Option<String>,
+    pub proxy_unavailable: bool,
+    pub state: String,
+    pub opened_at: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+pub struct TemporaryWindowTrashItemDto {
+    pub id: String,
+    pub name: String,
+    pub note: String,
+    pub homepage: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "specta", specta(optional))]
+    pub browser_engine: Option<String>,
+    pub proxy_id: String,
+    pub timezone_mode: String,
+    pub locale_mode: String,
+    pub linked_accounts: Vec<TemporaryWindowSiteAccountsDto>,
+    pub pending_proxy_extension_check: bool,
+    pub created_at: String,
+    pub updated_at: String,
+    pub deleted_at: String,
+    pub timezone: Option<String>,
+    pub locale: Option<String>,
+    pub exit_ip: Option<String>,
+    pub detected_at: Option<String>,
+    pub proxy_name: Option<String>,
+    pub proxy_exists: bool,
+    pub proxy_unavailable: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+pub struct TemporaryWindowHomepagePresetDto {
+    pub id: String,
+    pub label: String,
+    pub url: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+pub struct TemporaryWindowHomepagePresetAddInput {
+    #[serde(default)]
+    #[cfg_attr(feature = "specta", specta(optional))]
+    pub label: Option<String>,
+    pub url: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+pub struct TemporaryWindowClearDataInput {
+    pub id: String,
+    #[serde(default)]
+    #[cfg_attr(feature = "specta", specta(optional))]
+    pub clear_linked_accounts: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+pub struct TemporaryWindowRestoreInput {
+    pub id: String,
+    #[serde(default)]
+    #[cfg_attr(feature = "specta", specta(optional))]
+    pub proxy_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+pub struct TemporaryWindowEmptyTrashResultDto {
+    pub ok: bool,
+    pub purged_count: u32,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+pub struct ChromeProfileScanParamsInput {
+    #[serde(default)]
+    #[cfg_attr(feature = "specta", specta(optional))]
+    pub user_data_dir: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+pub struct ChromeProfileProxyExtensionDto {
+    pub id: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+pub struct ChromeProfileCandidateDto {
+    pub directory: String,
+    pub display_name: String,
+    pub email: Option<String>,
+    pub gaia_name: Option<String>,
+    pub total_bytes: f64,
+    pub without_cache_bytes: f64,
+    pub cache_bytes: f64,
+    pub has_cookies: bool,
+    pub has_sync: bool,
+    pub sync_state: String,
+    pub proxy_extensions: Vec<ChromeProfileProxyExtensionDto>,
+    pub already_imported_count: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+pub struct ChromeProfileScanResultDto {
+    pub user_data_dir: Option<String>,
+    pub exists: bool,
+    pub has_local_state: bool,
+    pub has_os_crypt: bool,
+    pub has_dpapi_key: bool,
+    pub has_app_bound_encryption: bool,
+    pub chrome_running: bool,
+    pub lock_reason: Option<String>,
+    pub available_bytes: Option<f64>,
+    pub profiles: Vec<ChromeProfileCandidateDto>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+pub struct ChromeProfileImportItemInput {
+    pub directory: String,
+    pub name: String,
+    #[serde(default)]
+    #[cfg_attr(feature = "specta", specta(optional))]
+    pub note: Option<String>,
+    #[serde(default)]
+    #[cfg_attr(feature = "specta", specta(optional))]
+    pub homepage: Option<String>,
+    pub proxy_id: String,
+    #[serde(default)]
+    #[cfg_attr(feature = "specta", specta(optional))]
+    pub timezone_mode: Option<String>,
+    #[serde(default)]
+    #[cfg_attr(feature = "specta", specta(optional))]
+    pub locale_mode: Option<String>,
+    #[serde(default)]
+    #[cfg_attr(feature = "specta", specta(optional))]
+    pub timezone: Option<String>,
+    #[serde(default)]
+    #[cfg_attr(feature = "specta", specta(optional))]
+    pub locale: Option<String>,
+    #[serde(default)]
+    #[cfg_attr(feature = "specta", specta(optional))]
+    pub linked_accounts: Option<Vec<TemporaryWindowSiteAccountsDto>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+pub struct ChromeProfileImportParamsInput {
+    #[serde(default)]
+    #[cfg_attr(feature = "specta", specta(optional))]
+    pub user_data_dir: Option<String>,
+    #[serde(default)]
+    #[cfg_attr(feature = "specta", specta(optional))]
+    pub skip_cache: Option<bool>,
+    #[serde(default)]
+    #[cfg_attr(feature = "specta", specta(optional))]
+    pub clear_sessions: Option<bool>,
+    pub items: Vec<ChromeProfileImportItemInput>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+pub struct ChromeProfileImportImportedDto {
+    pub directory: String,
+    pub window_id: String,
+    pub name: String,
+    pub proxy_extensions: Vec<ChromeProfileProxyExtensionDto>,
+    pub has_sync: bool,
+    pub sync_state: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+pub struct ChromeProfileImportFailureDto {
+    pub directory: String,
+    pub name: String,
+    pub error: String,
+    pub code: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+pub struct ChromeProfileImportResultDto {
+    pub user_data_dir: String,
+    pub has_app_bound_encryption: bool,
+    pub total: u32,
+    pub succeeded_count: u32,
+    pub failed_count: u32,
+    pub imported: Vec<ChromeProfileImportImportedDto>,
+    pub failed: Vec<ChromeProfileImportFailureDto>,
 }

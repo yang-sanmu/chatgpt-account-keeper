@@ -200,6 +200,102 @@ const CORE_COMMAND_TO_METHOD: Record<
     method: "mail.testConnection",
     toParams: (args) => (args?.input ?? {}) as Record<string, unknown>,
   },
+  core_browser_runs_list: { method: "browserRuns.list", toParams: () => ({}) },
+  core_browser_runs_close: {
+    method: "browserRuns.close",
+    toParams: (args) => ({ browserRunId: args?.browserRunId }),
+  },
+  core_browser_list_open_pages: { method: "browser.listOpenPages", toParams: () => ({}) },
+  core_browser_open_page: {
+    method: "browser.openPage",
+    toParams: (args) => ({
+      accountId: args?.accountId,
+      ...(args?.url != null ? { url: args.url } : {}),
+    }),
+  },
+  core_browser_close_page: {
+    method: "browser.closePage",
+    toParams: (args) => ({ accountId: args?.accountId }),
+  },
+  core_accounts_get_status: {
+    method: "accounts.getStatus",
+    toParams: (args) => ({ id: args?.id }),
+  },
+  core_accounts_refresh_status: {
+    method: "accounts.refreshStatus",
+    toParams: (args) => (args?.input ?? {}) as Record<string, unknown>,
+  },
+  core_accounts_inspect: {
+    method: "accounts.inspect",
+    toParams: (args) => (args?.input ?? {}) as Record<string, unknown>,
+  },
+  core_environments_get: {
+    method: "environments.get",
+    toParams: (args) => ({ accountId: args?.accountId }),
+  },
+  core_environments_update: {
+    method: "environments.update",
+    toParams: (args) => (args?.input ?? {}) as Record<string, unknown>,
+  },
+  core_environments_reset: {
+    method: "environments.reset",
+    toParams: (args) => (args?.input ?? {}) as Record<string, unknown>,
+  },
+  core_temporary_windows_list: { method: "temporaryWindows.list", toParams: () => ({}) },
+  core_temporary_windows_save: {
+    method: "temporaryWindows.save",
+    toParams: (args) => (args?.input ?? {}) as Record<string, unknown>,
+  },
+  core_temporary_windows_open: {
+    method: "temporaryWindows.open",
+    toParams: (args) => ({ id: args?.id }),
+  },
+  core_temporary_windows_close: {
+    method: "temporaryWindows.close",
+    toParams: (args) => ({ id: args?.id }),
+  },
+  core_temporary_windows_remove: {
+    method: "temporaryWindows.remove",
+    toParams: (args) => ({ id: args?.id }),
+  },
+  core_temporary_windows_detect_region: {
+    method: "temporaryWindows.detectRegion",
+    toParams: (args) => ({ id: args?.id }),
+  },
+  core_temporary_windows_clear_data: {
+    method: "temporaryWindows.clearData",
+    toParams: (args) => (args?.input ?? {}) as Record<string, unknown>,
+  },
+  core_temporary_windows_scan_chrome_profiles: {
+    method: "temporaryWindows.scanChromeProfiles",
+    toParams: (args) => (args?.input ?? {}) as Record<string, unknown>,
+  },
+  core_temporary_windows_import_chrome_profiles: {
+    method: "temporaryWindows.importChromeProfiles",
+    toParams: (args) => (args?.input ?? {}) as Record<string, unknown>,
+  },
+  core_temporary_windows_list_trash: { method: "temporaryWindows.listTrash", toParams: () => ({}) },
+  core_temporary_windows_restore: {
+    method: "temporaryWindows.restore",
+    toParams: (args) => (args?.input ?? {}) as Record<string, unknown>,
+  },
+  core_temporary_windows_purge_trash: {
+    method: "temporaryWindows.purgeTrash",
+    toParams: (args) => ({ id: args?.id }),
+  },
+  core_temporary_windows_empty_trash: { method: "temporaryWindows.emptyTrash", toParams: () => ({}) },
+  core_temporary_windows_list_homepage_presets: {
+    method: "temporaryWindows.listHomepagePresets",
+    toParams: () => ({}),
+  },
+  core_temporary_windows_add_homepage_preset: {
+    method: "temporaryWindows.addHomepagePreset",
+    toParams: (args) => (args?.input ?? {}) as Record<string, unknown>,
+  },
+  core_temporary_windows_remove_homepage_preset: {
+    method: "temporaryWindows.removeHomepagePreset",
+    toParams: (args) => ({ id: args?.id }),
+  },
 };
 
 export const DEFAULT_STARTUP_INFO = {

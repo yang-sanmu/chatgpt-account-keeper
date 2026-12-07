@@ -15,6 +15,7 @@ pub mod codes {
     pub const LOGIN_FORCE_CONFLICT: &str = "LOGIN_FORCE_CONFLICT";
     pub const CHROME_NOT_FOUND: &str = "CHROME_NOT_FOUND";
     pub const EDGE_NOT_FOUND: &str = "EDGE_NOT_FOUND";
+    pub const AGENT_DRAINING: &str = "AGENT_DRAINING";
     pub const TIMEOUT: &str = "TIMEOUT";
     pub const CANCELLED: &str = "CANCELLED";
     pub const NOT_IMPLEMENTED: &str = "NOT_IMPLEMENTED";

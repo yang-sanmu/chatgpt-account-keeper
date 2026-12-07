@@ -1,7 +1,10 @@
 //! `keeper-core`：单进程架构的纯 Rust 业务与存储核心（无 Tauri 依赖）。
 
+pub mod browser;
+pub mod cdp;
 pub mod dto;
 pub mod error;
+pub mod events;
 pub mod mail;
 pub mod network;
 pub mod paths;
@@ -14,24 +17,36 @@ use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use browser::{
+    build_environment_snapshot, inherited_environment, inspect_accounts_batch,
+    is_environment_pending, read_account_status_dto, refresh_account_status,
+    validate_fixed_environment, AccountLockRegistry, BrowserLauncher, BrowserRunRegistry,
+    InspectAccountContext, OpenPageManager, TemporaryWindowManager,
+};
+use cdp::HeadlessIdentityCache;
 use dto::{
     AccountCheckFailureDto, AccountCheckResultDto, AccountCredentialsInput, AccountPatch,
-    AccountStatusPatchEventDto, AccountTokensResultDto, AccountView, AppSettingsDto,
-    AppSettingsPatch, CoreBootstrapDto, CreateAccountInput, CreateGroupInput, GroupDto, GroupPatch,
-    MailSettingsDto, MailSettingsPatch, MailTestInput, OperationDto, RemoveAccountResult,
-    RemoveGroupResult,
+    AccountStatusPatchEventDto, AccountStatusResultDto, AccountTokensResultDto, AccountView,
+    AppSettingsDto, AppSettingsPatch, BrowserRunCloseResultDto, BrowserRunListResultDto,
+    CoreBootstrapDto, CreateAccountInput, CreateGroupInput, EnvironmentResetInput,
+    EnvironmentStateResultDto, EnvironmentUpdateInput, GroupDto, GroupPatch, JsonValue,
+    MailSettingsDto, MailSettingsPatch, MailTestInput, OpenPageEntryDto, OpenPageResultDto,
+    OperationDto, RemoveAccountResult, RemoveGroupResult,
 };
 use error::CoreError;
+use events::CoreEvent;
 use mail::{
     test_imap_connection, ImapConfig, MailTestResultDto, PlanClient, PromoCheckOutcome,
     SharedInboxRegistry,
 };
+use network::geo::preview_group_region;
 use network::ProxyManager;
 use paths::AppPaths;
 use storage::repository::{KeeperRepository, OpenOptions};
 use storage::sealing::{
     clear_database_secrets_in_conn, load_or_init_master_key, MasterKey, SealingBox, StagedMasterKey,
 };
+use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 
 /// 组更新/删除的返回结果（含需同步刷新的成员账号视图）。
@@ -52,10 +67,18 @@ pub struct KeeperCore {
     instance_id: String,
     revision: AtomicU32,
     paths: AppPaths,
+    resource_root: PathBuf,
     sealing: SealingBox,
     repo: Arc<Mutex<KeeperRepository>>,
-    proxies: ProxyManager,
+    events_tx: broadcast::Sender<CoreEvent>,
+    proxies: Arc<ProxyManager>,
     inbox_registry: SharedInboxRegistry,
+    browser_runs: Arc<BrowserRunRegistry>,
+    account_locks: Arc<AccountLockRegistry>,
+    browser_launcher: Arc<BrowserLauncher>,
+    open_pages: Arc<OpenPageManager>,
+    temporary_windows: Arc<TemporaryWindowManager>,
+    shutdown_cancel: CancellationToken,
     account_query_cancel: Mutex<Option<CancellationToken>>,
 }
 
@@ -132,26 +155,65 @@ impl KeeperCore {
         repo: KeeperRepository,
     ) -> Self {
         let repo = Arc::new(Mutex::new(repo));
+        let sealing = SealingBox::from_master_key(&master_key);
+        let (events_tx, _) = broadcast::channel(512);
         let resolved_resource_root = resource_root.unwrap_or_else(|| {
             std::env::current_exe()
                 .ok()
                 .and_then(|exe| exe.parent().map(PathBuf::from))
                 .unwrap_or_else(|| paths.data_directory.clone())
         });
-        let proxies = ProxyManager::new(
+        let proxies = Arc::new(ProxyManager::new(
             Arc::clone(&repo),
             paths.data_directory.clone(),
             paths.cache_directory.clone(),
-            resolved_resource_root,
-        );
+            resolved_resource_root.clone(),
+        ));
+        let browser_runs = Arc::new(BrowserRunRegistry::new(events_tx.clone()));
+        let identity_cache = Arc::new(HeadlessIdentityCache::default());
+        let account_locks = Arc::new(AccountLockRegistry::new());
+        let browser_launcher = Arc::new(BrowserLauncher::new(
+            Arc::clone(&browser_runs),
+            Arc::clone(&identity_cache),
+            Arc::clone(&repo),
+            sealing.clone(),
+            Arc::clone(&proxies),
+            paths.data_directory.clone(),
+        ));
+        let open_pages = Arc::new(OpenPageManager::new(
+            Arc::clone(&repo),
+            sealing.clone(),
+            Arc::clone(&account_locks),
+            Arc::clone(&browser_runs),
+            Arc::clone(&browser_launcher),
+            events_tx.clone(),
+            paths.data_directory.clone(),
+            resolved_resource_root.clone(),
+        ));
+        let temporary_windows = Arc::new(TemporaryWindowManager::new(
+            Arc::clone(&repo),
+            Arc::clone(&proxies),
+            Arc::clone(&browser_runs),
+            Arc::clone(&browser_launcher),
+            events_tx.clone(),
+            paths.data_directory.clone(),
+        ));
         Self {
             instance_id: uuid::Uuid::new_v4().to_string(),
             revision: AtomicU32::new(1),
             paths: paths.clone(),
-            sealing: SealingBox::from_master_key(&master_key),
+            resource_root: resolved_resource_root,
+            sealing,
             repo,
+            events_tx,
             proxies,
             inbox_registry: SharedInboxRegistry::new(),
+            browser_runs,
+            account_locks,
+            browser_launcher,
+            open_pages,
+            temporary_windows,
+            shutdown_cancel: CancellationToken::new(),
             account_query_cancel: Mutex::new(None),
         }
     }
@@ -162,6 +224,30 @@ impl KeeperCore {
 
     pub fn inbox_registry(&self) -> &SharedInboxRegistry {
         &self.inbox_registry
+    }
+
+    pub fn browser_runs(&self) -> &Arc<BrowserRunRegistry> {
+        &self.browser_runs
+    }
+
+    pub fn account_locks(&self) -> &Arc<AccountLockRegistry> {
+        &self.account_locks
+    }
+
+    pub fn open_pages(&self) -> &Arc<OpenPageManager> {
+        &self.open_pages
+    }
+
+    pub fn temporary_windows(&self) -> &Arc<TemporaryWindowManager> {
+        &self.temporary_windows
+    }
+
+    pub fn subscribe_events(&self) -> broadcast::Receiver<CoreEvent> {
+        self.events_tx.subscribe()
+    }
+
+    pub fn emit_event(&self, name: &'static str, payload: serde_json::Value) {
+        let _ = self.events_tx.send(CoreEvent::new(name, payload));
     }
 
     pub fn instance_id(&self) -> &str {
@@ -185,8 +271,25 @@ impl KeeperCore {
     /// 生成全量启动快照。
     pub fn bootstrap(&self) -> Result<CoreBootstrapDto, CoreError> {
         let proxies = self.proxies.get_state()?;
+        let open_pages = self.open_pages.list_open_pages();
+        let temporary_windows = self.temporary_windows.list()?;
+        let temporary_windows_trash = self.temporary_windows.list_trash()?;
+        let temporary_window_homepage_presets = self.temporary_windows.list_homepage_presets()?;
+
         let repo = self.lock_repo()?;
-        let accounts = repo.list_accounts(&self.sealing)?;
+        let mut accounts = repo.list_accounts(&self.sealing)?;
+        for account in &mut accounts {
+            account.page_open = open_pages.contains_key(&account.id);
+        }
+        let raw_statuses = repo.list_all_account_statuses()?;
+        let mut statuses = BTreeMap::new();
+        for (id, rec) in raw_statuses {
+            if let Ok(val) = serde_json::to_value(&rec) {
+                if let Ok(jv) = serde_json::from_value::<JsonValue>(val) {
+                    statuses.insert(id, jv);
+                }
+            }
+        }
         let groups = repo.list_groups()?;
         let settings = repo.get_settings()?;
         let scheduler = repo.read_scheduler_summary()?;
@@ -196,8 +299,11 @@ impl KeeperCore {
             instance_id: self.instance_id.clone(),
             revision: self.revision.load(Ordering::Relaxed),
             accounts,
-            statuses: BTreeMap::new(),
-            open_pages: BTreeMap::new(),
+            statuses,
+            open_pages,
+            temporary_windows,
+            temporary_windows_trash,
+            temporary_window_homepage_presets,
             groups,
             proxies,
             conversations: BTreeMap::new(),
@@ -206,7 +312,7 @@ impl KeeperCore {
             operations,
             active_operations,
             history_accounts: Vec::new(),
-            draining: false,
+            draining: self.browser_launcher.is_shutting_down(),
         })
     }
 
@@ -214,21 +320,31 @@ impl KeeperCore {
     // 账号 CRUD
     // -------------------------------------------------------------------------
 
+    fn with_page_open(&self, mut view: AccountView) -> AccountView {
+        view.page_open = self.open_pages.is_page_open(&view.id);
+        view
+    }
+
     pub fn list_accounts(&self) -> Result<Vec<AccountView>, CoreError> {
         let repo = self.lock_repo()?;
-        repo.list_accounts(&self.sealing)
+        let accounts = repo
+            .list_accounts(&self.sealing)?
+            .into_iter()
+            .map(|a| self.with_page_open(a))
+            .collect();
+        Ok(accounts)
     }
 
     pub fn create_account(&self, input: &CreateAccountInput) -> Result<AccountView, CoreError> {
         let mut repo = self.lock_repo()?;
-        let account = repo.create_account(input, &self.sealing)?;
+        let account = self.with_page_open(repo.create_account(input, &self.sealing)?);
         self.next_revision();
         Ok(account)
     }
 
     pub fn update_account(&self, id: &str, patch: &AccountPatch) -> Result<AccountView, CoreError> {
         let repo = self.lock_repo()?;
-        let account = repo.update_account(id, patch, &self.sealing)?;
+        let account = self.with_page_open(repo.update_account(id, patch, &self.sealing)?);
         self.next_revision();
         Ok(account)
     }
@@ -272,7 +388,7 @@ impl KeeperCore {
         let mut affected_accounts = Vec::with_capacity(member_ids.len());
         for account_id in member_ids {
             if let Some(view) = repo.get_account(&account_id, &self.sealing)? {
-                affected_accounts.push(view);
+                affected_accounts.push(self.with_page_open(view));
             }
         }
         self.next_revision();
@@ -288,7 +404,7 @@ impl KeeperCore {
         let mut affected_accounts = Vec::with_capacity(affected_ids.len());
         for account_id in affected_ids {
             if let Some(view) = repo.get_account(&account_id, &self.sealing)? {
-                affected_accounts.push(view);
+                affected_accounts.push(self.with_page_open(view));
             }
         }
         self.next_revision();
@@ -381,7 +497,7 @@ impl KeeperCore {
         input: &AccountCredentialsInput,
     ) -> Result<AccountView, CoreError> {
         let repo = self.lock_repo()?;
-        let updated = repo.set_account_credentials_full(&self.sealing, input)?;
+        let updated = self.with_page_open(repo.set_account_credentials_full(&self.sealing, input)?);
         self.next_revision();
         Ok(updated)
     }
@@ -693,14 +809,210 @@ impl KeeperCore {
         }
     }
 
-    /// 退出前收尾：取消在途查询、关闭 IMAP 协调器、停止所有受管 `mihomo` 边车，再执行 WAL checkpoint(TRUNCATE)。
+    // -------------------------------------------------------------------------
+    // P3a BrowserRun / 打开网页 / 状态与优惠巡检 / 浏览器环境
+    // -------------------------------------------------------------------------
+
+    pub fn list_browser_runs(&self) -> BrowserRunListResultDto {
+        self.browser_runs.list()
+    }
+
+    pub async fn close_browser_run(&self, browser_run_id: &str) -> BrowserRunCloseResultDto {
+        self.browser_runs.close_command(browser_run_id).await
+    }
+
+    pub fn list_open_pages(&self) -> BTreeMap<String, OpenPageEntryDto> {
+        self.open_pages.list_open_pages()
+    }
+
+    pub async fn open_page(
+        &self,
+        account_id: &str,
+        url: Option<&str>,
+        operation_id: Option<String>,
+    ) -> Result<OpenPageResultDto, CoreError> {
+        self.open_pages
+            .open_page(account_id, url, operation_id)
+            .await
+    }
+
+    pub async fn close_page(&self, account_id: &str) -> Result<bool, CoreError> {
+        self.open_pages.close_page(account_id).await
+    }
+
+    pub fn get_account_status(
+        &self,
+        account_id: &str,
+    ) -> Result<AccountStatusResultDto, CoreError> {
+        let repo = self.lock_repo()?;
+        read_account_status_dto(&repo, &self.sealing, account_id)
+    }
+
+    pub async fn refresh_account_status(
+        &self,
+        account_id: &str,
+        proxy_id: Option<&str>,
+        operation_id: Option<String>,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<AccountStatusResultDto, CoreError> {
+        let fallback_cancel = self.shutdown_cancel.child_token();
+        let effective_cancel = cancel.unwrap_or(&fallback_cancel);
+        let ctx = InspectAccountContext {
+            repo: &self.repo,
+            sealing: &self.sealing,
+            proxies: &self.proxies,
+            locks: &self.account_locks,
+            launcher: &self.browser_launcher,
+            open_pages: &self.open_pages,
+            events_tx: &self.events_tx,
+            data_dir: &self.paths.data_directory,
+            resource_root: &self.resource_root,
+        };
+        let res =
+            refresh_account_status(&ctx, account_id, proxy_id, operation_id, effective_cancel)
+                .await?;
+        self.next_revision();
+        Ok(res)
+    }
+
+    pub async fn inspect_accounts<FProgress>(
+        &self,
+        ids: &[String],
+        proxy_id: Option<&str>,
+        auto_relogin: bool,
+        operation_id: Option<String>,
+        cancel: Option<&CancellationToken>,
+        on_progress: FProgress,
+    ) -> Result<AccountCheckResultDto, CoreError>
+    where
+        FProgress: Fn(u32, u32, u32, u32) + Send + Sync,
+    {
+        let fallback_cancel = self.shutdown_cancel.child_token();
+        let effective_cancel = cancel.unwrap_or(&fallback_cancel);
+        let unique = normalize_account_ids(ids)?;
+        let ctx = InspectAccountContext {
+            repo: &self.repo,
+            sealing: &self.sealing,
+            proxies: &self.proxies,
+            locks: &self.account_locks,
+            launcher: &self.browser_launcher,
+            open_pages: &self.open_pages,
+            events_tx: &self.events_tx,
+            data_dir: &self.paths.data_directory,
+            resource_root: &self.resource_root,
+        };
+        let res = inspect_accounts_batch(
+            &ctx,
+            &unique,
+            proxy_id,
+            auto_relogin,
+            operation_id,
+            effective_cancel,
+            on_progress,
+        )
+        .await?;
+        self.next_revision();
+        Ok(res)
+    }
+
+    pub fn get_account_environment(
+        &self,
+        account_id: &str,
+    ) -> Result<EnvironmentStateResultDto, CoreError> {
+        let (account, group, configuration) = {
+            let repo = self.lock_repo()?;
+            let account = repo
+                .get_account(account_id, &self.sealing)?
+                .ok_or_else(|| CoreError::not_found("账号不存在"))?;
+            let group = match account.group_id.as_deref() {
+                Some(gid) => repo.get_group(gid)?,
+                None => None,
+            };
+            let configuration = repo
+                .get_account_environment(&account.id)?
+                .unwrap_or_else(|| inherited_environment(&account.id));
+            (account, group, configuration)
+        };
+        let preview = preview_group_region(group.as_ref());
+        let next =
+            build_environment_snapshot(&account, &configuration, group.as_ref(), &preview.region);
+        let running = self.browser_launcher.running_environments_for(&account.id);
+        let pending = running.iter().any(|cur| is_environment_pending(cur, &next));
+        let probe_pending = configuration.mode == "inherit" && preview.needs_probe;
+        Ok(EnvironmentStateResultDto {
+            configuration,
+            next,
+            running,
+            pending,
+            probe_pending,
+        })
+    }
+
+    pub fn update_account_environment(
+        &self,
+        input: &EnvironmentUpdateInput,
+    ) -> Result<EnvironmentStateResultDto, CoreError> {
+        let (locale, timezone) = validate_fixed_environment(&input.locale, &input.timezone)?;
+        {
+            let repo = self.lock_repo()?;
+            if repo
+                .get_account(&input.account_id, &self.sealing)?
+                .is_none()
+            {
+                return Err(CoreError::not_found("账号不存在"));
+            }
+            repo.update_account_environment(
+                &input.account_id,
+                &locale,
+                &timezone,
+                input.expected_version,
+            )?;
+        }
+        self.next_revision();
+        self.get_account_environment(&input.account_id)
+    }
+
+    pub fn reset_account_environment(
+        &self,
+        input: &EnvironmentResetInput,
+    ) -> Result<EnvironmentStateResultDto, CoreError> {
+        {
+            let repo = self.lock_repo()?;
+            if repo
+                .get_account(&input.account_id, &self.sealing)?
+                .is_none()
+            {
+                return Err(CoreError::not_found("账号不存在"));
+            }
+            repo.reset_account_environment(&input.account_id, input.expected_version)?;
+        }
+        self.next_revision();
+        self.get_account_environment(&input.account_id)
+    }
+
+    /// 异步优雅退出：先经 CDP 关闭所有打开网页、临时窗口与受管 `BrowserRun`（确保 Profile 落盘与进程树归零），
+    /// 再取消在途查询、关闭 IMAP、停止所有 `mihomo` 边车并执行 WAL checkpoint(TRUNCATE)。
+    pub async fn shutdown_async(&self) -> Result<(), CoreError> {
+        self.browser_launcher.begin_shutdown();
+        self.shutdown_cancel.cancel();
+        self.browser_launcher.drain_identity_probes().await;
+        self.open_pages.close_all().await;
+        self.temporary_windows.shutdown().await;
+        self.browser_runs.close_all("app-shutdown").await;
+        self.shutdown()
+    }
+
+    /// 退出前收尾：取消在途查询、关闭 IMAP 协调器、强收残留浏览器进程树、停止所有受管 `mihomo` 边车，再执行 WAL checkpoint(TRUNCATE)。
     pub fn shutdown(&self) -> Result<(), CoreError> {
+        self.browser_launcher.begin_shutdown();
+        self.shutdown_cancel.cancel();
         if let Ok(mut guard) = self.account_query_cancel.lock() {
             if let Some(cancel) = guard.take() {
                 cancel.cancel();
             }
         }
         self.inbox_registry.dispose_all_sync();
+        self.browser_runs.terminate_all_sync();
         self.proxies.stop_all();
         let repo = self.lock_repo()?;
         let _ = repo.checkpoint_truncate()?;

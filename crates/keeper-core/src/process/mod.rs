@@ -137,6 +137,14 @@ impl ManagedProcess {
         self.inner.process_ids()
     }
 
+    /// 检查整个受管进程树是否已完全清空（零残留）。
+    ///
+    /// - Windows：通过 Job Object 成员列表核验计数为 0（含所有孙进程）；
+    /// - Unix：先 `try_wait()` 回收组长，再以 `kill(-pgid, 0) == ESRCH` 核验整个进程组清空。
+    pub fn is_tree_empty(&self) -> Result<bool, ProcessError> {
+        self.inner.is_tree_empty()
+    }
+
     /// 探测本纳管容器内全部进程正在监听的 `127.0.0.1` TCP 端口（去重排序）。
     ///
     /// Windows 通过 `GetExtendedTcpTable(TCP_TABLE_OWNER_PID_LISTENER)` 精确匹配；

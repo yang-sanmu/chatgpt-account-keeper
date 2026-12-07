@@ -37,7 +37,7 @@ it("saves a versioned fixed environment and explicitly restores inheritance", as
   expect(await screen.findByRole("status")).toHaveTextContent("待生效：版本 1");
   fireEvent.click(screen.getByRole("button", { name: "恢复继承" }));
   await waitFor(() => expect(reset).toEqual({ accountId: "a", expectedVersion: 1 }));
-  expect(tauri.calls.filter(c => c.command === "agent_call" && c.args?.method === "environments.update")[0]?.args?.commandId).toBeTruthy();
+  expect(tauri.calls.filter(c => c.command === "core_environments_update")).toHaveLength(1);
 });
 
 it("serializes queries across cards and does not query while the native window is hidden", async () => {

@@ -6,10 +6,6 @@
       "release-resources/config/selectors.json": "config/selectors.json",
       "release-resources/licenses/mihomo-GPL-3.0.txt": "licenses/mihomo-GPL-3.0.txt",
       "release-resources/licenses/runtime-versions.json": "licenses/runtime-versions.json",
-      "release-resources/licenses/LICENSE": "licenses/LICENSE",
-      "release-resources/licenses/THIRD_PARTY_NOTICES.md": "licenses/THIRD_PARTY_NOTICES.md",
-      "release-resources/licenses/PRIVACY.md": "licenses/PRIVACY.md",
-      "release-resources/licenses/SOURCE.md": "licenses/SOURCE.md",
       "release-resources/SHA256SUMS": "SHA256SUMS"
     }
   }

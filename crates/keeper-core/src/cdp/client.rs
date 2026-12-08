@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_util::sync::CancellationToken;
 use url::Url;
@@ -110,11 +111,16 @@ impl CdpClient {
     pub async fn connect(ws_url: &str, timeout: Duration) -> Result<Self, CdpError> {
         validate_loopback_ws_url(ws_url)?;
 
-        let (ws_stream, _) =
-            tokio::time::timeout(timeout, tokio_tungstenite::connect_async(ws_url))
-                .await
-                .map_err(|_| CdpError::Timeout("连接 Chrome CDP WebSocket 超时".into()))?
-                .map_err(|e| CdpError::Transport(format!("连接 Chrome CDP WebSocket 失败：{e}")))?;
+        let ws_config = WebSocketConfig::default()
+            .max_message_size(Some(64 << 20))
+            .max_frame_size(Some(64 << 20));
+        let (ws_stream, _) = tokio::time::timeout(
+            timeout,
+            tokio_tungstenite::connect_async_with_config(ws_url, Some(ws_config), false),
+        )
+        .await
+        .map_err(|_| CdpError::Timeout("连接 Chrome CDP WebSocket 超时".into()))?
+        .map_err(|e| CdpError::Transport(format!("连接 Chrome CDP WebSocket 失败：{e}")))?;
 
         let (mut ws_sink, mut ws_read) = ws_stream.split();
         let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<OutboundMessage>();
@@ -554,6 +560,307 @@ impl CdpClient {
         self.send_cancellable(
             "Input.insertText",
             json!({ "text": text }),
+            Some(session_id),
+            Duration::from_secs(5),
+            cancel,
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub async fn current_url(
+        &self,
+        session_id: &str,
+        cancel: &CancellationToken,
+    ) -> Result<String, CdpError> {
+        let val = self
+            .evaluate(
+                session_id,
+                "location.href",
+                false,
+                Duration::from_secs(5),
+                cancel,
+            )
+            .await?;
+        Ok(val.as_str().unwrap_or("").to_string())
+    }
+
+    pub async fn bring_to_front(
+        &self,
+        session_id: &str,
+        cancel: &CancellationToken,
+    ) -> Result<(), CdpError> {
+        self.send_cancellable(
+            "Page.bringToFront",
+            json!({}),
+            Some(session_id),
+            Duration::from_secs(5),
+            cancel,
+        )
+        .await?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn press_key(
+        &self,
+        session_id: &str,
+        key: &str,
+        code: &str,
+        windows_vk: i64,
+        modifiers: i64,
+        text: Option<&str>,
+        cancel: &CancellationToken,
+    ) -> Result<(), CdpError> {
+        let mut down = json!({
+            "type": if text.is_some() { "keyDown" } else { "rawKeyDown" },
+            "key": key,
+            "code": code,
+            "windowsVirtualKeyCode": windows_vk,
+            "nativeVirtualKeyCode": windows_vk,
+            "modifiers": modifiers,
+        });
+        if let Some(t) = text {
+            down["text"] = json!(t);
+            down["unmodifiedText"] = json!(t);
+        }
+        self.dispatch_key_event(session_id, down, cancel).await?;
+        self.dispatch_key_event(
+            session_id,
+            json!({
+                "type": "keyUp",
+                "key": key,
+                "code": code,
+                "windowsVirtualKeyCode": windows_vk,
+                "nativeVirtualKeyCode": windows_vk,
+                "modifiers": modifiers,
+            }),
+            cancel,
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// 在当前聚焦元素上发送全选（Ctrl+A / macOS Meta+A）+ Backspace 清空输入。
+    pub async fn select_all_and_delete(
+        &self,
+        session_id: &str,
+        cancel: &CancellationToken,
+    ) -> Result<(), CdpError> {
+        // CDP modifiers: Alt=1, Ctrl=2, Meta=4, Shift=8
+        let modifier = if cfg!(target_os = "macos") { 4 } else { 2 };
+        let commands = ["selectAll"];
+        self.dispatch_key_event(
+            session_id,
+            json!({
+                "type": "rawKeyDown",
+                "key": "a",
+                "code": "KeyA",
+                "windowsVirtualKeyCode": 65,
+                "nativeVirtualKeyCode": 65,
+                "modifiers": modifier,
+                "commands": commands,
+            }),
+            cancel,
+        )
+        .await?;
+        self.dispatch_key_event(
+            session_id,
+            json!({
+                "type": "keyUp",
+                "key": "a",
+                "code": "KeyA",
+                "windowsVirtualKeyCode": 65,
+                "nativeVirtualKeyCode": 65,
+                "modifiers": modifier,
+            }),
+            cancel,
+        )
+        .await?;
+        self.press_key(session_id, "Backspace", "Backspace", 8, 0, None, cancel)
+            .await?;
+        Ok(())
+    }
+
+    /// 插入可能包含换行的文本（行间用 Shift+Enter，兼容 `<textarea>` 与 ProseMirror `contenteditable`）。
+    pub async fn insert_multiline_text(
+        &self,
+        session_id: &str,
+        text: &str,
+        cancel: &CancellationToken,
+    ) -> Result<(), CdpError> {
+        let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+        let lines: Vec<&str> = normalized.split('\n').collect();
+        for (idx, line) in lines.iter().enumerate() {
+            if !line.is_empty() {
+                self.insert_text(session_id, line, cancel).await?;
+            }
+            if idx + 1 < lines.len() {
+                self.press_key(session_id, "Enter", "Enter", 13, 8, Some("\r"), cancel)
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// 刷新当前页面并等待生命周期事件。
+    pub async fn reload_and_wait(
+        &self,
+        session_id: &str,
+        wait_until: WaitUntil,
+        timeout: Duration,
+        cancel: &CancellationToken,
+    ) -> Result<(), CdpError> {
+        if cancel.is_cancelled() {
+            return Err(CdpError::Cancelled);
+        }
+        let deadline = Instant::now() + timeout;
+        let mut rx = self.subscribe();
+        self.send_cancellable(
+            "Page.enable",
+            json!({}),
+            Some(session_id),
+            Duration::from_secs(5),
+            cancel,
+        )
+        .await?;
+        self.send_cancellable(
+            "Page.setLifecycleEventsEnabled",
+            json!({ "enabled": true }),
+            Some(session_id),
+            Duration::from_secs(5),
+            cancel,
+        )
+        .await?;
+        let frame_tree = self
+            .send_cancellable(
+                "Page.getFrameTree",
+                json!({}),
+                Some(session_id),
+                Duration::from_secs(5),
+                cancel,
+            )
+            .await?;
+        let main_frame_id = frame_tree
+            .pointer("/frameTree/frame/id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+
+        self.send_cancellable(
+            "Page.reload",
+            json!({}),
+            Some(session_id),
+            deadline
+                .saturating_duration_since(Instant::now())
+                .max(Duration::from_millis(500)),
+            cancel,
+        )
+        .await?;
+
+        if wait_until == WaitUntil::Commit {
+            return Ok(());
+        }
+        let target_event = match wait_until {
+            WaitUntil::Commit => return Ok(()),
+            WaitUntil::DomContentLoaded => "DOMContentLoaded",
+            WaitUntil::Load => "load",
+        };
+        loop {
+            if cancel.is_cancelled() {
+                return Err(CdpError::Cancelled);
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(CdpError::Timeout(format!(
+                    "页面刷新等待 {target_event} 超过 {}ms",
+                    timeout.as_millis()
+                )));
+            }
+            tokio::select! {
+                _ = cancel.cancelled() => return Err(CdpError::Cancelled),
+                _ = self.wait_closed() => {
+                    return Err(CdpError::Transport("刷新期间 CDP 连接已关闭".into()));
+                }
+                recv = tokio::time::timeout(remaining, rx.recv()) => {
+                    match recv {
+                        Ok(Ok(evt))
+                            if evt.session_id.as_deref() == Some(session_id)
+                                && evt.method == "Page.lifecycleEvent"
+                                && (main_frame_id.is_empty()
+                                    || evt.params.get("frameId").and_then(Value::as_str) == Some(main_frame_id.as_str()))
+                                && evt.params.get("name").and_then(Value::as_str) == Some(target_event) =>
+                        {
+                            return Ok(());
+                        }
+                        Ok(Ok(evt))
+                            if evt.method == "Target.detachedFromTarget"
+                                && evt.params.get("sessionId").and_then(Value::as_str) == Some(session_id) =>
+                        {
+                            return Err(CdpError::Transport("刷新期间页面已关闭".into()));
+                        }
+                        Ok(Ok(_)) | Ok(Err(broadcast::error::RecvError::Lagged(_))) => continue,
+                        Ok(Err(broadcast::error::RecvError::Closed)) => {
+                            return Err(CdpError::Transport("刷新期间 CDP 连接已关闭".into()));
+                        }
+                        Err(_) => {
+                            return Err(CdpError::Timeout(format!(
+                                "页面刷新等待 {target_event} 超过 {}ms",
+                                timeout.as_millis()
+                            )));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    pub async fn clear_browser_cookies(
+        &self,
+        session_id: &str,
+        cancel: &CancellationToken,
+    ) -> Result<(), CdpError> {
+        self.send_cancellable(
+            "Network.clearBrowserCookies",
+            json!({}),
+            Some(session_id),
+            Duration::from_secs(5),
+            cancel,
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub async fn get_all_cookies(
+        &self,
+        session_id: &str,
+        cancel: &CancellationToken,
+    ) -> Result<Vec<Value>, CdpError> {
+        let res = self
+            .send_cancellable(
+                "Storage.getCookies",
+                json!({}),
+                Some(session_id),
+                Duration::from_secs(5),
+                cancel,
+            )
+            .await?;
+        Ok(res
+            .get("cookies")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default())
+    }
+
+    pub async fn clear_data_for_origin(
+        &self,
+        session_id: &str,
+        origin: &str,
+        cancel: &CancellationToken,
+    ) -> Result<(), CdpError> {
+        self.send_cancellable(
+            "Storage.clearDataForOrigin",
+            json!({ "origin": origin, "storageTypes": "all" }),
             Some(session_id),
             Duration::from_secs(5),
             cancel,

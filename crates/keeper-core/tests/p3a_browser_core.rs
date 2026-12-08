@@ -655,6 +655,7 @@ async fn cdp_barrier_orders_resume_propagates_failure_and_navigate_aborts_on_ws_
             timezone_id: Some("Invalid/Zone".into()),
             locale: None,
             strip_webdriver: false,
+            enable_network: false,
         },
         &cancel,
     )

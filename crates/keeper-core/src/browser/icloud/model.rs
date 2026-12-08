@@ -1,0 +1,858 @@
+//! iCloud 隐藏邮件地址数据模型、输入校验、列表解析、冷却计算与错误分类（严格对齐 `src/icloud/model.js`）。
+
+use std::collections::{HashMap, HashSet};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::sync::LazyLock;
+use time::format_description::well_known::Rfc3339;
+use time::OffsetDateTime;
+
+use crate::dto::{IcloudConfigDto, IcloudEmailDto, IcloudHistoryEntryDto};
+use crate::error::{codes, CoreError};
+
+pub const HOUR_MS: i64 = 60 * 60 * 1_000;
+const MIN_RETRY_AFTER_MS: i64 = 60_000;
+const ROLLING_CAP_PER_HOUR: usize = 5;
+const MAX_DELETE_BATCH: usize = 1_000;
+
+static EMAIL_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[^\s@]+@[^\s@]+\.[^\s@]+$").unwrap());
+static LIMIT_TEXT_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)reached the limit|limit.*reach|maximum|quota|too many|rate.?limit|throttl|已达.*上限|上限|达到.*(?:限额|限制)|过于频繁|太多.*地址",
+    )
+    .unwrap()
+});
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IcloudError {
+    pub kind: String,
+    pub message: String,
+    pub retry_at: Option<i64>,
+    pub creation_rejected: bool,
+}
+
+impl IcloudError {
+    pub fn new(kind: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            kind: kind.into(),
+            message: message.into(),
+            retry_at: None,
+            creation_rejected: false,
+        }
+    }
+
+    pub fn with_retry_at(
+        kind: impl Into<String>,
+        message: impl Into<String>,
+        retry_at: Option<i64>,
+    ) -> Self {
+        Self {
+            kind: kind.into(),
+            message: message.into(),
+            retry_at,
+            creation_rejected: false,
+        }
+    }
+
+    pub fn rejected(mut self) -> Self {
+        self.creation_rejected = true;
+        self
+    }
+}
+
+impl std::fmt::Display for IcloudError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.message)
+    }
+}
+
+impl std::error::Error for IcloudError {}
+
+impl From<IcloudError> for CoreError {
+    fn from(err: IcloudError) -> Self {
+        match err.kind.as_str() {
+            "validation" => CoreError::validation(err.message),
+            "rate_limit" | "limit" => CoreError::new(codes::RESOURCE_BUSY, err.message, true),
+            "timeout" => CoreError::new(codes::TIMEOUT, err.message, true),
+            "cancelled" => CoreError::new(codes::CANCELLED, err.message, false),
+            _ => CoreError::internal(err.message),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IcloudStoredConfig {
+    pub enabled: bool,
+    pub mode: String,
+    pub batch_size: u32,
+    pub interval_minutes: u32,
+    pub label: String,
+    pub note: String,
+    pub network_mode: String,
+}
+
+impl Default for IcloudStoredConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            mode: "until_limit".into(),
+            batch_size: 5,
+            interval_minutes: 61,
+            label: "G".into(),
+            note: String::new(),
+            network_mode: "direct".into(),
+        }
+    }
+}
+
+impl IcloudStoredConfig {
+    pub fn to_dto(&self) -> IcloudConfigDto {
+        IcloudConfigDto {
+            enabled: self.enabled,
+            mode: Some(self.mode.clone()),
+            batch_size: Some(self.batch_size),
+            interval_minutes: self.interval_minutes,
+            label: self.label.clone(),
+            note: self.note.clone(),
+            network_mode: self.network_mode.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingCreateIntent {
+    pub email: String,
+    pub at: i64,
+    #[serde(default)]
+    pub confirmed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingDeleteIntent {
+    pub id: String,
+    pub email: String,
+}
+
+/// 持久化在 SQLite `icloud_state(id=1).data_json` 的完整结构（与旧 Node 版本完全兼容）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IcloudStoredData {
+    #[serde(default)]
+    pub version: u32,
+    #[serde(default)]
+    pub account_key: Option<String>,
+    #[serde(default = "default_raw_config_value")]
+    pub config: Value,
+    #[serde(default = "default_status")]
+    pub status: String,
+    #[serde(default)]
+    pub next_run_at: Option<i64>,
+    #[serde(default)]
+    pub cooldown_until: Option<i64>,
+    #[serde(default)]
+    pub last_sync_at: Option<i64>,
+    #[serde(default)]
+    pub last_message: String,
+    #[serde(default)]
+    pub failures: u32,
+    #[serde(default)]
+    pub attempts: Vec<i64>,
+    #[serde(default)]
+    pub pending_create: Option<PendingCreateIntent>,
+    #[serde(default)]
+    pub pending_delete: Option<PendingDeleteIntent>,
+    #[serde(default)]
+    pub emails: Vec<IcloudEmailDto>,
+    #[serde(default)]
+    pub history: Vec<IcloudHistoryEntryDto>,
+}
+
+fn default_raw_config_value() -> Value {
+    serde_json::to_value(IcloudStoredConfig::default()).unwrap_or(Value::Null)
+}
+
+fn default_status() -> String {
+    "not_logged_in".into()
+}
+
+impl Default for IcloudStoredData {
+    fn default() -> Self {
+        Self {
+            version: 1,
+            account_key: None,
+            config: default_raw_config_value(),
+            status: "not_logged_in".into(),
+            next_run_at: None,
+            cooldown_until: None,
+            last_sync_at: None,
+            last_message: String::new(),
+            failures: 0,
+            attempts: Vec::new(),
+            pending_create: None,
+            pending_delete: None,
+            emails: Vec::new(),
+            history: Vec::new(),
+        }
+    }
+}
+
+impl IcloudStoredData {
+    /// 解析存储配置：老版本缺失 `mode`/`batchSize` 时回退到 `"single"` 与 `5`（对齐 `src/icloud/manager.js:17`）。
+    pub fn parsed_config(&self) -> IcloudStoredConfig {
+        let mut obj = self.config.as_object().cloned().unwrap_or_default();
+        if !obj.contains_key("mode") {
+            obj.insert("mode".into(), Value::String("single".into()));
+        }
+        if !obj.contains_key("batchSize") {
+            obj.insert("batchSize".into(), Value::from(5u32));
+        }
+        let val = Value::Object(obj);
+        validate_icloud_config(&val, None).unwrap_or_default()
+    }
+
+    pub fn set_config(&mut self, cfg: &IcloudStoredConfig) {
+        if let Ok(v) = serde_json::to_value(cfg) {
+            self.config = v;
+        }
+    }
+}
+
+pub fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64
+}
+
+pub fn ms_to_iso(ms: Option<i64>) -> Option<String> {
+    let ms = ms?;
+    let nanos = (ms as i128) * 1_000_000;
+    OffsetDateTime::from_unix_timestamp_nanos(nanos)
+        .ok()
+        .and_then(|dt| dt.format(&Rfc3339).ok())
+}
+
+pub fn iso_to_ms(iso: &str) -> Option<i64> {
+    OffsetDateTime::parse(iso, &Rfc3339)
+        .ok()
+        .map(|dt| (dt.unix_timestamp_nanos() / 1_000_000) as i64)
+}
+
+/// 校验并归一化 iCloud 配置；若调用方省略 `mode` 或 `batchSize`，沿用 `previous` 的既有策略。
+pub fn validate_icloud_config(
+    raw: &Value,
+    previous: Option<&IcloudStoredConfig>,
+) -> Result<IcloudStoredConfig, IcloudError> {
+    let obj = raw
+        .as_object()
+        .ok_or_else(|| IcloudError::new("validation", "iCloud 配置必须是对象"))?;
+    let enabled = obj
+        .get("enabled")
+        .and_then(Value::as_bool)
+        .ok_or_else(|| IcloudError::new("validation", "enabled 必须是布尔值"))?;
+    let mode = match obj.get("mode") {
+        Some(v) => v
+            .as_str()
+            .filter(|s| matches!(*s, "single" | "batch" | "until_limit"))
+            .map(ToString::to_string)
+            .ok_or_else(|| {
+                IcloudError::new("validation", "mode 必须是 single、batch 或 until_limit")
+            })?,
+        None => previous
+            .map(|p| p.mode.clone())
+            .unwrap_or_else(|| "single".into()),
+    };
+    let batch_size = match obj.get("batchSize") {
+        Some(v) => {
+            let n = v
+                .as_u64()
+                .ok_or_else(|| IcloudError::new("validation", "batchSize 必须是 1 到 5 的整数"))?;
+            if !(1..=5).contains(&n) {
+                return Err(IcloudError::new(
+                    "validation",
+                    "batchSize 必须是 1 到 5 的整数",
+                ));
+            }
+            n as u32
+        }
+        None => previous.map(|p| p.batch_size).unwrap_or(5),
+    };
+    let interval_minutes = obj
+        .get("intervalMinutes")
+        .and_then(Value::as_u64)
+        .filter(|n| (1..=1440).contains(n))
+        .map(|n| n as u32)
+        .ok_or_else(|| IcloudError::new("validation", "intervalMinutes 必须是 1 到 1440 的整数"))?;
+    let raw_label = obj
+        .get("label")
+        .and_then(Value::as_str)
+        .ok_or_else(|| IcloudError::new("validation", "固定标签必填，最多 100 个字符"))?;
+    let trimmed_label = raw_label.trim();
+    if trimmed_label.is_empty() || raw_label.encode_utf16().count() > 100 {
+        return Err(IcloudError::new(
+            "validation",
+            "固定标签必填，最多 100 个字符",
+        ));
+    }
+    let label = trimmed_label.to_string();
+    let note = match obj.get("note") {
+        None | Some(Value::Null) => String::new(),
+        Some(v) => {
+            let s = v
+                .as_str()
+                .ok_or_else(|| IcloudError::new("validation", "固定备注必须是字符串"))?;
+            if s.encode_utf16().count() > 1000 {
+                return Err(IcloudError::new(
+                    "validation",
+                    "固定 iCloud 备注最多 1000 个字符",
+                ));
+            }
+            s.to_string()
+        }
+    };
+    let network_mode = obj
+        .get("networkMode")
+        .and_then(Value::as_str)
+        .filter(|s| matches!(*s, "direct" | "inherit" | "system"))
+        .map(ToString::to_string)
+        .ok_or_else(|| {
+            IcloudError::new("validation", "networkMode 必须是 direct、inherit 或 system")
+        })?;
+
+    Ok(IcloudStoredConfig {
+        enabled,
+        mode,
+        batch_size,
+        interval_minutes,
+        label,
+        note,
+        network_mode,
+    })
+}
+
+/// 整批校验待删除邮箱列表（1..=1000 个合法邮箱，按小写去重并保持顺序）。
+pub fn validate_delete_emails(emails: &[String]) -> Result<Vec<String>, IcloudError> {
+    if emails.is_empty() || emails.len() > MAX_DELETE_BATCH {
+        return Err(IcloudError::new(
+            "validation",
+            format!("待删除邮箱数量需在 1 到 {MAX_DELETE_BATCH} 之间"),
+        ));
+    }
+    let mut seen = HashSet::with_capacity(emails.len());
+    let mut out = Vec::with_capacity(emails.len());
+    for raw in emails {
+        let normalized = raw.trim().to_ascii_lowercase();
+        if !EMAIL_RE.is_match(&normalized) {
+            return Err(IcloudError::new(
+                "validation",
+                format!("待删除邮箱格式无效：{raw}"),
+            ));
+        }
+        if seen.insert(normalized.clone()) {
+            out.push(normalized);
+        }
+    }
+    if out.is_empty() {
+        return Err(IcloudError::new("validation", "请至少提供一个待删除邮箱"));
+    }
+    Ok(out)
+}
+
+/// 计算 Apple 账号防混用指纹：`SHA-256("cn:<dsid>" | "global:<dsid>")`。
+pub fn compute_account_key(hostname: &str, dsid: &str) -> String {
+    let region = if hostname.to_ascii_lowercase().ends_with(".cn") {
+        "cn"
+    } else {
+        "global"
+    };
+    let input = format!("{region}:{dsid}");
+    hex::encode(Sha256::digest(input.as_bytes()))
+}
+
+/// 严格校验并解析 iCloud `/hme/list` JSON 响应（不完整/重复 ID/异常字段直接抛 `format` 错误）。
+pub fn parse_icloud_list(body: &Value) -> Result<Vec<IcloudEmailDto>, IcloudError> {
+    if body.get("success").and_then(Value::as_bool) != Some(true) {
+        return Err(IcloudError::new("format", "iCloud 列表响应格式无效"));
+    }
+    let arr = body
+        .pointer("/result/hmeEmails")
+        .and_then(Value::as_array)
+        .ok_or_else(|| IcloudError::new("format", "iCloud 列表响应缺少 hmeEmails"))?;
+
+    let mut seen_ids = HashSet::with_capacity(arr.len());
+    let mut seen_emails = HashSet::with_capacity(arr.len());
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let obj = item
+            .as_object()
+            .ok_or_else(|| IcloudError::new("format", "iCloud 列表项格式无效"))?;
+        let id = obj
+            .get("anonymousId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && s.len() <= 200)
+            .ok_or_else(|| IcloudError::new("format", "iCloud 列表项缺少有效 anonymousId"))?
+            .to_string();
+        if !seen_ids.insert(id.clone()) {
+            return Err(IcloudError::new("format", "iCloud 列表包含重复的邮箱 ID"));
+        }
+        let email = obj
+            .get("hme")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| s.len() <= 320 && EMAIL_RE.is_match(s))
+            .ok_or_else(|| IcloudError::new("format", "iCloud 列表项包含无效邮箱地址"))?
+            .to_string();
+        if !seen_emails.insert(email.to_ascii_lowercase()) {
+            return Err(IcloudError::new("format", "iCloud 列表包含重复的邮箱地址"));
+        }
+        let is_active = obj
+            .get("isActive")
+            .and_then(Value::as_bool)
+            .ok_or_else(|| IcloudError::new("format", "iCloud 列表项 isActive 类型无效"))?;
+        let create_ts = obj
+            .get("createTimestamp")
+            .and_then(Value::as_f64)
+            .filter(|n| n.is_finite() && *n >= 0.0 && n.fract() == 0.0)
+            .ok_or_else(|| IcloudError::new("format", "iCloud 列表项 createTimestamp 无效"))?;
+        let created_at = ms_to_iso(Some(create_ts as i64))
+            .ok_or_else(|| IcloudError::new("format", "iCloud 列表项创建时间超出范围"))?;
+        let label = obj
+            .get("label")
+            .and_then(Value::as_str)
+            .ok_or_else(|| IcloudError::new("format", "iCloud 列表项 label 类型无效"))?
+            .to_string();
+        let cloud_note = obj
+            .get("note")
+            .and_then(Value::as_str)
+            .ok_or_else(|| IcloudError::new("format", "iCloud 列表项 note 类型无效"))?
+            .to_string();
+
+        out.push(IcloudEmailDto {
+            id,
+            email,
+            label,
+            cloud_note,
+            local_note: String::new(),
+            usage: "unknown".into(),
+            remote_state: if is_active { "active" } else { "inactive" }.into(),
+            created_at,
+        });
+    }
+    out.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+    Ok(out)
+}
+
+/// 合并远端列表与本地元数据：保留 `localNote` / `usage`，仅将刚确认创建的地址标为 `unused`，远端消失项标为 `missing`。
+pub fn merge_icloud_emails(
+    existing: &[IcloudEmailDto],
+    remote: &[IcloudEmailDto],
+    created_email: Option<&str>,
+) -> Vec<IcloudEmailDto> {
+    let created_low = created_email.map(|s| s.trim().to_ascii_lowercase());
+    let prev_by_id: HashMap<&str, &IcloudEmailDto> =
+        existing.iter().map(|e| (e.id.as_str(), e)).collect();
+    let mut remote_ids = HashSet::with_capacity(remote.len());
+    let mut merged = Vec::with_capacity(remote.len().max(existing.len()));
+
+    for row in remote {
+        remote_ids.insert(row.id.as_str());
+        let prev = prev_by_id.get(row.id.as_str()).copied();
+        let is_just_created = created_low
+            .as_deref()
+            .is_some_and(|c| c == row.email.to_ascii_lowercase());
+        let usage = match prev {
+            Some(p) => p.usage.clone(),
+            None if is_just_created => "unused".into(),
+            None => "unknown".into(),
+        };
+        let local_note = prev.map(|p| p.local_note.clone()).unwrap_or_default();
+        merged.push(IcloudEmailDto {
+            id: row.id.clone(),
+            email: row.email.clone(),
+            label: row.label.clone(),
+            cloud_note: row.cloud_note.clone(),
+            local_note,
+            usage,
+            remote_state: row.remote_state.clone(),
+            created_at: row.created_at.clone(),
+        });
+    }
+
+    for prev in existing {
+        if !remote_ids.contains(prev.id.as_str()) {
+            let mut missing = prev.clone();
+            missing.remote_state = "missing".into();
+            merged.push(missing);
+        }
+    }
+
+    merged.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+    merged
+}
+
+/// 解析 HTTP `Retry-After`（支持秒数与 HTTP Date，沿用旧版 1 分钟下限）。
+pub fn retry_after_time(raw: Option<&str>, now: i64) -> Option<i64> {
+    let text = raw?.trim();
+    if text.is_empty() {
+        return None;
+    }
+    if let Ok(seconds) = text.parse::<f64>() {
+        if seconds.is_finite() && seconds >= 0.0 {
+            return Some((now + (seconds * 1_000.0) as i64).max(now + MIN_RETRY_AFTER_MS));
+        }
+    }
+    if let Ok(dt) = OffsetDateTime::parse(text, &time::format_description::well_known::Rfc2822) {
+        let ms = (dt.unix_timestamp_nanos() / 1_000_000) as i64;
+        return Some(ms.max(now + MIN_RETRY_AFTER_MS));
+    }
+    None
+}
+
+/// 分类 iCloud HME 接口失败（严格对齐 `src/icloud/model.js:classifyIcloudFailure`）：
+/// - `401 / 403 / 421 / 450` -> `auth`
+/// - `429` -> `rate_limit`（尊重有效 `Retry-After` 且设 1 分钟下限，缺失或无效回退 1 小时）
+/// - JSON `error.errorCode == "-41015"` 或限额文案 -> `limit`（冷却至少 1 小时或更长 `Retry-After`）
+/// - 绝不把普通 503 通用重试文案或用户自定义标签/备注文本误判为限额。
+pub fn classify_icloud_failure(
+    status: Option<u16>,
+    body: Option<&Value>,
+    retry_after: Option<&str>,
+    now: i64,
+) -> Option<IcloudError> {
+    if let Some(code) = status {
+        if matches!(code, 401 | 403 | 421 | 450) {
+            return Some(IcloudError::new(
+                "auth",
+                "iCloud 登录已失效或需要重新验证，请打开 iCloud 浏览器手动登录",
+            ));
+        }
+        if code == 429 {
+            let retry_at = retry_after_time(retry_after, now).unwrap_or(now + HOUR_MS);
+            return Some(IcloudError::with_retry_at(
+                "rate_limit",
+                "iCloud 提示请求过于频繁（429），已进入冷却等待",
+                Some(retry_at),
+            ));
+        }
+    }
+
+    if let Some(val) = body {
+        let success = val.get("success").and_then(Value::as_bool);
+        let err_obj = val.get("error");
+        let reason_str = val
+            .get("reason")
+            .and_then(Value::as_str)
+            .or_else(|| err_obj.and_then(|e| e.get("errorMessage").and_then(Value::as_str)))
+            .or_else(|| err_obj.and_then(|e| e.get("message").and_then(Value::as_str)))
+            .or_else(|| val.get("errorMessage").and_then(Value::as_str))
+            .unwrap_or("");
+        let err_code = err_obj
+            .and_then(|e| e.get("errorCode"))
+            .or_else(|| val.get("errorCode"))
+            .map(|v| match v {
+                Value::String(s) => s.clone(),
+                Value::Number(n) => n.to_string(),
+                _ => String::new(),
+            })
+            .unwrap_or_default();
+
+        let body_retry_secs = err_obj
+            .and_then(|e| e.get("retryAfter"))
+            .or_else(|| val.get("retryAfter"))
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .map(|s| now + (s * 1_000.0) as i64);
+
+        let effective_retry = retry_after_time(retry_after, now)
+            .or(body_retry_secs)
+            .map(|t| t.max(now + HOUR_MS))
+            .unwrap_or(now + HOUR_MS);
+
+        if err_code == "-41015" || LIMIT_TEXT_RE.is_match(reason_str) {
+            return Some(IcloudError::with_retry_at(
+                "limit",
+                "iCloud 已达到每小时创建限额（-41015），已进入冷却等待",
+                Some(effective_retry),
+            ));
+        }
+
+        if success == Some(false) {
+            let msg = if !reason_str.trim().is_empty() {
+                format!("iCloud 拒绝了请求：{reason_str}")
+            } else if !err_code.is_empty() {
+                format!("iCloud 返回错误（{err_code}）")
+            } else {
+                "iCloud 服务暂时拒绝了操作，请稍后重试".into()
+            };
+            return Some(IcloudError::new("service", msg));
+        }
+    }
+
+    if let Some(code) = status {
+        if code >= 400 {
+            return Some(IcloudError::new(
+                "service",
+                format!("iCloud 服务返回 HTTP {code}"),
+            ));
+        }
+    }
+
+    None
+}
+
+/// 计算本地允许的下一次创建时间戳（ms）：
+/// - 始终尊重服务端 `cooldownUntil`；
+/// - `single` / `batch` 模式受本地滚动 1 小时 5 次上限约束；`until_limit` 仅尊重服务端冷却。
+pub fn next_allowed_create(data: &IcloudStoredData, now: i64) -> i64 {
+    let mut allowed = data.cooldown_until.filter(|&c| c > now).unwrap_or(0);
+    let cfg = data.parsed_config();
+    if cfg.mode != "until_limit" {
+        let mut recent: Vec<i64> = data
+            .attempts
+            .iter()
+            .copied()
+            .filter(|&at| at > now - HOUR_MS)
+            .collect();
+        recent.sort_unstable();
+        if recent.len() >= ROLLING_CAP_PER_HOUR {
+            let fifth_from_end = recent[recent.len() - ROLLING_CAP_PER_HOUR];
+            allowed = allowed.max(fifth_from_end + HOUR_MS + 1_000);
+        }
+    }
+    allowed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn validates_delete_emails_and_deduplicates_case_insensitively() {
+        let res = validate_delete_emails(&[
+            " Old@example.com ".into(),
+            "old@example.com".into(),
+            "two@icloud.com".into(),
+        ])
+        .unwrap();
+        assert_eq!(res, vec!["old@example.com", "two@icloud.com"]);
+
+        assert!(validate_delete_emails(&[]).is_err());
+        assert!(validate_delete_emails(&["bad address".into()]).is_err());
+        let too_many = vec!["a@example.com".to_string(); 1001];
+        assert!(validate_delete_emails(&too_many).is_err());
+    }
+
+    #[test]
+    fn classifies_41015_and_429_and_auth_and_account_key() {
+        let now = 1_760_000_000_000i64;
+        let err_41015 = classify_icloud_failure(
+            Some(200),
+            Some(&json!({
+                "success": false,
+                "error": { "errorCode": "-41015", "errorMessage": "limit reached", "retryAfter": 2 }
+            })),
+            None,
+            now,
+        )
+        .unwrap();
+        assert_eq!(err_41015.kind, "limit");
+        assert!(err_41015.retry_at.unwrap() >= now + HOUR_MS);
+
+        let err_429 = classify_icloud_failure(Some(429), None, Some("7200"), now).unwrap();
+        assert_eq!(err_429.kind, "rate_limit");
+        assert_eq!(err_429.retry_at, Some(now + 2 * HOUR_MS));
+
+        // 429 尊重有效 Retry-After（含 1 分钟下限），缺失或非法时回退 1 小时
+        let err_429_300 = classify_icloud_failure(Some(429), None, Some("300"), now).unwrap();
+        assert_eq!(err_429_300.kind, "rate_limit");
+        assert_eq!(err_429_300.retry_at, Some(now + 300_000));
+
+        let err_429_short = classify_icloud_failure(Some(429), None, Some("10"), now).unwrap();
+        assert_eq!(err_429_short.retry_at, Some(now + 60_000));
+
+        let err_429_missing = classify_icloud_failure(Some(429), None, None, now).unwrap();
+        assert_eq!(err_429_missing.retry_at, Some(now + HOUR_MS));
+
+        // 普通 503 中英文通用重试文案归为 service，不触发配额冷却
+        for msg in [
+            "Something went wrong. Please try again later.",
+            "服务暂时不可用，请稍后再试",
+        ] {
+            let err_503 = classify_icloud_failure(
+                Some(503),
+                Some(&json!({
+                    "success": false,
+                    "error": { "errorMessage": msg }
+                })),
+                None,
+                now,
+            )
+            .unwrap();
+            assert_eq!(err_503.kind, "service", "普通重试文案不应误判为限额：{msg}");
+            assert!(err_503.retry_at.is_none());
+        }
+
+        // 标签 100 / 备注 1000 UTF-16 码元校验契约
+        let valid_cfg = validate_icloud_config(
+            &json!({
+                "enabled": false,
+                "mode": "single",
+                "batchSize": 1,
+                "intervalMinutes": 60,
+                "label": "a".repeat(100),
+                "note": "n".repeat(1000),
+                "networkMode": "system"
+            }),
+            None,
+        )
+        .unwrap();
+        assert!(!valid_cfg.enabled);
+        assert_eq!(valid_cfg.label.len(), 100);
+        assert_eq!(valid_cfg.note.len(), 1000);
+        assert!(validate_icloud_config(
+            &json!({
+                "enabled": false,
+                "mode": "single",
+                "batchSize": 1,
+                "intervalMinutes": 60,
+                "label": "a".repeat(101),
+                "note": "",
+                "networkMode": "direct"
+            }),
+            None,
+        )
+        .is_err());
+        assert!(validate_icloud_config(
+            &json!({
+                "enabled": false,
+                "mode": "single",
+                "batchSize": 1,
+                "intervalMinutes": 60,
+                "label": "😀".repeat(51), // 102 UTF-16 code units
+                "note": "",
+                "networkMode": "direct"
+            }),
+            None,
+        )
+        .is_err());
+        assert!(validate_icloud_config(
+            &json!({
+                "enabled": false,
+                "mode": "single",
+                "batchSize": 1,
+                "intervalMinutes": 60,
+                "label": "G",
+                "note": "n".repeat(1001),
+                "networkMode": "direct"
+            }),
+            None,
+        )
+        .is_err());
+
+        let err_auth = classify_icloud_failure(Some(401), None, None, now).unwrap();
+        assert_eq!(err_auth.kind, "auth");
+
+        let k_cn = compute_account_key("p203-maildomainws.icloud.com.cn", "123");
+        let k_global = compute_account_key("p203-maildomainws.icloud.com", "123");
+        assert_ne!(k_cn, k_global);
+        assert_eq!(k_cn.len(), 64);
+    }
+
+    #[test]
+    fn parses_list_and_merges_local_metadata() {
+        let body = json!({
+            "success": true,
+            "result": {
+                "hmeEmails": [
+                    {
+                        "anonymousId": "id1",
+                        "hme": "a@icloud.com",
+                        "label": "G",
+                        "note": "云端",
+                        "isActive": true,
+                        "createTimestamp": 1792600000000.0
+                    }
+                ]
+            }
+        });
+        let rows = parse_icloud_list(&body).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].remote_state, "active");
+        assert_eq!(rows[0].usage, "unknown");
+
+        let mut existing = rows.clone();
+        existing[0].local_note = "本地备注".into();
+        existing[0].usage = "used".into();
+        let merged = merge_icloud_emails(&existing, &[], None);
+        assert_eq!(merged[0].remote_state, "missing");
+        assert_eq!(merged[0].local_note, "本地备注");
+        assert_eq!(merged[0].usage, "used");
+    }
+
+    #[test]
+    fn parse_icloud_list_rejects_missing_label_note_and_duplicate_emails() {
+        let missing_label = json!({
+            "success": true,
+            "result": {
+                "hmeEmails": [{
+                    "anonymousId": "id1",
+                    "hme": "a@icloud.com",
+                    "note": "",
+                    "isActive": true,
+                    "createTimestamp": 1792600000000.0
+                }]
+            }
+        });
+        assert!(parse_icloud_list(&missing_label).is_err());
+
+        let bad_note = json!({
+            "success": true,
+            "result": {
+                "hmeEmails": [{
+                    "anonymousId": "id1",
+                    "hme": "a@icloud.com",
+                    "label": "G",
+                    "note": 123,
+                    "isActive": true,
+                    "createTimestamp": 1792600000000.0
+                }]
+            }
+        });
+        assert!(parse_icloud_list(&bad_note).is_err());
+
+        let dup_email = json!({
+            "success": true,
+            "result": {
+                "hmeEmails": [
+                    {
+                        "anonymousId": "id1",
+                        "hme": "Dup@icloud.com",
+                        "label": "G",
+                        "note": "",
+                        "isActive": true,
+                        "createTimestamp": 1792600000000.0
+                    },
+                    {
+                        "anonymousId": "id2",
+                        "hme": "dup@icloud.com",
+                        "label": "G",
+                        "note": "",
+                        "isActive": true,
+                        "createTimestamp": 1792600001000.0
+                    }
+                ]
+            }
+        });
+        assert!(parse_icloud_list(&dup_email).is_err());
+    }
+}

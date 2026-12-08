@@ -204,6 +204,7 @@ async fn real_chrome_headless_identity_scripts_manual_and_job_hard_kill_smoke() 
                     no_proxy_server: true,
                 },
                 environment_snapshot: None,
+                enable_network: false,
             },
             &cancel,
         )
@@ -314,6 +315,7 @@ async fn real_chrome_headless_identity_scripts_manual_and_job_hard_kill_smoke() 
                     no_proxy_server: true,
                 },
                 environment_snapshot: None,
+                enable_network: false,
             },
             &cancel,
         )

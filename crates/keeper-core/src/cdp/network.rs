@@ -26,6 +26,7 @@ pub struct CapturedExchange {
     pub method: String,
     pub post_data: Option<String>,
     pub status: Option<u16>,
+    pub headers: HashMap<String, String>,
     pub body: Option<String>,
     pub loading_failed: Option<String>,
 }
@@ -35,24 +36,53 @@ struct PendingNetRequest {
     method: String,
     post_data: Option<String>,
     status: Option<u16>,
+    headers: HashMap<String, String>,
 }
 
-/// 按 `(sessionId, requestId)` 采集匹配 URL 片段的网络请求与响应体。
+/// 按 `(sessionId, requestId)` 采集匹配 URL 的网络请求与响应体。
 pub struct NetworkCollector {
     exchanges: Arc<Mutex<Vec<CapturedExchange>>>,
     notify: Arc<Notify>,
+    exchange_tx: broadcast::Sender<CapturedExchange>,
     abort: AbortHandle,
 }
 
 impl NetworkCollector {
     pub fn start(client: CdpClient, url_substring: impl Into<String>) -> Self {
+        let filter = url_substring.into();
+        Self::start_matching(client, move |url| {
+            filter.is_empty() || url.contains(&filter)
+        })
+    }
+
+    pub fn start_matching<F>(client: CdpClient, matcher: F) -> Self
+    where
+        F: Fn(&str) -> bool + Send + Sync + 'static,
+    {
+        Self::start_with_history(client, matcher, true)
+    }
+
+    /// 流式采集模式：仅通过 `subscribe()` 向在线订阅者派发匹配回包，不在内部累积历史响应体，
+    /// 避免长会话或批量操作期间持续保留已消费的大响应正文。
+    pub fn start_streaming<F>(client: CdpClient, matcher: F) -> Self
+    where
+        F: Fn(&str) -> bool + Send + Sync + 'static,
+    {
+        Self::start_with_history(client, matcher, false)
+    }
+
+    fn start_with_history<F>(client: CdpClient, matcher: F, retain_history: bool) -> Self
+    where
+        F: Fn(&str) -> bool + Send + Sync + 'static,
+    {
         let exchanges = Arc::new(Mutex::new(Vec::new()));
         let notify = Arc::new(Notify::new());
-        let filter = url_substring.into();
+        let (exchange_tx, _) = broadcast::channel::<CapturedExchange>(256);
         let mut rx = client.subscribe();
 
         let out_ref = Arc::clone(&exchanges);
         let notify_ref = Arc::clone(&notify);
+        let tx_ref = exchange_tx.clone();
         let task = tokio::spawn(async move {
             let mut inflight: HashMap<(String, String), PendingNetRequest> = HashMap::new();
             loop {
@@ -76,7 +106,7 @@ impl NetworkCollector {
                             .and_then(Value::as_str)
                             .unwrap_or("")
                             .to_string();
-                        if !filter.is_empty() && !url.contains(&filter) {
+                        if !matcher(&url) {
                             continue;
                         }
                         let method = evt
@@ -97,6 +127,7 @@ impl NetworkCollector {
                                 method,
                                 post_data,
                                 status: None,
+                                headers: HashMap::new(),
                             },
                         );
                     }
@@ -105,12 +136,43 @@ impl NetworkCollector {
                         else {
                             continue;
                         };
-                        if let Some(entry) = inflight.get_mut(&(sid, req_id.to_string())) {
+                        let key = (sid.clone(), req_id.to_string());
+                        if let Some(entry) = inflight.get_mut(&key) {
                             entry.status = evt
                                 .params
                                 .pointer("/response/status")
                                 .and_then(Value::as_u64)
                                 .map(|s| s as u16);
+                            if let Some(obj) = evt
+                                .params
+                                .pointer("/response/headers")
+                                .and_then(Value::as_object)
+                            {
+                                entry.headers = extract_headers_object(obj);
+                            }
+                            // 429 响应头已明确给出限流状态与 Retry-After，不等响应体完成即可立即派发，避免断流丢冷却
+                            if entry.status == Some(429) {
+                                if let Some(done) = inflight.remove(&key) {
+                                    let exchange = CapturedExchange {
+                                        session_id: sid,
+                                        request_id: req_id.to_string(),
+                                        url: done.url,
+                                        method: done.method,
+                                        post_data: done.post_data,
+                                        status: done.status,
+                                        headers: done.headers,
+                                        body: None,
+                                        loading_failed: None,
+                                    };
+                                    if retain_history {
+                                        if let Ok(mut guard) = out_ref.lock() {
+                                            guard.push(exchange.clone());
+                                        }
+                                        notify_ref.notify_waiters();
+                                    }
+                                    let _ = tx_ref.send(exchange);
+                                }
+                            }
                         }
                     }
                     "Network.loadingFinished" => {
@@ -125,6 +187,7 @@ impl NetworkCollector {
                         let c = client.clone();
                         let out = Arc::clone(&out_ref);
                         let n = Arc::clone(&notify_ref);
+                        let tx = tx_ref.clone();
                         let req_id_owned = req_id.to_string();
                         tokio::spawn(async move {
                             let body = c
@@ -137,19 +200,24 @@ impl NetworkCollector {
                                 .await
                                 .ok()
                                 .and_then(decode_cdp_body);
-                            if let Ok(mut guard) = out.lock() {
-                                guard.push(CapturedExchange {
-                                    session_id: sid,
-                                    request_id: req_id_owned,
-                                    url: entry.url,
-                                    method: entry.method,
-                                    post_data: entry.post_data,
-                                    status: entry.status,
-                                    body,
-                                    loading_failed: None,
-                                });
+                            let exchange = CapturedExchange {
+                                session_id: sid,
+                                request_id: req_id_owned,
+                                url: entry.url,
+                                method: entry.method,
+                                post_data: entry.post_data,
+                                status: entry.status,
+                                headers: entry.headers,
+                                body,
+                                loading_failed: None,
+                            };
+                            if retain_history {
+                                if let Ok(mut guard) = out.lock() {
+                                    guard.push(exchange.clone());
+                                }
+                                n.notify_waiters();
                             }
-                            n.notify_waiters();
+                            let _ = tx.send(exchange);
                         });
                     }
                     "Network.loadingFailed" => {
@@ -164,19 +232,24 @@ impl NetworkCollector {
                                 .and_then(Value::as_str)
                                 .unwrap_or("loadingFailed")
                                 .to_string();
-                            if let Ok(mut guard) = out_ref.lock() {
-                                guard.push(CapturedExchange {
-                                    session_id: sid,
-                                    request_id: req_id.to_string(),
-                                    url: entry.url,
-                                    method: entry.method,
-                                    post_data: entry.post_data,
-                                    status: entry.status,
-                                    body: None,
-                                    loading_failed: Some(err_text),
-                                });
+                            let exchange = CapturedExchange {
+                                session_id: sid,
+                                request_id: req_id.to_string(),
+                                url: entry.url,
+                                method: entry.method,
+                                post_data: entry.post_data,
+                                status: entry.status,
+                                headers: entry.headers,
+                                body: None,
+                                loading_failed: Some(err_text),
+                            };
+                            if retain_history {
+                                if let Ok(mut guard) = out_ref.lock() {
+                                    guard.push(exchange.clone());
+                                }
+                                notify_ref.notify_waiters();
                             }
-                            notify_ref.notify_waiters();
+                            let _ = tx_ref.send(exchange);
                         }
                     }
                     _ => {}
@@ -187,8 +260,13 @@ impl NetworkCollector {
         Self {
             exchanges,
             notify,
+            exchange_tx,
             abort: task.abort_handle(),
         }
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<CapturedExchange> {
+        self.exchange_tx.subscribe()
     }
 
     pub fn len(&self) -> usize {
@@ -255,6 +333,7 @@ pub struct FetchResponseInterceptor {
     session_id: String,
     exchanges: Arc<Mutex<Vec<CapturedExchange>>>,
     notify: Arc<Notify>,
+    tx: broadcast::Sender<CapturedExchange>,
     abort: AbortHandle,
 }
 
@@ -268,6 +347,7 @@ impl FetchResponseInterceptor {
         let url_pattern = url_pattern.into();
         let exchanges = Arc::new(Mutex::new(Vec::new()));
         let notify = Arc::new(Notify::new());
+        let (tx, _) = broadcast::channel(64);
         let mut rx = client.subscribe();
 
         // 严格将 urlPattern 与 requestStage 放在 patterns 同一项，避免拦截全页请求。
@@ -289,6 +369,7 @@ impl FetchResponseInterceptor {
         let bg_sid = session_id.clone();
         let out_ref = Arc::clone(&exchanges);
         let notify_ref = Arc::clone(&notify);
+        let tx_ref = tx.clone();
         let task = tokio::spawn(async move {
             loop {
                 let evt = match rx.recv().await {
@@ -326,11 +407,18 @@ impl FetchResponseInterceptor {
                     .get("responseStatusCode")
                     .and_then(Value::as_u64)
                     .map(|s| s as u16);
+                let headers = evt
+                    .params
+                    .get("responseHeaders")
+                    .and_then(Value::as_array)
+                    .map(|arr| extract_headers_array(arr))
+                    .unwrap_or_default();
                 let req_id_owned = request_id.to_string();
                 let c = bg_client.clone();
                 let sid = bg_sid.clone();
                 let out = Arc::clone(&out_ref);
                 let n = Arc::clone(&notify_ref);
+                let tx_item = tx_ref.clone();
                 tokio::spawn(async move {
                     let body = c
                         .send(
@@ -351,18 +439,21 @@ impl FetchResponseInterceptor {
                             Duration::from_secs(5),
                         )
                         .await;
+                    let exchange = CapturedExchange {
+                        session_id: sid,
+                        request_id: req_id_owned,
+                        url,
+                        method,
+                        post_data,
+                        status,
+                        headers,
+                        body,
+                        loading_failed: None,
+                    };
                     if let Ok(mut guard) = out.lock() {
-                        guard.push(CapturedExchange {
-                            session_id: sid,
-                            request_id: req_id_owned,
-                            url,
-                            method,
-                            post_data,
-                            status,
-                            body,
-                            loading_failed: None,
-                        });
+                        guard.push(exchange.clone());
                     }
+                    let _ = tx_item.send(exchange);
                     n.notify_waiters();
                 });
             }
@@ -373,8 +464,13 @@ impl FetchResponseInterceptor {
             session_id,
             exchanges,
             notify,
+            tx,
             abort: task.abort_handle(),
         })
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<CapturedExchange> {
+        self.tx.subscribe()
     }
 
     pub fn snapshot(&self) -> Vec<CapturedExchange> {
@@ -437,7 +533,30 @@ impl Drop for FetchResponseInterceptor {
     }
 }
 
-fn decode_cdp_body(value: Value) -> Option<String> {
+fn extract_headers_object(obj: &serde_json::Map<String, Value>) -> HashMap<String, String> {
+    let mut out = HashMap::with_capacity(obj.len());
+    for (k, v) in obj {
+        if let Some(s) = v.as_str() {
+            out.insert(k.to_ascii_lowercase(), s.to_string());
+        }
+    }
+    out
+}
+
+pub(crate) fn extract_headers_array(arr: &[Value]) -> HashMap<String, String> {
+    let mut out = HashMap::with_capacity(arr.len());
+    for item in arr {
+        if let (Some(name), Some(val)) = (
+            item.get("name").and_then(Value::as_str),
+            item.get("value").and_then(Value::as_str),
+        ) {
+            out.insert(name.to_ascii_lowercase(), val.to_string());
+        }
+    }
+    out
+}
+
+pub(crate) fn decode_cdp_body(value: Value) -> Option<String> {
     let raw = value.get("body").and_then(Value::as_str)?;
     let encoded = value
         .get("base64Encoded")

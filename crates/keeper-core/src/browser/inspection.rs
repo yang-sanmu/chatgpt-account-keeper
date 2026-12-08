@@ -8,6 +8,9 @@ use std::time::Duration;
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 
+use crate::browser::auto_relogin::{
+    auto_relogin_on_session_with_hook, should_attempt_auto_relogin, AutoReloginConfig,
+};
 use crate::browser::health::{
     check_session_on_automation, merge_status_observation, HealthProbeOptions, SESSION_OK,
     SESSION_OUT, SESSION_REAUTH, SESSION_UNKNOWN,
@@ -23,7 +26,7 @@ use crate::dto::{
 };
 use crate::error::{codes, CoreError};
 use crate::events::CoreEvent;
-use crate::mail::{account_id_from_token, PromoCheckOutcome};
+use crate::mail::{account_id_from_token, PromoCheckOutcome, SharedInboxRegistry};
 use crate::network::ProxyManager;
 use crate::storage::repository::KeeperRepository;
 use crate::storage::sealing::SealingBox;
@@ -34,6 +37,7 @@ pub struct InspectAccountContext<'a> {
     pub repo: &'a Arc<Mutex<KeeperRepository>>,
     pub sealing: &'a SealingBox,
     pub proxies: &'a Arc<ProxyManager>,
+    pub inbox_registry: &'a SharedInboxRegistry,
     pub locks: &'a Arc<AccountLockRegistry>,
     pub launcher: &'a Arc<BrowserLauncher>,
     pub open_pages: &'a Arc<OpenPageManager>,
@@ -164,6 +168,7 @@ pub async fn refresh_account_status(
                         ctx,
                         account_id,
                         Some(proxy_url),
+                        false,
                         operation_id,
                         cancel,
                     )
@@ -171,7 +176,15 @@ pub async fn refresh_account_status(
                 .await
         }
         None => {
-            refresh_account_status_with_proxy_url(ctx, account_id, None, operation_id, cancel).await
+            refresh_account_status_with_proxy_url(
+                ctx,
+                account_id,
+                None,
+                false,
+                operation_id,
+                cancel,
+            )
+            .await
         }
     }
 }
@@ -180,11 +193,12 @@ async fn refresh_account_status_with_proxy_url(
     ctx: &InspectAccountContext<'_>,
     account_id: &str,
     override_proxy_url: Option<String>,
+    auto_relogin: bool,
     operation_id: Option<String>,
     cancel: &CancellationToken,
 ) -> Result<AccountStatusResultDto, CoreError> {
     // 先校验账号存在；若账号正被占锁（如打开网页），返回 skipped 而不是强行抢占用户窗口
-    let (promo_check_enabled, current_view) = {
+    let (promo_check_enabled, current_view, credentials, imap_config) = {
         let repo = ctx
             .repo
             .lock()
@@ -193,7 +207,17 @@ async fn refresh_account_status_with_proxy_url(
             .get_account(account_id, ctx.sealing)?
             .ok_or_else(|| CoreError::not_found("账号不存在"))?;
         let settings = repo.get_settings()?;
-        (settings.promo_check_enabled, account)
+        let creds = if auto_relogin {
+            Some(repo.read_account_credentials(ctx.sealing, account_id)?)
+        } else {
+            None
+        };
+        let imap = if auto_relogin {
+            repo.get_imap_secret_config(ctx.sealing)?
+        } else {
+            None
+        };
+        (settings.promo_check_enabled, account, creds, imap)
     };
 
     let _lock_guard = match ctx.locks.try_acquire(account_id) {
@@ -242,7 +266,7 @@ async fn refresh_account_status_with_proxy_url(
     let run_id = handle.run_id.clone();
     let target_url = read_chatgpt_url(ctx.data_dir, ctx.resource_root);
 
-    let (health, promo_eval) = async {
+    let inspect_result = async {
         if let Err(err) = handle
             .client
             .navigate_and_wait(
@@ -254,7 +278,7 @@ async fn refresh_account_status_with_proxy_url(
             )
             .await
         {
-            return (
+            return Ok((
                 crate::browser::health::HealthCheckResult {
                     state: SESSION_UNKNOWN.into(),
                     email: None,
@@ -263,10 +287,10 @@ async fn refresh_account_status_with_proxy_url(
                     access_token: None,
                 },
                 None,
-            );
+            ));
         }
 
-        let health = check_session_on_automation(
+        let mut health = check_session_on_automation(
             &handle.client,
             &handle.primary_session_id,
             ctx.data_dir,
@@ -277,6 +301,77 @@ async fn refresh_account_status_with_proxy_url(
             cancel,
         )
         .await;
+
+        // 巡检开启 autoRelogin 且命中掉线/401 时，在同一受管 Chrome 会话内直接自动重登
+        if auto_relogin
+            && should_attempt_auto_relogin(
+                Some(&health.state),
+                Some(&health.state),
+                health.detail.as_deref(),
+                health.detail.as_deref(),
+                if health.access_token.is_some() {
+                    Some("saved")
+                } else {
+                    Some("unavailable")
+                },
+            )
+        {
+            if let Some(ref creds) = credentials {
+                let on_cleared = || -> Result<(), CoreError> {
+                    let cleared_view = {
+                        let repo = ctx
+                            .repo
+                            .lock()
+                            .map_err(|_| CoreError::internal("存储锁已损坏"))?;
+                        repo.clear_access_token(account_id)?;
+                        repo.get_account(account_id, ctx.sealing)?
+                    };
+                    if let Some(mut view) = cleared_view {
+                        view.page_open = ctx.open_pages.is_page_open(account_id);
+                        let dto = status_dto_from_account_view(&view, false, None, None);
+                        if let Ok(payload) = serde_json::to_value(&dto) {
+                            let _ = ctx
+                                .events_tx
+                                .send(CoreEvent::new("accountStatus.changed", payload));
+                        }
+                        if let Ok(payload) = serde_json::to_value(&view) {
+                            let _ = ctx
+                                .events_tx
+                                .send(CoreEvent::new("account.changed", payload));
+                        }
+                    }
+                    Ok(())
+                };
+                let relogin = auto_relogin_on_session_with_hook(
+                    &handle.client,
+                    &handle.primary_session_id,
+                    ctx.data_dir,
+                    current_view.email.as_deref(),
+                    creds,
+                    imap_config.as_ref(),
+                    ctx.inbox_registry,
+                    &AutoReloginConfig {
+                        home_url: target_url.clone(),
+                        force: false,
+                        skip_initial_check: true,
+                        ..AutoReloginConfig::default()
+                    },
+                    Some(&on_cleared),
+                    cancel,
+                )
+                .await;
+                if let Some(err) = relogin.storage_error {
+                    return Err(err);
+                }
+                if relogin.ok {
+                    if let Some(next_health) = relogin.health {
+                        health = next_health;
+                    }
+                } else if let Some(msg) = relogin.detail {
+                    health.detail = Some(format!("自动重登失败：{msg}"));
+                }
+            }
+        }
 
         let promo_eval = if health.state == SESSION_OK {
             Some(
@@ -292,7 +387,7 @@ async fn refresh_account_status_with_proxy_url(
         } else {
             None
         };
-        (health, promo_eval)
+        Ok::<_, CoreError>((health, promo_eval))
     }
     .await;
 
@@ -302,6 +397,11 @@ async fn refresh_account_status_with_proxy_url(
         "status-check-complete"
     };
     handle.close(close_tag).await;
+
+    let (health, promo_eval) = match inspect_result {
+        Ok(pair) => pair,
+        Err(err) => return Err(err),
+    };
 
     // 区分主动中止（取消令牌 / 用户关窗 / 打开网页抢占 / 应用退出）与真实探测失败，避免污染上次健康/优惠观测。
     let close_reason = ctx
@@ -350,10 +450,9 @@ async fn refresh_account_status_with_proxy_url(
             promo_outcome,
             None,
         );
-        repo.save_account_status(account_id, &next_status)?;
-
         let mut token_status = "unavailable".to_string();
         if health.state == SESSION_OK {
+            repo.save_account_status(account_id, &next_status)?;
             if let (Some(email), Some(token)) =
                 (health.email.as_deref(), health.access_token.as_deref())
             {
@@ -382,8 +481,9 @@ async fn refresh_account_status_with_proxy_url(
                     }
                 }
             }
-        } else if matches!(health.state.as_str(), SESSION_OUT | SESSION_REAUTH) {
-            repo.clear_access_token(account_id)?;
+        } else {
+            let clear_token = matches!(health.state.as_str(), SESSION_OUT | SESSION_REAUTH);
+            repo.save_status_and_maybe_clear_token(account_id, &next_status, clear_token)?;
         }
 
         let view = repo
@@ -504,6 +604,7 @@ where
             ctx,
             id,
             override_proxy_url.clone(),
+            auto_relogin,
             operation_id.clone(),
             cancel,
         )
@@ -519,15 +620,9 @@ where
                             .unwrap_or_else(|| "账号正忙，已跳过本次巡检".into()),
                     });
                 } else if let Some(failure) = status_refresh_failure(&status) {
-                    let mut detail = failure;
-                    if auto_relogin
-                        && matches!(status.state.as_deref(), Some(SESSION_OUT | SESSION_REAUTH))
-                    {
-                        detail = format!("{detail}（自动重登将在下一阶段 P3b 接入）");
-                    }
                     failures.push(AccountCheckFailureDto {
                         id: id.clone(),
-                        detail,
+                        detail: failure,
                     });
                 } else if status.last_check_state.as_deref() == Some(SESSION_OK) {
                     success_ids.push(id.clone());
@@ -535,15 +630,10 @@ where
                         promo_results.insert(id.clone(), elig);
                     }
                 } else {
-                    let mut detail = status
+                    let detail = status
                         .last_check_detail
                         .or(status.detail)
                         .unwrap_or_else(|| "未能确认会话在线".into());
-                    if auto_relogin
-                        && matches!(status.state.as_deref(), Some(SESSION_OUT | SESSION_REAUTH))
-                    {
-                        detail = format!("{detail}（自动重登将在下一阶段 P3b 接入）");
-                    }
                     failures.push(AccountCheckFailureDto {
                         id: id.clone(),
                         detail,

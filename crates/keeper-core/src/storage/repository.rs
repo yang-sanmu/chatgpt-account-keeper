@@ -14,9 +14,10 @@ use time::OffsetDateTime;
 
 use crate::dto::{
     AccountCredentialsInput, AccountPatch, AccountPlanSummaryDto, AccountPromoSummaryDto,
-    AccountView, AppSettingsDto, AppSettingsPatch, CoreSchedulerStateDto, CreateAccountInput,
-    CreateGroupInput, GroupDto, GroupPatch, JsonValue, MailSettingsDto, MailSettingsPatch,
-    OperationDto, RotationState, SchedulerAccountSummaryDto, SwitchRule,
+    AccountView, AppSettingsDto, AppSettingsPatch, ConversationSetDto, ConversationSetInput,
+    CoreSchedulerStateDto, CreateAccountInput, CreateGroupInput, GroupDto, GroupPatch,
+    HistoryAccountDto, HistoryEntryDto, HistoryRoundDto, JsonValue, MailSettingsDto,
+    MailSettingsPatch, OperationDto, RotationState, SchedulerAccountSummaryDto, SwitchRule,
 };
 use crate::error::{codes, ApiError, CoreError};
 use crate::mail::{
@@ -2415,6 +2416,327 @@ impl KeeperRepository {
     }
 
     // -------------------------------------------------------------------------
+    // P3b 账号轮换状态、会话集（conversation_sets）、运行历史（run_history）与 iCloud 状态
+    // -------------------------------------------------------------------------
+
+    pub fn update_account_rotation(
+        &self,
+        account_id: &str,
+        rotation: &RotationState,
+    ) -> Result<(), CoreError> {
+        self.conn.execute(
+            "UPDATE accounts
+                SET rotation_current_set = ?1,
+                    rotation_windows_done = ?2,
+                    rotation_windows_target = ?3
+              WHERE id = ?4",
+            params![
+                rotation.current_set,
+                rotation.windows_done,
+                rotation.windows_target,
+                account_id,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_scheduler_last_result(
+        &self,
+        account_id: &str,
+        ok: bool,
+        reason: Option<&str>,
+        finished_at: &str,
+    ) -> Result<(), CoreError> {
+        let payload = serde_json::json!({
+            "ok": ok,
+            "reason": reason,
+            "time": finished_at,
+        })
+        .to_string();
+        let state = if ok { "ok" } else { "failed" };
+        self.conn.execute(
+            "INSERT INTO scheduler_state(account_id, last_at, last_result_state, last_result_json)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(account_id) DO UPDATE SET
+               last_at = excluded.last_at,
+               last_result_state = excluded.last_result_state,
+               last_result_json = excluded.last_result_json",
+            params![account_id, finished_at, state, payload],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_conversations(&self) -> Result<BTreeMap<String, ConversationSetDto>, CoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, sort_order, topic, min_rounds, max_rounds
+             FROM conversation_sets ORDER BY sort_order, id",
+        )?;
+        let mut out = BTreeMap::new();
+        let rows = stmt.query_map([], |row| {
+            let id: String = row.get(0)?;
+            Ok((
+                id.clone(),
+                ConversationSetDto {
+                    id: Some(id),
+                    sort_order: Some(row.get(1)?),
+                    topic: row.get(2)?,
+                    min_rounds: row.get(3)?,
+                    max_rounds: row.get(4)?,
+                },
+            ))
+        })?;
+        for row in rows {
+            let (id, dto) = row?;
+            out.insert(id, dto);
+        }
+        Ok(out)
+    }
+
+    pub fn upsert_conversation(
+        &self,
+        name: &str,
+        input: &ConversationSetInput,
+    ) -> Result<ConversationSetDto, CoreError> {
+        let id = name.trim();
+        if id.is_empty() {
+            return Err(CoreError::validation("会话集名称不能为空"));
+        }
+        let topic = input.topic.trim();
+        if topic.is_empty() {
+            return Err(CoreError::validation("会话主题不能为空"));
+        }
+        if input.min_rounds > input.max_rounds || input.max_rounds > 100 {
+            return Err(CoreError::validation(
+                "轮次范围无效：需满足 0 <= minRounds <= maxRounds <= 100",
+            ));
+        }
+
+        let existing_order: Option<i32> = self
+            .conn
+            .query_row(
+                "SELECT sort_order FROM conversation_sets WHERE id = ?1",
+                [id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let sort_order = match existing_order {
+            Some(v) => v,
+            None => self.conn.query_row(
+                "SELECT COALESCE(MAX(sort_order), -1) + 1 FROM conversation_sets",
+                [],
+                |r| r.get(0),
+            )?,
+        };
+
+        self.conn.execute(
+            "INSERT INTO conversation_sets(id, sort_order, topic, min_rounds, max_rounds)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(id) DO UPDATE SET
+               topic = excluded.topic,
+               min_rounds = excluded.min_rounds,
+               max_rounds = excluded.max_rounds",
+            params![id, sort_order, topic, input.min_rounds, input.max_rounds],
+        )?;
+
+        Ok(ConversationSetDto {
+            id: Some(id.to_string()),
+            sort_order: Some(sort_order),
+            topic: topic.to_string(),
+            min_rounds: input.min_rounds,
+            max_rounds: input.max_rounds,
+        })
+    }
+
+    pub fn remove_conversation(&self, name: &str) -> Result<bool, CoreError> {
+        let id = name.trim();
+        if id.is_empty() {
+            return Err(CoreError::validation("会话集名称不能为空"));
+        }
+        let changed = self
+            .conn
+            .execute("DELETE FROM conversation_sets WHERE id = ?1", [id])?;
+        Ok(changed > 0)
+    }
+
+    /// 在单个 SQLite 事务中执行多步写入，任一步骤返回错误时整体回滚。
+    pub fn in_transaction<T, F>(&self, f: F) -> Result<T, CoreError>
+    where
+        F: FnOnce(&Self) -> Result<T, CoreError>,
+    {
+        let tx = self.conn.unchecked_transaction()?;
+        let out = f(self)?;
+        tx.commit()?;
+        Ok(out)
+    }
+
+    /// 在同一 SQLite 事务中原子写入账号状态并在需要时清除旧缓存 Token（任一失败整体回滚）。
+    pub fn save_status_and_maybe_clear_token(
+        &self,
+        account_id: &str,
+        status: &crate::browser::AccountStatusRecord,
+        clear_token: bool,
+    ) -> Result<(), CoreError> {
+        let tx = self.conn.unchecked_transaction()?;
+        self.save_account_status(account_id, status)?;
+        if clear_token {
+            self.clear_access_token(account_id)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// 在同一 SQLite 事务中原子写入对话轮换进度与历史记录（任一失败整体回滚）。
+    pub fn record_chat_run_atomic(
+        &self,
+        account_id: &str,
+        rotation: Option<&RotationState>,
+        entry: &HistoryEntryDto,
+        source: &str,
+    ) -> Result<(), CoreError> {
+        let tx = self.conn.unchecked_transaction()?;
+        if let Some(rot) = rotation {
+            self.update_account_rotation(account_id, rot)?;
+        }
+        self.append_history(account_id, entry, source)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub fn set_query_only_for_tests(&self, enabled: bool) -> Result<(), CoreError> {
+        let flag = if enabled { "ON" } else { "OFF" };
+        self.conn
+            .execute_batch(&format!("PRAGMA query_only = {flag};"))?;
+        Ok(())
+    }
+
+    pub fn append_history(
+        &self,
+        account_id: &str,
+        entry: &HistoryEntryDto,
+        source: &str,
+    ) -> Result<(), CoreError> {
+        let finished_at = entry.time.clone().unwrap_or_else(now_iso);
+        let first_q = entry.rounds.first().and_then(|r| r.question.as_deref());
+        let last_a = entry.rounds.last().and_then(|r| r.answer.as_deref());
+        let payload_json = serde_json::to_string(entry)
+            .map_err(|e| CoreError::internal(format!("序列化对话历史失败：{e}")))?;
+        self.conn.execute(
+            "INSERT INTO run_history(
+               account_id, source, finished_at, ok, prompt, reply, error, payload_json
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                account_id,
+                source,
+                finished_at,
+                entry.ok.map(i32::from),
+                first_q,
+                last_a,
+                entry.error,
+                payload_json,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn query_history(
+        &self,
+        account_id: &str,
+        limit: u32,
+    ) -> Result<Vec<HistoryEntryDto>, CoreError> {
+        let safe_limit = limit.clamp(1, 500) as i64;
+        let conversations = self.list_conversations()?;
+        let mut stmt = self.conn.prepare(
+            "SELECT finished_at, ok, prompt, reply, error, payload_json
+             FROM run_history
+             WHERE account_id = ?1
+             ORDER BY finished_at DESC, id DESC
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![account_id, safe_limit], |row| {
+            Ok((
+                row.get::<_, Option<String>>(0)?,
+                row.get::<_, Option<i64>>(1)?,
+                row.get::<_, Option<String>>(2)?,
+                row.get::<_, Option<String>>(3)?,
+                row.get::<_, Option<String>>(4)?,
+                row.get::<_, String>(5)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (finished_at, ok_int, prompt, reply, error, payload_json) = row?;
+            let parsed = serde_json::from_str::<serde_json::Value>(&payload_json).ok();
+            let entry = parse_history_entry_row(
+                parsed.as_ref(),
+                finished_at,
+                ok_int.map(|v| v != 0),
+                prompt,
+                reply,
+                error,
+                &conversations,
+            );
+            out.push(entry);
+        }
+        Ok(out)
+    }
+
+    pub fn list_history_accounts(&self) -> Result<Vec<HistoryAccountDto>, CoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT
+               h.account_id,
+               COUNT(*) AS entry_count,
+               MAX(h.finished_at) AS last_at,
+               (SELECT ok FROM run_history h2
+                 WHERE h2.account_id = h.account_id
+                 ORDER BY h2.finished_at DESC, h2.id DESC LIMIT 1) AS last_ok,
+               a.id IS NULL AS deleted,
+               a.note,
+               a.email,
+               a.gpt_name
+             FROM run_history h
+             LEFT JOIN accounts a ON a.id = h.account_id
+             WHERE h.account_id IS NOT NULL AND TRIM(h.account_id) <> ''
+             GROUP BY h.account_id
+             ORDER BY last_at DESC, h.account_id ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let last_ok: Option<i64> = row.get(3)?;
+            Ok(HistoryAccountDto {
+                account_id: row.get(0)?,
+                entry_count: row.get::<_, u32>(1)?,
+                last_at: row.get(2)?,
+                last_ok: last_ok.map(|v| v != 0),
+                deleted: row.get::<_, i64>(4)? != 0,
+                note: row.get(5)?,
+                email: row.get(6)?,
+                gpt_name: row.get(7)?,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(CoreError::from)
+    }
+
+    pub fn load_icloud_state_json(&self) -> Result<Option<String>, CoreError> {
+        self.conn
+            .query_row(
+                "SELECT data_json FROM icloud_state WHERE id = 1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(CoreError::from)
+    }
+
+    pub fn save_icloud_state_json(&self, data_json: &str) -> Result<(), CoreError> {
+        self.conn.execute(
+            "INSERT INTO icloud_state(id, data_json) VALUES (1, ?1)
+             ON CONFLICT(id) DO UPDATE SET data_json = excluded.data_json",
+            [data_json],
+        )?;
+        Ok(())
+    }
+
+    // -------------------------------------------------------------------------
     // 内部校验辅助
     // -------------------------------------------------------------------------
 
@@ -2718,6 +3040,113 @@ fn account_view_from_row(
         last_run_ok,
         last_run_reason,
     })
+}
+
+fn parse_history_entry_row(
+    parsed: Option<&serde_json::Value>,
+    finished_at: Option<String>,
+    ok_col: Option<bool>,
+    prompt_col: Option<String>,
+    reply_col: Option<String>,
+    error_col: Option<String>,
+    conversations: &BTreeMap<String, ConversationSetDto>,
+) -> HistoryEntryDto {
+    let time = parsed
+        .and_then(|v| {
+            v.get("time")
+                .and_then(|x| x.as_str())
+                .map(ToString::to_string)
+        })
+        .or(finished_at);
+    let ok = parsed
+        .and_then(|v| v.get("ok").and_then(|x| x.as_bool()))
+        .or(ok_col);
+    let set_name = parsed.and_then(|v| {
+        v.get("setName")
+            .or_else(|| v.get("set"))
+            .and_then(|x| x.as_str())
+            .map(ToString::to_string)
+    });
+    let topic = parsed
+        .and_then(|v| {
+            v.get("topic")
+                .and_then(|x| x.as_str())
+                .map(ToString::to_string)
+        })
+        .or_else(|| {
+            set_name
+                .as_deref()
+                .and_then(|name| conversations.get(name))
+                .map(|c| c.topic.clone())
+        });
+    let mut rounds: Vec<HistoryRoundDto> = parsed
+        .and_then(|v| v.get("rounds").and_then(|x| x.as_array()))
+        .map(|arr| {
+            arr.iter()
+                .map(|r| HistoryRoundDto {
+                    question: r
+                        .get("question")
+                        .or_else(|| r.get("prompt"))
+                        .or_else(|| r.get("q"))
+                        .and_then(|x| x.as_str())
+                        .map(ToString::to_string),
+                    answer: r
+                        .get("answer")
+                        .or_else(|| r.get("reply"))
+                        .or_else(|| r.get("a"))
+                        .and_then(|x| x.as_str())
+                        .map(ToString::to_string),
+                    at: r
+                        .get("at")
+                        .and_then(|x| x.as_str())
+                        .map(ToString::to_string),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if rounds.is_empty() && (prompt_col.is_some() || reply_col.is_some()) {
+        rounds.push(HistoryRoundDto {
+            question: prompt_col,
+            answer: reply_col,
+            at: time.clone(),
+        });
+    }
+    let total_rounds = parsed
+        .and_then(|v| v.get("totalRounds").and_then(|x| x.as_u64()))
+        .map(|v| v as u32)
+        .unwrap_or(rounds.len() as u32);
+    let target_rounds = parsed
+        .and_then(|v| v.get("targetRounds").and_then(|x| x.as_u64()))
+        .map(|v| v as u32);
+    let stop_reason = parsed.and_then(|v| {
+        v.get("stopReason")
+            .and_then(|x| x.as_str())
+            .map(ToString::to_string)
+    });
+    let error = parsed
+        .and_then(|v| {
+            v.get("error")
+                .or_else(|| v.get("reason"))
+                .and_then(|x| x.as_str())
+                .map(ToString::to_string)
+        })
+        .or(error_col);
+    let need_reauth = parsed
+        .and_then(|v| v.get("needReauth").and_then(|x| x.as_bool()))
+        .unwrap_or(false);
+
+    HistoryEntryDto {
+        time,
+        ok,
+        set_name,
+        topic,
+        total_rounds,
+        target_rounds,
+        stop_reason,
+        error,
+        need_reauth,
+        rounds,
+    }
 }
 
 fn validate_minutes(name: &str, value: f64, min: f64) -> Result<(), CoreError> {
@@ -3106,5 +3535,101 @@ mod tests {
             changed_summary.plan_check_detail.as_deref(),
             Some("登录账号已变更，请先巡检")
         );
+    }
+
+    #[test]
+    fn query_history_reads_legacy_q_and_a_rounds_and_atomic_chat_run_rolls_back_on_read_only() {
+        let mut repo = KeeperRepository::open_in_memory(Some("test")).unwrap();
+        let sealing = test_sealing();
+        let acc = repo
+            .create_account(&CreateAccountInput::default(), &sealing)
+            .unwrap();
+
+        // 1) 写入自动调度失败记录，供后续验证手动运行不覆写 scheduler_last_result
+        repo.update_scheduler_last_result(
+            &acc.id,
+            false,
+            Some("自动调度失败原记录"),
+            "2026-08-31T10:00:00Z",
+        )
+        .unwrap();
+
+        // 2) 插入旧版 {q, a} 格式多轮历史记录，验证读取器兼容
+        let legacy_payload = serde_json::json!({
+            "time": "2026-08-30T10:00:00Z",
+            "ok": true,
+            "set": "默认主题",
+            "topic": "系统架构",
+            "totalRounds": 2,
+            "targetRounds": 2,
+            "stopReason": "completed",
+            "rounds": [
+                { "q": "旧问题1", "a": "旧答案1" },
+                { "q": "旧问题2", "a": "旧答案2" }
+            ]
+        })
+        .to_string();
+        repo.conn
+            .execute(
+                "INSERT INTO run_history(account_id, source, finished_at, ok, payload_json)
+                 VALUES (?1, 'scheduled', '2026-08-30T10:00:00Z', 1, ?2)",
+                params![&acc.id, &legacy_payload],
+            )
+            .unwrap();
+        let rows = repo.query_history(&acc.id, 10).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].rounds.len(), 2);
+        assert_eq!(rows[0].rounds[0].question.as_deref(), Some("旧问题1"));
+        assert_eq!(rows[0].rounds[0].answer.as_deref(), Some("旧答案1"));
+        assert_eq!(rows[0].rounds[1].question.as_deref(), Some("旧问题2"));
+        assert_eq!(rows[0].rounds[1].answer.as_deref(), Some("旧答案2"));
+
+        // 3) 正常原子写入轮换进度与手动历史：不得覆写 scheduler_last_result
+        let rot = RotationState {
+            current_set: Some("默认主题".into()),
+            windows_done: 1,
+            windows_target: 3,
+        };
+        let entry = HistoryEntryDto {
+            time: Some("2026-08-31T10:10:00Z".into()),
+            ok: Some(true),
+            set_name: Some("默认主题".into()),
+            topic: Some("系统架构".into()),
+            total_rounds: 1,
+            target_rounds: Some(1),
+            stop_reason: Some("completed".into()),
+            error: None,
+            need_reauth: false,
+            rounds: vec![HistoryRoundDto {
+                question: Some("手动问".into()),
+                answer: Some("手动答".into()),
+                at: Some("2026-08-31T10:10:00Z".into()),
+            }],
+        };
+        repo.record_chat_run_atomic(&acc.id, Some(&rot), &entry, "manual")
+            .unwrap();
+        let after_manual = repo.get_account(&acc.id, &sealing).unwrap().unwrap();
+        assert_eq!(after_manual.rotation.windows_done, 1);
+        assert_eq!(after_manual.last_run_ok, Some(false));
+        assert_eq!(
+            after_manual.last_run_reason.as_deref(),
+            Some("自动调度失败原记录")
+        );
+        assert_eq!(repo.query_history(&acc.id, 10).unwrap().len(), 2);
+
+        // 4) 只读库时原子提交失败并完整回滚，不写半边数据
+        repo.conn.execute_batch("PRAGMA query_only = ON;").unwrap();
+        let rot2 = RotationState {
+            current_set: Some("默认主题".into()),
+            windows_done: 2,
+            windows_target: 3,
+        };
+        assert!(repo
+            .record_chat_run_atomic(&acc.id, Some(&rot2), &entry, "manual")
+            .is_err());
+        repo.conn.execute_batch("PRAGMA query_only = OFF;").unwrap();
+        let after_ro = repo.get_account(&acc.id, &sealing).unwrap().unwrap();
+        assert_eq!(after_ro.rotation.windows_done, 1);
+        assert_eq!(repo.query_history(&acc.id, 10).unwrap().len(), 2);
     }
 }

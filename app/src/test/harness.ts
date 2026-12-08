@@ -296,6 +296,61 @@ const CORE_COMMAND_TO_METHOD: Record<
     method: "temporaryWindows.removeHomepagePreset",
     toParams: (args) => ({ id: args?.id }),
   },
+  core_browser_start_login: {
+    method: "browser.startLogin",
+    toParams: (args) => (args?.input ?? {}) as Record<string, unknown>,
+  },
+  core_browser_get_task: {
+    method: "browser.getTask",
+    toParams: (args) => ({ taskId: args?.taskId }),
+  },
+  core_accounts_run_now: {
+    method: "accounts.runNow",
+    toParams: (args) => ({ id: args?.id }),
+  },
+  core_accounts_check_selectors: {
+    method: "accounts.checkSelectors",
+    toParams: (args) => (args?.input ?? {}) as Record<string, unknown>,
+  },
+  core_accounts_relogin: {
+    method: "accounts.relogin",
+    toParams: (args) => (args?.input ?? {}) as Record<string, unknown>,
+  },
+  core_conversations_list: { method: "conversations.list", toParams: () => ({}) },
+  core_conversations_upsert: {
+    method: "conversations.upsert",
+    toParams: (args) => (args?.input ?? {}) as Record<string, unknown>,
+  },
+  core_conversations_remove: {
+    method: "conversations.remove",
+    toParams: (args) => ({ name: args?.name }),
+  },
+  core_history_query: {
+    method: "history.query",
+    toParams: (args) => (args?.input ?? {}) as Record<string, unknown>,
+  },
+  core_history_list_accounts: { method: "history.listAccounts", toParams: () => ({}) },
+  core_icloud_get_state: { method: "icloud.getState", toParams: () => ({}) },
+  core_icloud_save_config: {
+    method: "icloud.saveConfig",
+    toParams: (args) => (args?.config ?? {}) as Record<string, unknown>,
+  },
+  core_icloud_open: { method: "icloud.open", toParams: () => ({}) },
+  core_icloud_close: { method: "icloud.close", toParams: () => ({}) },
+  core_icloud_sync: { method: "icloud.sync", toParams: () => ({}) },
+  core_icloud_create: { method: "icloud.create", toParams: () => ({}) },
+  core_icloud_run_now: { method: "icloud.runNow", toParams: () => ({}) },
+  core_icloud_delete: {
+    method: "icloud.delete",
+    toParams: (args) => (args?.input ?? {}) as Record<string, unknown>,
+  },
+  core_icloud_cancel_delete: { method: "icloud.cancelDelete", toParams: () => ({}) },
+  core_icloud_stop: { method: "icloud.stop", toParams: () => ({}) },
+  core_icloud_update_local: {
+    method: "icloud.updateLocal",
+    toParams: (args) => (args?.input ?? {}) as Record<string, unknown>,
+  },
+  core_icloud_acknowledge: { method: "icloud.acknowledge", toParams: () => ({}) },
 };
 
 export const DEFAULT_STARTUP_INFO = {

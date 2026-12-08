@@ -862,6 +862,7 @@ impl TemporaryWindowManager {
                     no_proxy_server: proxy.no_proxy_server,
                 },
                 environment_snapshot: None,
+                enable_network: false,
             };
 
             let handle = self.launcher.launch_manual(spec, &cancel).await?;

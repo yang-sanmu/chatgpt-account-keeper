@@ -18,18 +18,21 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use browser::{
-    build_environment_snapshot, inherited_environment, inspect_accounts_batch,
-    is_environment_pending, read_account_status_dto, refresh_account_status,
-    validate_fixed_environment, AccountLockRegistry, BrowserLauncher, BrowserRunRegistry,
-    InspectAccountContext, OpenPageManager, TemporaryWindowManager,
+    build_environment_snapshot, check_selectors_for_account, inherited_environment,
+    inspect_accounts_batch, is_environment_pending, read_account_status_dto,
+    refresh_account_status, relogin_accounts_batch, run_account_once, validate_fixed_environment,
+    AccountLockRegistry, BrowserLauncher, BrowserRunRegistry, IcloudEndpointConfig, IcloudManager,
+    IcloudManagerOptions, InspectAccountContext, LoginManager, LoginOptions, OpenPageManager,
+    RunAccountContext, SelectorCheckReport, StartedLoginTask, TemporaryWindowManager,
 };
 use cdp::HeadlessIdentityCache;
 use dto::{
     AccountCheckFailureDto, AccountCheckResultDto, AccountCredentialsInput, AccountPatch,
     AccountStatusPatchEventDto, AccountStatusResultDto, AccountTokensResultDto, AccountView,
     AppSettingsDto, AppSettingsPatch, BrowserRunCloseResultDto, BrowserRunListResultDto,
-    CoreBootstrapDto, CreateAccountInput, CreateGroupInput, EnvironmentResetInput,
-    EnvironmentStateResultDto, EnvironmentUpdateInput, GroupDto, GroupPatch, JsonValue,
+    ConversationSetDto, ConversationSetInput, CoreBootstrapDto, CreateAccountInput,
+    CreateGroupInput, EnvironmentResetInput, EnvironmentStateResultDto, EnvironmentUpdateInput,
+    GroupDto, GroupPatch, HistoryAccountDto, HistoryEntryDto, JsonValue, LoginTaskDto,
     MailSettingsDto, MailSettingsPatch, MailTestInput, OpenPageEntryDto, OpenPageResultDto,
     OperationDto, RemoveAccountResult, RemoveGroupResult,
 };
@@ -77,6 +80,8 @@ pub struct KeeperCore {
     account_locks: Arc<AccountLockRegistry>,
     browser_launcher: Arc<BrowserLauncher>,
     open_pages: Arc<OpenPageManager>,
+    login: Arc<LoginManager>,
+    icloud: Arc<IcloudManager>,
     temporary_windows: Arc<TemporaryWindowManager>,
     shutdown_cancel: CancellationToken,
     account_query_cancel: Mutex<Option<CancellationToken>>,
@@ -190,6 +195,26 @@ impl KeeperCore {
             paths.data_directory.clone(),
             resolved_resource_root.clone(),
         ));
+        let login = Arc::new(LoginManager::new(
+            Arc::clone(&repo),
+            sealing.clone(),
+            Arc::clone(&account_locks),
+            Arc::clone(&browser_launcher),
+            Arc::clone(&open_pages),
+            events_tx.clone(),
+            paths.data_directory.clone(),
+            resolved_resource_root.clone(),
+        ));
+        let icloud = IcloudManager::new(IcloudManagerOptions {
+            repo: Arc::clone(&repo),
+            browser_runs: Arc::clone(&browser_runs),
+            launcher: Arc::clone(&browser_launcher),
+            events_tx: events_tx.clone(),
+            data_dir: paths.data_directory.clone(),
+            endpoints: IcloudEndpointConfig::default(),
+            clock: None,
+            browser_factory: None,
+        });
         let temporary_windows = Arc::new(TemporaryWindowManager::new(
             Arc::clone(&repo),
             Arc::clone(&proxies),
@@ -212,6 +237,8 @@ impl KeeperCore {
             account_locks,
             browser_launcher,
             open_pages,
+            login,
+            icloud,
             temporary_windows,
             shutdown_cancel: CancellationToken::new(),
             account_query_cancel: Mutex::new(None),
@@ -236,6 +263,22 @@ impl KeeperCore {
 
     pub fn open_pages(&self) -> &Arc<OpenPageManager> {
         &self.open_pages
+    }
+
+    pub fn login(&self) -> &Arc<LoginManager> {
+        &self.login
+    }
+
+    pub fn icloud(&self) -> &Arc<IcloudManager> {
+        &self.icloud
+    }
+
+    pub fn browser_launcher(&self) -> &Arc<BrowserLauncher> {
+        &self.browser_launcher
+    }
+
+    pub fn start_background_services(&self) {
+        self.icloud.start_scheduler();
     }
 
     pub fn temporary_windows(&self) -> &Arc<TemporaryWindowManager> {
@@ -275,6 +318,7 @@ impl KeeperCore {
         let temporary_windows = self.temporary_windows.list()?;
         let temporary_windows_trash = self.temporary_windows.list_trash()?;
         let temporary_window_homepage_presets = self.temporary_windows.list_homepage_presets()?;
+        let icloud = Some(self.icloud.state());
 
         let repo = self.lock_repo()?;
         let mut accounts = repo.list_accounts(&self.sealing)?;
@@ -291,6 +335,8 @@ impl KeeperCore {
             }
         }
         let groups = repo.list_groups()?;
+        let conversations = repo.list_conversations()?;
+        let history_accounts = repo.list_history_accounts()?;
         let settings = repo.get_settings()?;
         let scheduler = repo.read_scheduler_summary()?;
         let (operations, active_operations) = repo.list_bootstrap_operations()?;
@@ -304,14 +350,15 @@ impl KeeperCore {
             temporary_windows,
             temporary_windows_trash,
             temporary_window_homepage_presets,
+            icloud,
             groups,
             proxies,
-            conversations: BTreeMap::new(),
+            conversations,
             scheduler,
             settings,
             operations,
             active_operations,
-            history_accounts: Vec::new(),
+            history_accounts,
             draining: self.browser_launcher.is_shutting_down(),
         })
     }
@@ -861,6 +908,7 @@ impl KeeperCore {
             repo: &self.repo,
             sealing: &self.sealing,
             proxies: &self.proxies,
+            inbox_registry: &self.inbox_registry,
             locks: &self.account_locks,
             launcher: &self.browser_launcher,
             open_pages: &self.open_pages,
@@ -894,6 +942,7 @@ impl KeeperCore {
             repo: &self.repo,
             sealing: &self.sealing,
             proxies: &self.proxies,
+            inbox_registry: &self.inbox_registry,
             locks: &self.account_locks,
             launcher: &self.browser_launcher,
             open_pages: &self.open_pages,
@@ -913,6 +962,164 @@ impl KeeperCore {
         .await?;
         self.next_revision();
         Ok(res)
+    }
+
+    // -------------------------------------------------------------------------
+    // P3b 交互式登录、自动对话、选择器自检、批量自动重登、会话集与历史
+    // -------------------------------------------------------------------------
+
+    pub async fn start_login(
+        &self,
+        account_id: &str,
+        options: LoginOptions,
+        operation_id: Option<String>,
+    ) -> Result<StartedLoginTask, CoreError> {
+        self.login
+            .start_login(account_id, options, operation_id)
+            .await
+    }
+
+    pub fn get_login_task(&self, task_id: &str) -> Result<LoginTaskDto, CoreError> {
+        let task_id = task_id.trim();
+        if task_id.is_empty() {
+            return Err(CoreError::validation("taskId 不能为空"));
+        }
+        self.login
+            .get_task(task_id)
+            .ok_or_else(|| CoreError::not_found("登录任务不存在"))
+    }
+
+    pub async fn run_account_now(
+        &self,
+        account_id: &str,
+        operation_id: Option<String>,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<serde_json::Value, CoreError> {
+        let fallback_cancel = self.shutdown_cancel.child_token();
+        let effective_cancel = cancel.unwrap_or(&fallback_cancel);
+        let ctx = RunAccountContext {
+            repo: &self.repo,
+            sealing: &self.sealing,
+            locks: &self.account_locks,
+            launcher: &self.browser_launcher,
+            open_pages: &self.open_pages,
+            events_tx: &self.events_tx,
+            data_dir: &self.paths.data_directory,
+            resource_root: &self.resource_root,
+        };
+        let res = run_account_once(&ctx, account_id, operation_id, effective_cancel).await?;
+        self.next_revision();
+        Ok(res)
+    }
+
+    pub async fn check_account_selectors(
+        &self,
+        account_id: &str,
+        deep: bool,
+        operation_id: Option<String>,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<SelectorCheckReport, CoreError> {
+        let fallback_cancel = self.shutdown_cancel.child_token();
+        let effective_cancel = cancel.unwrap_or(&fallback_cancel);
+        let ctx = RunAccountContext {
+            repo: &self.repo,
+            sealing: &self.sealing,
+            locks: &self.account_locks,
+            launcher: &self.browser_launcher,
+            open_pages: &self.open_pages,
+            events_tx: &self.events_tx,
+            data_dir: &self.paths.data_directory,
+            resource_root: &self.resource_root,
+        };
+        check_selectors_for_account(&ctx, account_id, deep, operation_id, effective_cancel).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn relogin_accounts<FProgress>(
+        &self,
+        ids: &[String],
+        proxy_id: Option<&str>,
+        force: bool,
+        headless_override: Option<bool>,
+        operation_id: Option<String>,
+        cancel: Option<&CancellationToken>,
+        on_progress: FProgress,
+    ) -> Result<AccountCheckResultDto, CoreError>
+    where
+        FProgress: Fn(u32, u32, u32, u32) + Send + Sync,
+    {
+        let fallback_cancel = self.shutdown_cancel.child_token();
+        let effective_cancel = cancel.unwrap_or(&fallback_cancel);
+        let unique = normalize_account_ids(ids)?;
+        let ctx = InspectAccountContext {
+            repo: &self.repo,
+            sealing: &self.sealing,
+            proxies: &self.proxies,
+            inbox_registry: &self.inbox_registry,
+            locks: &self.account_locks,
+            launcher: &self.browser_launcher,
+            open_pages: &self.open_pages,
+            events_tx: &self.events_tx,
+            data_dir: &self.paths.data_directory,
+            resource_root: &self.resource_root,
+        };
+        let res = relogin_accounts_batch(
+            &ctx,
+            &unique,
+            proxy_id,
+            force,
+            headless_override,
+            operation_id,
+            effective_cancel,
+            on_progress,
+        )
+        .await?;
+        self.next_revision();
+        Ok(res)
+    }
+
+    pub fn list_conversations(&self) -> Result<BTreeMap<String, ConversationSetDto>, CoreError> {
+        let repo = self.lock_repo()?;
+        repo.list_conversations()
+    }
+
+    pub fn upsert_conversation(
+        &self,
+        name: &str,
+        input: &ConversationSetInput,
+    ) -> Result<ConversationSetDto, CoreError> {
+        let repo = self.lock_repo()?;
+        let saved = repo.upsert_conversation(name, input)?;
+        self.next_revision();
+        Ok(saved)
+    }
+
+    pub fn remove_conversation(&self, name: &str) -> Result<bool, CoreError> {
+        let repo = self.lock_repo()?;
+        let removed = repo.remove_conversation(name)?;
+        if !removed {
+            return Err(CoreError::not_found("会话集不存在"));
+        }
+        self.next_revision();
+        Ok(true)
+    }
+
+    pub fn query_history(
+        &self,
+        account_id: &str,
+        limit: Option<u32>,
+    ) -> Result<Vec<HistoryEntryDto>, CoreError> {
+        let account_id = account_id.trim();
+        if account_id.is_empty() {
+            return Err(CoreError::validation("accountId 不能为空"));
+        }
+        let repo = self.lock_repo()?;
+        repo.query_history(account_id, limit.unwrap_or(50))
+    }
+
+    pub fn list_history_accounts(&self) -> Result<Vec<HistoryAccountDto>, CoreError> {
+        let repo = self.lock_repo()?;
+        repo.list_history_accounts()
     }
 
     pub fn get_account_environment(
@@ -990,12 +1197,14 @@ impl KeeperCore {
         self.get_account_environment(&input.account_id)
     }
 
-    /// 异步优雅退出：先经 CDP 关闭所有打开网页、临时窗口与受管 `BrowserRun`（确保 Profile 落盘与进程树归零），
+    /// 异步优雅退出：先经 CDP 关闭所有登录任务、iCloud 浏览器、打开网页、临时窗口与受管 `BrowserRun`（确保 Profile 落盘与进程树归零），
     /// 再取消在途查询、关闭 IMAP、停止所有 `mihomo` 边车并执行 WAL checkpoint(TRUNCATE)。
     pub async fn shutdown_async(&self) -> Result<(), CoreError> {
         self.browser_launcher.begin_shutdown();
         self.shutdown_cancel.cancel();
+        self.login.cancel_all();
         self.browser_launcher.drain_identity_probes().await;
+        self.icloud.shutdown().await;
         self.open_pages.close_all().await;
         self.temporary_windows.shutdown().await;
         self.browser_runs.close_all("app-shutdown").await;
@@ -1006,6 +1215,7 @@ impl KeeperCore {
     pub fn shutdown(&self) -> Result<(), CoreError> {
         self.browser_launcher.begin_shutdown();
         self.shutdown_cancel.cancel();
+        self.login.cancel_all();
         if let Ok(mut guard) = self.account_query_cancel.lock() {
             if let Some(cancel) = guard.take() {
                 cancel.cancel();

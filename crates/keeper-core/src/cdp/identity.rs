@@ -407,17 +407,26 @@ pub struct IdentityBarrierConfig {
     pub timezone_id: Option<String>,
     pub locale: Option<String>,
     pub strip_webdriver: bool,
+    pub enable_network: bool,
 }
 
 /// 浏览器级身份与环境屏障句柄；Drop 时自动停止事件监听任务。
 pub struct IdentityBarrier {
     registry: TargetRegistry,
+    fetch_response_pattern: Arc<Mutex<Option<String>>>,
     abort: AbortHandle,
 }
 
 impl IdentityBarrier {
     pub fn registry(&self) -> &TargetRegistry {
         &self.registry
+    }
+
+    /// 按需为后续新附着的 page/iframe 在放行执行（`Runtime.runIfWaitingForDebugger`）前启用限定 URL 的响应级 `Fetch.enable`。
+    pub fn arm_fetch_response_pattern(&self, pattern: Option<String>) {
+        if let Ok(mut guard) = self.fetch_response_pattern.lock() {
+            *guard = pattern;
+        }
     }
 
     pub async fn install(
@@ -459,6 +468,9 @@ impl IdentityBarrier {
         let bg_tz = config.timezone_id.filter(|s| !s.trim().is_empty());
         let bg_locale = config.locale.filter(|s| !s.trim().is_empty());
         let bg_strip_webdriver = config.strip_webdriver;
+        let bg_enable_network = config.enable_network;
+        let fetch_response_pattern: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let bg_fetch_pattern = Arc::clone(&fetch_response_pattern);
 
         let barrier_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let bg_error = Arc::clone(&barrier_error);
@@ -523,6 +535,7 @@ impl IdentityBarrier {
                         let err_slot = Arc::clone(&bg_error);
                         let counter = Arc::clone(&bg_in_flight);
                         let done_notify = Arc::clone(&bg_drained);
+                        let fetch_pat = bg_fetch_pattern.lock().ok().and_then(|g| g.clone());
                         counter.fetch_add(1, Ordering::SeqCst);
 
                         tokio::spawn(async move {
@@ -600,6 +613,34 @@ impl IdentityBarrier {
                                     Ok(Value::Null)
                                 }
                             };
+                            let f_network = async {
+                                if is_frame && bg_enable_network {
+                                    c.send("Network.enable", json!({}), Some(&sid), timeout)
+                                        .await
+                                } else {
+                                    Ok(Value::Null)
+                                }
+                            };
+                            let f_fetch = async {
+                                if is_frame {
+                                    if let Some(pattern) = fetch_pat {
+                                        return c
+                                            .send(
+                                                "Fetch.enable",
+                                                json!({
+                                                    "patterns": [{
+                                                        "urlPattern": pattern,
+                                                        "requestStage": "Response"
+                                                    }]
+                                                }),
+                                                Some(&sid),
+                                                timeout,
+                                            )
+                                            .await;
+                                    }
+                                }
+                                Ok(Value::Null)
+                            };
                             let f_resume = async {
                                 if waiting {
                                     c.send(
@@ -614,8 +655,15 @@ impl IdentityBarrier {
                                 }
                             };
 
-                            let (r1, r2, r3, r4, r5) =
-                                tokio::join!(f_nested, f_ua, f_tz, f_loc, f_webdriver);
+                            let (r1, r2, r3, r4, r5, r6, r7) = tokio::join!(
+                                f_nested,
+                                f_ua,
+                                f_tz,
+                                f_loc,
+                                f_webdriver,
+                                f_network,
+                                f_fetch
+                            );
                             let mut init_err: Option<String> = None;
                             for (label, res) in [
                                 ("子层身份屏障安装", r1),
@@ -623,6 +671,8 @@ impl IdentityBarrier {
                                 ("时区初始化", r3),
                                 ("语言初始化", r4),
                                 ("webdriver 清理脚本", r5),
+                                ("网络监听初始化", r6),
+                                ("按需响应拦截初始化", r7),
                             ] {
                                 if let Err(e) = res {
                                     if !e.is_missing_session() && init_err.is_none() {
@@ -735,7 +785,11 @@ impl IdentityBarrier {
             return Err(err);
         }
 
-        Ok(Self { registry, abort })
+        Ok(Self {
+            registry,
+            fetch_response_pattern,
+            abort,
+        })
     }
 }
 

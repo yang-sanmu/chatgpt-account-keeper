@@ -32,8 +32,8 @@ describe("新增账号登录选项", () => {
     tauri.onMethod("accounts.create", () => makeAccount({ id: "acc-new", email: null }));
     await user.click(screen.getByRole("button", { name: "创建并登录" }));
     await waitFor(() => expect(onOpenChange).toHaveBeenCalledWith(false));
-    const loginCall = tauri.calls.find((item) => item.args?.method === "browser.startLogin");
-    expect(loginCall?.args?.params).toMatchObject({ closeOnSuccess: true, checkPromoOnSuccess: true });
+    const loginCall = tauri.calls.find((item) => item.command === "core_browser_start_login");
+    expect(loginCall?.args?.input).toMatchObject({ closeOnSuccess: true, checkPromoOnSuccess: true });
   });
 
   it.each([false, true])("自动关闭=%s，创建后登录并检查一次优惠", async (closeOnSuccess) => {
@@ -44,8 +44,8 @@ describe("新增账号登录选项", () => {
     if (closeOnSuccess) await user.click(checkbox);
     await user.click(screen.getByRole("button", { name: "创建并登录" }));
     await waitFor(() => {
-      const call = tauri.calls.find((item) => item.args?.method === "browser.startLogin");
-      expect(call?.args?.params).toEqual({
+      const call = tauri.calls.find((item) => item.command === "core_browser_start_login");
+      expect(call?.args?.input).toEqual({
         accountId: "acc-new", force: false, closeOnSuccess, checkPromoOnSuccess: true,
       });
     });

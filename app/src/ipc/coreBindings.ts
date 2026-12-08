@@ -75,6 +75,28 @@ export const commands = {
 	coreTemporaryWindowsListHomepagePresets: (options?: InvokeOptions) => __TAURI_INVOKE<TemporaryWindowHomepagePresetDto[]>("core_temporary_windows_list_homepage_presets", undefined, options),
 	coreTemporaryWindowsAddHomepagePreset: (input: TemporaryWindowHomepagePresetAddInput, options?: InvokeOptions) => __TAURI_INVOKE<TemporaryWindowHomepagePresetDto[]>("core_temporary_windows_add_homepage_preset", { input }, options),
 	coreTemporaryWindowsRemoveHomepagePreset: (id: string, options?: InvokeOptions) => __TAURI_INVOKE<TemporaryWindowHomepagePresetDto[]>("core_temporary_windows_remove_homepage_preset", { id }, options),
+	coreBrowserStartLogin: (input: LoginStartInput, options?: InvokeOptions) => __TAURI_INVOKE<OperationDto>("core_browser_start_login", { input }, options),
+	coreBrowserGetTask: (taskId: string, options?: InvokeOptions) => __TAURI_INVOKE<LoginTaskDto>("core_browser_get_task", { taskId }, options),
+	coreAccountsRunNow: (id: string, options?: InvokeOptions) => __TAURI_INVOKE<OperationDto>("core_accounts_run_now", { id }, options),
+	coreAccountsCheckSelectors: (input: SelectorCheckInput, options?: InvokeOptions) => __TAURI_INVOKE<OperationDto>("core_accounts_check_selectors", { input }, options),
+	coreAccountsRelogin: (input: AccountReloginInput, options?: InvokeOptions) => __TAURI_INVOKE<OperationDto>("core_accounts_relogin", { input }, options),
+	coreConversationsList: (options?: InvokeOptions) => __TAURI_INVOKE<{ [key in string]: ConversationSetDto }>("core_conversations_list", undefined, options),
+	coreConversationsUpsert: (input: ConversationUpsertInput, options?: InvokeOptions) => __TAURI_INVOKE<ConversationSetDto>("core_conversations_upsert", { input }, options),
+	coreConversationsRemove: (name: string, options?: InvokeOptions) => __TAURI_INVOKE<RemoveAccountResult>("core_conversations_remove", { name }, options),
+	coreHistoryQuery: (input: HistoryQueryInput, options?: InvokeOptions) => __TAURI_INVOKE<HistoryEntryDto[]>("core_history_query", { input }, options),
+	coreHistoryListAccounts: (options?: InvokeOptions) => __TAURI_INVOKE<HistoryAccountDto[]>("core_history_list_accounts", undefined, options),
+	coreIcloudGetState: (options?: InvokeOptions) => __TAURI_INVOKE<IcloudStateDto>("core_icloud_get_state", undefined, options),
+	coreIcloudSaveConfig: (config: JsonValue, options?: InvokeOptions) => __TAURI_INVOKE<IcloudStateDto>("core_icloud_save_config", { config }, options),
+	coreIcloudOpen: (options?: InvokeOptions) => __TAURI_INVOKE<OperationDto>("core_icloud_open", undefined, options),
+	coreIcloudClose: (options?: InvokeOptions) => __TAURI_INVOKE<OperationDto>("core_icloud_close", undefined, options),
+	coreIcloudSync: (options?: InvokeOptions) => __TAURI_INVOKE<OperationDto>("core_icloud_sync", undefined, options),
+	coreIcloudCreate: (options?: InvokeOptions) => __TAURI_INVOKE<OperationDto>("core_icloud_create", undefined, options),
+	coreIcloudRunNow: (options?: InvokeOptions) => __TAURI_INVOKE<OperationDto>("core_icloud_run_now", undefined, options),
+	coreIcloudDelete: (input: IcloudDeleteInput, options?: InvokeOptions) => __TAURI_INVOKE<OperationDto>("core_icloud_delete", { input }, options),
+	coreIcloudCancelDelete: (options?: InvokeOptions) => __TAURI_INVOKE<IcloudStateDto>("core_icloud_cancel_delete", undefined, options),
+	coreIcloudStop: (options?: InvokeOptions) => __TAURI_INVOKE<IcloudStateDto>("core_icloud_stop", undefined, options),
+	coreIcloudUpdateLocal: (input: IcloudLocalUpdateInput, options?: InvokeOptions) => __TAURI_INVOKE<IcloudStateDto>("core_icloud_update_local", { input }, options),
+	coreIcloudAcknowledge: (options?: InvokeOptions) => __TAURI_INVOKE<IcloudStateDto>("core_icloud_acknowledge", undefined, options),
 	getStartupInfo: (options?: InvokeOptions) => __TAURI_INVOKE<StartupInfo>("get_startup_info", undefined, options),
 	connectAgent: (start: boolean, options?: InvokeOptions) => __TAURI_INVOKE<ConnectionSnapshot>("connect_agent", { start }, options),
 	refreshBootstrap: (options?: InvokeOptions) => __TAURI_INVOKE<null>("refresh_bootstrap", undefined, options),
@@ -129,6 +151,13 @@ export type AccountPromoQueryInput = {
 export type AccountRefreshStatusInput = {
 	id: string,
 	proxyId?: string | null,
+};
+
+export type AccountReloginInput = {
+	ids: string[],
+	proxyId?: string | null,
+	force?: boolean | null,
+	headless?: boolean | null,
 };
 
 export type AccountStatusResultDto = {
@@ -321,6 +350,25 @@ export type ConnectionSnapshot = {
 	instanceId: string | null,
 };
 
+export type ConversationSetDto = {
+	id?: string | null,
+	sortOrder?: number | null,
+	topic: string,
+	minRounds: number,
+	maxRounds: number,
+};
+
+export type ConversationSetInput = {
+	topic: string,
+	minRounds: number,
+	maxRounds: number,
+};
+
+export type ConversationUpsertInput = {
+	name: string,
+	set: ConversationSetInput,
+};
+
 /**  单进程核心全量启动快照，与前端 `handleBootstrap` 形状对齐。 */
 export type CoreBootstrapDto = {
 	instanceId: string,
@@ -331,14 +379,15 @@ export type CoreBootstrapDto = {
 	temporaryWindows: TemporaryWindowResultDto[],
 	temporaryWindowsTrash: TemporaryWindowTrashItemDto[],
 	temporaryWindowHomepagePresets: TemporaryWindowHomepagePresetDto[],
+	icloud?: IcloudStateDto | null,
 	groups: GroupDto[],
 	proxies: CoreProxyStateDto,
-	conversations: { [key in string]: JsonValue },
+	conversations: { [key in string]: ConversationSetDto },
 	scheduler: CoreSchedulerStateDto,
 	settings: AppSettingsDto,
 	operations: OperationDto[],
 	activeOperations: OperationDto[],
-	historyAccounts: JsonValue[],
+	historyAccounts: HistoryAccountDto[],
 	draining: boolean,
 };
 
@@ -489,6 +538,94 @@ export type GroupPatch = {
 	locale?: string | null,
 };
 
+export type HistoryAccountDto = {
+	accountId: string,
+	entryCount: number,
+	deleted: boolean,
+	lastAt?: string | null,
+	lastOk?: boolean | null,
+	note?: string | null,
+	email?: string | null,
+	gptName?: string | null,
+};
+
+export type HistoryEntryDto = {
+	time: string | null,
+	ok: boolean | null,
+	setName: string | null,
+	topic: string | null,
+	totalRounds: number,
+	targetRounds: number | null,
+	stopReason: string | null,
+	error: string | null,
+	needReauth: boolean,
+	rounds: HistoryRoundDto[],
+};
+
+export type HistoryQueryInput = {
+	accountId: string,
+	limit?: number | null,
+};
+
+export type HistoryRoundDto = {
+	question: string | null,
+	answer: string | null,
+	at: string | null,
+};
+
+export type IcloudConfigDto = {
+	enabled: boolean,
+	mode?: string | null,
+	batchSize?: number | null,
+	intervalMinutes: number,
+	label: string,
+	note: string,
+	networkMode: string,
+};
+
+export type IcloudDeleteInput = {
+	emails: string[],
+};
+
+export type IcloudEmailDto = {
+	id: string,
+	email: string,
+	label: string,
+	cloudNote: string,
+	localNote: string,
+	usage: string,
+	remoteState: string,
+	createdAt: string,
+};
+
+export type IcloudHistoryEntryDto = {
+	at: string,
+	action: string,
+	outcome: string,
+	message: string,
+};
+
+export type IcloudLocalUpdateInput = {
+	ids: string[],
+	usage?: string | null,
+	localNote?: string | null,
+};
+
+export type IcloudStateDto = {
+	config: IcloudConfigDto,
+	status: string,
+	busy: boolean,
+	browserOpen: boolean,
+	bound: boolean,
+	nextRunAt: string | null,
+	cooldownUntil: string | null,
+	lastSyncAt: string | null,
+	lastMessage: string,
+	pendingEmail: string | null,
+	emails: IcloudEmailDto[],
+	history: IcloudHistoryEntryDto[],
+};
+
 export type ImportCustomProxyInput = {
 	input: string,
 	protocol?: string | null,
@@ -520,6 +657,26 @@ export type LegacySubscriptionSummaryDto = {
 	host: string,
 	updatedAt: string | null,
 	count: number,
+};
+
+export type LoginStartInput = {
+	accountId: string,
+	force?: boolean | null,
+	closeOnSuccess?: boolean | null,
+	checkPromoOnSuccess?: boolean | null,
+};
+
+export type LoginTaskDto = {
+	accountId: string,
+	force: boolean,
+	status: string,
+	message: string,
+	startedAt: string,
+	finishedAt?: string | null,
+	code?: string | null,
+	conflictTaskId?: string | null,
+	email?: string | null,
+	tokenStatus?: string | null,
 };
 
 export type MailSettingsDto = {
@@ -707,6 +864,11 @@ export type SchedulerAccountSummaryDto = {
 	nextAt: string | null,
 	lastAt: string | null,
 	busy: boolean,
+};
+
+export type SelectorCheckInput = {
+	id: string,
+	deep?: boolean | null,
 };
 
 export type SetNodeDirectOutboundInput = {

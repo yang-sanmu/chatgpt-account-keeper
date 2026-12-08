@@ -530,6 +530,116 @@ impl OpenPageManager {
         }
     }
 
+    /// 接管已登录成功且选择保留窗口的有头 Chrome（对齐 `src/openPage.js:retainLoginPage`）。
+    /// 调用方须在交接前释放短任务锁，否则此处将无法立即持有账号锁。
+    pub async fn retain_login_page(
+        self: &Arc<Self>,
+        account_id: &str,
+        handle: ManualBrowserHandle,
+        url: String,
+    ) -> Result<OpenPageResultDto, CoreError> {
+        let account_id = account_id.trim();
+        let opened_at = now_iso();
+        let result = OpenPageResultDto {
+            ok: true,
+            url: Some(url.clone()),
+            message: Some("登录成功，已保留当前浏览器窗口".into()),
+            reused: None,
+        };
+        let (_, launch_rx) = watch::channel(Some(Ok(result.clone())));
+        let (closed_tx, closed_rx) = watch::channel(false);
+        let cancel = CancellationToken::new();
+
+        let session_arc = Arc::new(Mutex::new(OpenSession {
+            url: url.clone(),
+            opened_at: opened_at.clone(),
+            ready: true,
+            run_id: Some(handle.run_id.clone()),
+            manual: Some(Arc::clone(&handle.manual)),
+            primary_target_id: Some(handle.primary_target_id.clone()),
+            cancel: cancel.clone(),
+            launch_rx,
+            closed_rx,
+        }));
+
+        let already_open = {
+            let mut map = self
+                .sessions
+                .lock()
+                .map_err(|_| CoreError::internal("会话锁已损坏"))?;
+            if map.contains_key(account_id) {
+                true
+            } else {
+                map.insert(account_id.to_string(), Arc::clone(&session_arc));
+                self.locks
+                    .mark_held(account_id, "该账号已打开网页窗口，请先关闭窗口");
+                false
+            }
+        };
+        if already_open {
+            handle.close("retain-conflict").await;
+            return Err(CoreError::new(
+                codes::ALREADY_OPEN,
+                "该账号已打开网页窗口",
+                false,
+            ));
+        }
+
+        let _ = self.events_tx.send(CoreEvent::new(
+            "openPage.changed",
+            json!({
+                "accountId": account_id,
+                "open": true,
+                "pageOpen": true,
+                "url": url,
+                "openedAt": opened_at,
+            }),
+        ));
+
+        let mgr = Arc::clone(self);
+        let aid = account_id.to_string();
+        let sess_for_task = Arc::clone(&session_arc);
+        tokio::spawn(async move {
+            mgr.watch_session(&aid, &handle, &cancel).await;
+            let reason = if cancel.is_cancelled() {
+                "user-requested"
+            } else {
+                "user-closed"
+            };
+            handle.close(reason).await;
+
+            let owns_session = mgr
+                .sessions
+                .lock()
+                .ok()
+                .map(|mut map| {
+                    let matches = map
+                        .get(&aid)
+                        .is_some_and(|cur| Arc::ptr_eq(cur, &sess_for_task));
+                    if matches {
+                        mgr.locks.release_held(&aid);
+                        map.remove(&aid);
+                    }
+                    matches
+                })
+                .unwrap_or(false);
+
+            if owns_session {
+                let _ = mgr.events_tx.send(CoreEvent::new(
+                    "openPage.changed",
+                    json!({
+                        "accountId": aid,
+                        "open": false,
+                        "pageOpen": false,
+                    }),
+                ));
+            }
+            let _ = closed_tx.send(true);
+        });
+
+        Ok(result)
+    }
+
     /// 主动关闭指定账号已打开的网页窗口（等待会话任务统一完成进程回收、锁释放与状态广播）。
     pub async fn close_page(&self, account_id: &str) -> Result<bool, CoreError> {
         let session_arc = self

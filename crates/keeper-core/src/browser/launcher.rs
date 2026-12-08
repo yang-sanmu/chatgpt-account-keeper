@@ -55,6 +55,7 @@ pub struct LaunchSpec {
     pub timezone_id: Option<String>,
     pub proxy: LaunchProxyOptions,
     pub environment_snapshot: Option<EnvironmentSnapshotDto>,
+    pub enable_network: bool,
 }
 
 /// `BrowserLauncher::prepare_account_spec` 的参数包。
@@ -70,14 +71,18 @@ pub struct AccountLaunchRequest<'a> {
 
 type RunningEnvMap = Arc<Mutex<HashMap<String, Vec<(String, EnvironmentSnapshotDto)>>>>;
 
-/// Headless/自动化模式浏览器句柄（由 `BrowserRunRegistry` 纳管进程树）。
+/// 自动化模式浏览器句柄（支持 Headless 与有头自动化，由 `BrowserRunRegistry` 纳管进程树）。
 pub struct AutomationBrowserHandle {
     pub run_id: String,
     pub account_id: String,
+    pub ws_url: String,
     pub client: CdpClient,
     pub barrier: IdentityBarrier,
     pub primary_session_id: String,
     pub primary_target_id: String,
+    pub environment_mode: String,
+    pub locale: Option<String>,
+    pub timezone_id: Option<String>,
     runs: Arc<BrowserRunRegistry>,
     running_envs: RunningEnvMap,
 }
@@ -87,6 +92,75 @@ impl AutomationBrowserHandle {
         remove_running_env(&self.running_envs, &self.account_id, &self.run_id);
         drop(self.barrier);
         let _ = self.runs.close(&self.run_id, reason).await;
+    }
+
+    /// 将有头自动化句柄平滑降级为轻量 `ManualBrowserHandle`（用于登录成功后保留窗口，零重启 Chrome）。
+    pub async fn into_manual_handle(
+        self,
+        cancel: &CancellationToken,
+    ) -> Result<ManualBrowserHandle, CoreError> {
+        // 固定环境账号沿用手动窗口的屏障持有方式，确保移交后新建的子帧仍继承账号固定时区/语言
+        let keep_barrier = self.environment_mode == "fixed"
+            && (self.timezone_id.is_some() || self.locale.is_some());
+        let (barrier_guard, tz_for_manual) = if keep_barrier {
+            (Some((self.client, self.barrier)), None)
+        } else {
+            let _ = self
+                .client
+                .send(
+                    "Target.setAutoAttach",
+                    json!({ "autoAttach": false, "waitForDebuggerOnStart": false }),
+                    None,
+                    Duration::from_secs(3),
+                )
+                .await;
+            let _ = self
+                .client
+                .send(
+                    "Target.setAutoAttach",
+                    json!({ "autoAttach": false, "waitForDebuggerOnStart": false }),
+                    Some(&self.primary_session_id),
+                    Duration::from_secs(3),
+                )
+                .await;
+            drop(self.barrier);
+            self.client.close();
+            (None, self.timezone_id.clone())
+        };
+
+        let manual_client =
+            match CdpClient::connect(&self.ws_url, DEFAULT_CDP_CONNECT_TIMEOUT).await {
+                Ok(c) => c,
+                Err(err) => {
+                    drop(barrier_guard);
+                    remove_running_env(&self.running_envs, &self.account_id, &self.run_id);
+                    let _ = self.runs.close(&self.run_id, "retain-handoff-failed").await;
+                    return Err(err.into());
+                }
+            };
+        self.runs.mark_running(
+            &self.run_id,
+            manual_client.clone(),
+            Some(self.ws_url.clone()),
+        );
+        let manual = match ManualBrowser::attach(manual_client, tz_for_manual, cancel).await {
+            Ok(m) => Arc::new(m),
+            Err(err) => {
+                drop(barrier_guard);
+                remove_running_env(&self.running_envs, &self.account_id, &self.run_id);
+                let _ = self.runs.close(&self.run_id, "retain-handoff-failed").await;
+                return Err(err.into());
+            }
+        };
+        Ok(ManualBrowserHandle {
+            run_id: self.run_id,
+            account_id: self.account_id,
+            manual,
+            primary_target_id: self.primary_target_id,
+            _barrier_guard: barrier_guard,
+            runs: self.runs,
+            running_envs: self.running_envs,
+        })
     }
 }
 
@@ -261,8 +335,130 @@ impl BrowserLauncher {
             timezone_id: snapshot.timezone_id.clone(),
             proxy,
             environment_snapshot: Some(snapshot),
+            enable_network: false,
         };
         Ok((account, spec))
+    }
+
+    /// 为 iCloud 隐私邮箱解析启动规格（支持 `direct` / `system` / `inherit` 三种网络模式与 `zh-CN` 语言环境）。
+    pub async fn prepare_icloud_spec(
+        &self,
+        network_mode: &str,
+        headless: bool,
+        operation_id: Option<String>,
+        user_data_dir_override: Option<PathBuf>,
+        cancel: &CancellationToken,
+    ) -> Result<LaunchSpec, CoreError> {
+        if self.is_shutting_down() {
+            return Err(CoreError::new(
+                codes::AGENT_DRAINING,
+                "应用正在退出，已取消启动 Chrome",
+                false,
+            ));
+        }
+        if let Some(reason) = self.runs.is_quarantined("icloud_primary") {
+            return Err(CoreError::new(
+                codes::PROFILE_IN_USE,
+                format!("iCloud 上一次浏览器进程未能确认回收，已暂时隔离：{reason}"),
+                true,
+            ));
+        }
+
+        let user_data_dir = user_data_dir_override
+            .unwrap_or_else(|| self.data_dir.join("icloud-profiles").join("primary"));
+        std::fs::create_dir_all(&user_data_dir)
+            .map_err(|e| CoreError::internal(format!("创建 iCloud Profile 目录失败：{e}")))?;
+
+        let proxy = match network_mode {
+            "direct" => {
+                if let Some((bypass_server, _)) = self
+                    .proxies
+                    .ensure_direct_bypass_proxy(Some(cancel))
+                    .await?
+                {
+                    LaunchProxyOptions {
+                        server: Some(bypass_server),
+                        bypass: Vec::new(),
+                        no_proxy_server: false,
+                    }
+                } else {
+                    LaunchProxyOptions {
+                        server: None,
+                        bypass: Vec::new(),
+                        no_proxy_server: true,
+                    }
+                }
+            }
+            "system" => {
+                let net_cfg = {
+                    let repo = self
+                        .repo
+                        .lock()
+                        .map_err(|_| CoreError::internal("存储锁已损坏"))?;
+                    repo.read_proxy_store()?.network
+                };
+                let info = crate::network::resolve_system_proxy(&net_cfg);
+                if let Some(server) = info.server {
+                    LaunchProxyOptions {
+                        server: Some(server),
+                        bypass: Vec::new(),
+                        no_proxy_server: false,
+                    }
+                } else if info.source == "pac" {
+                    LaunchProxyOptions::default()
+                } else {
+                    return Err(CoreError::proxy_unavailable(
+                        "系统代理未开启或地址无效，请开启系统代理或在网络设置中填写系统代理地址",
+                    ));
+                }
+            }
+            _ => {
+                // inherit：沿用全局网络设置
+                let store = {
+                    let repo = self
+                        .repo
+                        .lock()
+                        .map_err(|_| CoreError::internal("存储锁已损坏"))?;
+                    repo.read_proxy_store()?
+                };
+                if store.network.mode == NetworkMode::System {
+                    let info = crate::network::resolve_system_proxy(&store.network);
+                    if let Some(server) = info.server {
+                        LaunchProxyOptions {
+                            server: Some(server),
+                            bypass: Vec::new(),
+                            no_proxy_server: false,
+                        }
+                    } else {
+                        LaunchProxyOptions::default()
+                    }
+                } else {
+                    self.resolve_proxy_for_node(
+                        None,
+                        Vec::new(),
+                        "全局网络配置的代理节点不可用，请检查网络设置",
+                        cancel,
+                    )
+                    .await?
+                }
+            }
+        };
+
+        Ok(LaunchSpec {
+            account_id: "icloud_primary".into(),
+            operation_id,
+            purpose: "icloud".into(),
+            effective_source: Some("manual".into()),
+            user_data_dir,
+            headless,
+            engine: BrowserEngine::Chrome,
+            environment_mode: "inherit".into(),
+            locale: Some("zh-CN".into()),
+            timezone_id: None,
+            proxy,
+            environment_snapshot: None,
+            enable_network: true,
+        })
     }
 
     /// 通用代理节点解析（账号与临时窗口共用）：节点不可用时 fail-closed，绝不静默直连。
@@ -358,9 +554,9 @@ impl BrowserLauncher {
                 None,
             ));
         }
-        if !spec.headless || spec.engine != BrowserEngine::Chrome {
+        if spec.engine != BrowserEngine::Chrome {
             return Err((
-                CoreError::validation("后台无头任务仅支持 Google Chrome"),
+                CoreError::validation("自动化浏览器任务仅支持 Google Chrome"),
                 None,
             ));
         }
@@ -374,19 +570,29 @@ impl BrowserLauncher {
         apply_webrtc_profile_policy(&spec.user_data_dir).map_err(|e| (e, None))?;
 
         let executable = find_browser_executable(BrowserEngine::Chrome).map_err(|e| (e, None))?;
-        let identity = self
-            .identity_cache
-            .get_or_probe(&executable, cancel)
-            .await
-            .map_err(|e| (e, None))?;
+        let identity = if spec.headless {
+            Some(
+                self.identity_cache
+                    .get_or_probe(&executable, cancel)
+                    .await
+                    .map_err(|e| (e, None))?,
+            )
+        } else {
+            None
+        };
 
         if self.is_shutting_down() || cancel.is_cancelled() {
             return Err((CoreError::new(codes::CANCELLED, "操作已取消", false), None));
         }
 
-        let prev_port_file = read_previous_port_file(&spec.user_data_dir).ok().flatten();
+        let (args, prev_port_file, debug_port_opt) = if let Some(ref id) = identity {
+            let prev = read_previous_port_file(&spec.user_data_dir).ok().flatten();
+            (build_headless_args(&spec, id), prev, None)
+        } else {
+            let port = reserve_local_debug_port().map_err(|e| (e, None))?;
+            (build_interactive_args(&spec, port), None, Some(port))
+        };
         let not_before = SystemTime::now();
-        let args = build_headless_args(&spec, &identity);
 
         // 先登记再启动
         let registered = self.runs.register(RegisterRunInput {
@@ -395,14 +601,14 @@ impl BrowserLauncher {
             purpose: spec.purpose.clone(),
             effective_source: spec.effective_source.clone(),
             profile_path: Some(spec.user_data_dir.to_string_lossy().into_owned()),
-            headless: true,
+            headless: spec.headless,
             engine: BrowserEngine::Chrome,
         });
         let run_id = registered.browser_run_id.clone();
 
         let mut req = LaunchRequest::new(&executable);
         req.arguments = args.into_iter().map(OsString::from).collect();
-        req.hide_window = true;
+        req.hide_window = spec.headless;
         req.stdio = StdioMode::Null;
 
         let proc = match launch_process(req) {
@@ -413,7 +619,8 @@ impl BrowserLauncher {
             }
         };
 
-        let Some(proc_arc) = self.runs.attach_process(&run_id, proc, None) else {
+        let debug_endpoint_hint = debug_port_opt.map(|p| format!("http://127.0.0.1:{p}"));
+        let Some(proc_arc) = self.runs.attach_process(&run_id, proc, debug_endpoint_hint) else {
             let close_reason = self
                 .runs
                 .close(&run_id, "launch-init-failed")
@@ -423,7 +630,15 @@ impl BrowserLauncher {
         };
 
         let init_result = async {
-            let ws_url = {
+            let ws_url = if let Some(debug_port) = debug_port_opt {
+                wait_for_interactive_endpoint_via_arc(
+                    debug_port,
+                    &proc_arc,
+                    INTERACTIVE_CDP_TIMEOUT,
+                    cancel,
+                )
+                .await?
+            } else {
                 let proc_guard_check = Arc::clone(&proc_arc);
                 wait_for_headless_endpoint_via_arc(
                     &spec.user_data_dir,
@@ -443,10 +658,11 @@ impl BrowserLauncher {
             let barrier = IdentityBarrier::install(
                 &client,
                 IdentityBarrierConfig {
-                    identity: Some(identity),
+                    identity,
                     timezone_id: spec.timezone_id.clone(),
                     locale: spec.locale.clone(),
-                    strip_webdriver: true,
+                    strip_webdriver: spec.headless,
+                    enable_network: spec.enable_network,
                 },
                 cancel,
             )
@@ -480,23 +696,26 @@ impl BrowserLauncher {
                 }
             };
 
-            // 设置默认视口 1280x900
-            let _ = client
-                .send_cancellable(
-                    "Emulation.setDeviceMetricsOverride",
-                    json!({
-                        "width": 1280,
-                        "height": 900,
-                        "deviceScaleFactor": 1,
-                        "mobile": false,
-                    }),
-                    Some(&page_target.session_id),
-                    Duration::from_secs(5),
-                    cancel,
-                )
-                .await;
+            // Headless 模式下设置默认视口 1280x900；有头模式保持自然窗口尺寸
+            if spec.headless {
+                let _ = client
+                    .send_cancellable(
+                        "Emulation.setDeviceMetricsOverride",
+                        json!({
+                            "width": 1280,
+                            "height": 900,
+                            "deviceScaleFactor": 1,
+                            "mobile": false,
+                        }),
+                        Some(&page_target.session_id),
+                        Duration::from_secs(5),
+                        cancel,
+                    )
+                    .await;
+            }
 
             Ok::<_, CoreError>((
+                ws_url,
                 client,
                 barrier,
                 page_target.session_id,
@@ -506,17 +725,21 @@ impl BrowserLauncher {
         .await;
 
         match init_result {
-            Ok((client, barrier, primary_session_id, primary_target_id)) => {
+            Ok((ws_url, client, barrier, primary_session_id, primary_target_id)) => {
                 if let Some(snap) = spec.environment_snapshot {
                     add_running_env(&self.running_envs, &spec.account_id, &run_id, snap);
                 }
                 Ok(AutomationBrowserHandle {
                     run_id,
                     account_id: spec.account_id,
+                    ws_url,
                     client,
                     barrier,
                     primary_session_id,
                     primary_target_id,
+                    environment_mode: spec.environment_mode,
+                    locale: spec.locale,
+                    timezone_id: spec.timezone_id,
                     runs: Arc::clone(&self.runs),
                     running_envs: Arc::clone(&self.running_envs),
                 })
@@ -613,6 +836,7 @@ impl BrowserLauncher {
                         timezone_id: spec.timezone_id.clone(),
                         locale: spec.locale.clone(),
                         strip_webdriver: false,
+                        enable_network: false,
                     },
                     cancel,
                 )

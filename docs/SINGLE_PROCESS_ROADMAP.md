@@ -28,14 +28,14 @@
 | **P1** | **垂直打通首条链路（旧库副本 → `keeper-core` → Tauri → UI）** | P0 | 5~7 天 | `DONE` | Workspace 根 `unwind`、共享配置根 `ipc.key` 坏钥停写 + `sealedBox`、全量 SQLite v1..v19 含 v14 特例、`tauri-specta` 壳层、UI 用隔离副本跑通账号/分组/设置读写与托盘 `hide` |
 | **P2** | 系统与网络层（进程树纳管 + `mihomo`/代理/Geo + 邮件/查套餐） | P1 | 5~7 天 | `DONE` | Windows 强杀宿主验 Chrome 孙进程与 `mihomo` 退出；`yaml-rust2` 代理/订阅/网络模式；IMAP/OTP/TOTP；`reqwest` 查套餐 |
 | **P3a** | 薄 CDP 生产层 + `BrowserRun` 接入 + 轻量浏览器功能 | P0, P2 | 5~7 天 | `DONE` | 首次启动 Chrome 即接 `BrowserRun` 登记/回收；`chatgpt-health/promo.js`；打开网页、临时窗口、巡检（匹配账号时回填套餐） |
-| **P3b** | 核心重自动化流（登录 / 对话 / 自检 / 重登 / iCloud） | P3a | 7~10 天 | `NOT_STARTED` | `chatgpt-chat/relogin.js`、`icloud-hme.js`；登录、对话、自动重登、iCloud 双源 OOPIF 集成测试与零重发全绿 |
+| **P3b** | 核心重自动化流（登录 / 对话 / 自检 / 重登 / iCloud） | P3a | 7~10 天 | `DONE` | `chatgpt-chat/relogin.js`、`icloud-hme.js`；登录、对话、自动重登、iCloud 双源 OOPIF 集成测试与零重发全绿 |
 | **P4** | 编排闭环 + 全量切壳拆桥 + 发布与存量升级验收 | P3b | 5~7 天 | `NOT_STARTED` | 队列/调度/锁/Profile/任务 `JoinError` 收口；删 `src/`、`contracts/`、`chrome-launcher`、私有 Node 与 .NET CI；包体 ~45 MB；0.2.x 副本升级全绿 |
 
 ---
 
 ## 1.5 后续阶段开新窗口提示词（直接整块复制，无需另拟）
 
-> P0、P1、P2、P3a 均已 `DONE`。后续每开启一个新窗口，直接复制对应阶段的整块提示词即可；提示词已强制要求读取前序交接日志与后续工单（`[F*]`），并在收尾时自动回填本文件。
+> P0、P1、P2、P3a、P3b 均已 `DONE`。后续每开启一个新窗口，直接复制对应阶段的整块提示词即可；提示词已强制要求读取前序交接日志与后续工单（`[F*]`），并在收尾时自动回填本文件。
 
 ### 启动 `P3a`（复制以下整块）
 
@@ -385,6 +385,26 @@
   - 直接复用 P3a 已建成的生产级组件：`cdp/`（`CdpClient`、`IdentityBarrier`、`TargetRegistry` 含 `mark_failed` 错误传播、`network.rs` 的 `(sessionId, requestId)` 响应体读取与按需 `Fetch` 逃生阀）、`BrowserLauncher`（`prepare_account_spec`、`launch_automation` / `launch_automation_with_close_reason`、`launch_manual`）、`BrowserRunRegistry`、`AccountLockRegistry`（`core.account_locks()`）、`OpenPageManager`、以及 P2 的 `ProxyManager` / `SharedInboxRegistry` / `totp`；
   - `KeeperCore` 已具备 `events_tx`（`CoreEvent`）广播与 `shutdown_cancel`，新增业务事件在 `app/src-tauri/src/core_bridge.rs::ensure_event_forwarder` 会自动转发至前端；新增异步操作的 `OperationDto.kind` 务必逐字核对 `app/src/lib/operation-labels.ts` 与前端页面过滤常量，避免再次出现 `kind` 命名偏差；
   - 若 P3b 新增或修改 `dto.rs` / `core_bridge.rs` 导出类型，务必运行 `UPDATE_SPECTA_BINDINGS=1 cargo test -p keeper-app exported_typescript_bindings_are_up_to_date` 同步 `app/src/ipc/coreBindings.ts` 并保持 LF 换行。
+
+### P3b 交接与 ADR-005（2026-12-08）
+- **状态**：`DONE`（已完成多轮双边真实 Chrome 复审与最终封口确认，裁定 `可收网`，零 P0 阻断项）
+- **改动摘要**：
+  - **纯浏览器脚本抽离与前端单测**（`crates/keeper-core/page-scripts/{chatgpt-chat.js,chatgpt-relogin.js,icloud-hme.js}` + `app/src/page-scripts/__tests__/{chatgpt-chat.test.ts,chatgpt-relogin.test.ts,icloud-hme.test.ts}`）：抽离对话发送/流式状态/选择器可见计数、自动重登 DOM 信号读取与交互、以及 iCloud 隐藏邮件表单/弹窗操作脚本（`findFormFields` 支持 `field: "label" | "note"` 单字段居中，解决可滚动弹窗二次居中导致前字段坐标偏移）；
+  - **交互登录、会话策略、自动对话与选择器自检**（`crates/keeper-core/src/browser/{session_policy.rs,login.rs,humanize.rs,chat.rs,selector_check.rs}`）：完成交互登录（`waiting_user` 阶段上报、普通留会话 vs `force=true` 清会话、首次登录成功后按配置复用页查优惠与关窗选项、防未完成误报）；完成拟人输入与自动对话（提交前 `baseline.generating` → `CHAT_BUSY` 防重入、延迟回显单次提交、排除本轮用户节点之前的历史回复、`generating` 观察/未观察双档流式稳定等待、`extract_next_question` 兼容无括号与方括号追问格式、关窗或会话断线即时 `PAGE_CLOSED` 释放账号锁、结构化历史落库）；完成选择器自检（`page` 只读降级与 `conversation` 增量回复检测、纳入 `loginIndicators` 探测、单事务 `persist_selector_health_observation` 持久化健康态并按需清 Token 与发事件）；
+  - **自动重登**（`crates/keeper-core/src/browser/auto_relogin.rs`）：完成邮箱 → 密码/一次性验证码 → IMAP 共享收码 / TOTP 2FA → 会话验证全流程；非强制预检遇首页人机验证立即返回人工处理且绝不清除原 Cookie 与本地 Token；跨页跳转全程响应 `CancellationToken`；等待 IMAP 收码期间同步监听 `Target.detachedFromTarget` 与 `client.wait_closed()`，关单标签或整窗即时撤回当前 waiter（保留兄弟 waiter）并释放账号锁；邮件 OTP 提交后保留慢跳转等待窗，显式处理 Token 落库失败（计入 `failures` 同时保留已验证会话状态）；
+  - **iCloud 隐私邮箱全功能与流式网络采集**（`crates/keeper-core/src/browser/icloud/{mod.rs,model.rs,browser.rs,manager.rs}` + `cdp/network.rs`）：完成 Apple 账号哈希防混号、三种申请模式、UTF-16 长度校验（label 100 / note 1000）、滚动 1 小时限额与 `-41015` / `/v2/hme/generate` 429 冷却（按服务端 `Retry-After` 下限 1 分钟，普通 503 仅报服务错误不记冷却）、提交前 durable intent 落盘、可滚动 OOPIF 表单逐字段居中填写、批量“停用 → 停用列表 → 永久删除”（去重上限 1000、支持取消与预订阅确认），并新增 `NetworkCollector::start_streaming` 流式模式避免常驻会话持续累积完整列表响应体；
+  - **存储、壳层与前端接线**：在 `storage/repository.rs`、`dto.rs`、`lib.rs` 补齐对话/历史/iCloud SQLite CRUD 与业务入口，在 `app/src-tauri/src/core_bridge.rs` 新增 22 个 `tauri-specta` 命令并同步 `app/src/ipc/coreBindings.ts`、`app/src/ipc/bridge.ts`、`app/src/test/harness.ts`，全程零回接旧 Node Agent。
+- **实测证据 / ADR-005（iCloud 丢回包核对方案 A）**：
+  - **ADR-005（iCloud 方案 A 共识）**：`create()` 提交后丢回包进入 `reconcile_created` 时，若云端列表暂缺候选地址，保留 `pendingCreate` 与 `uncertain`（重启后再调 `create()` 仅查列表不重发，确保零重发）；独立 `sync()` 与定时 `tick() -> sync()` 在成功验收当前绑定账号完整云端列表后，对列表中不存在的 `pendingCreate` 清理未决状态、写入 `reconcile` 历史并重新排程，读取/校验/落盘失败则继续保留未决意图；`sync()` 释放忙锁后必发 `busy=false` 终态 `icloud.changed` 事件；
+  - **真实受控 Chrome 集成测试全绿**（`crates/keeper-core/tests/p3b_chrome_automation.rs`，11/11 全绿）：覆盖双源 OOPIF（含可滚动弹窗）与同源 iCloud 全生命周期、丢回包核对零重发、`-41015` 与 `/v2/hme/generate` 429 冷却、批量删除、交互登录、自动对话（延迟回显单次提交、历史回复隔离、流式稳定等待、追问提取、关标签速退）、选择器自检（`page`/`conversation` 双深度与健康落库）及自动重登（跨页取消、IMAP 关窗/关单标签速退、慢跳转、Token 落库失败、非强制首页人机验证保留原 Cookie 与 Token）；
+  - **最终门禁全绿**：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace -- --test-threads=1`（253/253，含 `keeper-app` 144、`keeper-core` 82、`p3b_chrome_automation` 11、`p3a_browser_core` 9、`node_interop` 3、`browser_chrome_smoke` 2、`process_containment_windows` 2）、`cargo test -p keeper-core --features specta --lib`（82/82）、`app/` `npm run typecheck`、`npx vitest run --maxWorkers=2`（39 文件 / 334 用例，含 3 个新增 P3b `page-scripts` 套件）与 `npm run build` 全部通过。
+- **后续工单（不阻塞 P3b）**：
+  - **[F11]** `app/src/pages/temporary-windows/temporary-windows-page.test.tsx` 在高并发负载下偶发默认 5 秒超时（单跑与独立重跑均通过）；
+  - **[F12]** `app/src/pages/icloud/icloud-page.test.tsx` 批量删除用例在全量高负载下偶发默认 5 秒超时（单跑与独立重跑均通过）；
+  - **[F13]** 手工将 `config/selectors.json` 配置为 `"sendButton": []` 时，选择器自检在启动 Chrome 前即返回明确指向 `selectors.sendButton` 的 `VALIDATION_FAILED`，不继续输出其余分组结果。
+- **下一窗口（P4）注意**：
+  - P4 直接基于 `KeeperCore` 已就绪的全部业务能力收口编排闭环：`locks`（已有 `AccountLockRegistry`，补齐交互抢占后台策略）、`resourceSlots`、`backgroundQueue`、`operations`（含后台 `tokio::spawn` `JoinError` 自动收口）、`scheduler` / `scheduleClock` / `rotation` / `statusMonitor`、`profileManager` / `profileMaintenance`、以及进程内 `prepare_update` 与有序 `drain_and_shutdown`；
+  - P4 同步完成全量单进程切壳与拆桥（清理 `keeperStore.ts` 旧 Agent 断线/重连分支与 `app/src/ipc/generated.ts`，删除 `src/`、`contracts/`、`tools/chrome-launcher/`、`app/src-tauri/src/{ipc,agent}/` 与私有 Node/`.NET` CI 打包链），并逐一核销或归档历次交接记录中的 `[F1]`~`[F13]`（重点：`[F1]` 移除 `.NET`、`[F2]` `accounts.remove` Profile 清理、`[F3]` CI 根 `target/` 路径、`[F6]` Windows `ipc.key` DACL 加固、`[F7]` Tauri 前后端次版本对齐）。
 
 <!-- 后续阶段按如下格式追加：
 ### P0 交接（YYYY-MM-DD）

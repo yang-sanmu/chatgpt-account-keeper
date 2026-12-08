@@ -364,14 +364,17 @@ pub struct CoreBootstrapDto {
     pub temporary_windows: Vec<TemporaryWindowResultDto>,
     pub temporary_windows_trash: Vec<TemporaryWindowTrashItemDto>,
     pub temporary_window_homepage_presets: Vec<TemporaryWindowHomepagePresetDto>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "specta", specta(optional))]
+    pub icloud: Option<IcloudStateDto>,
     pub groups: Vec<GroupDto>,
     pub proxies: CoreProxyStateDto,
-    pub conversations: BTreeMap<String, JsonValue>,
+    pub conversations: BTreeMap<String, ConversationSetDto>,
     pub scheduler: CoreSchedulerStateDto,
     pub settings: AppSettingsDto,
     pub operations: Vec<OperationDto>,
     pub active_operations: Vec<OperationDto>,
-    pub history_accounts: Vec<JsonValue>,
+    pub history_accounts: Vec<HistoryAccountDto>,
     pub draining: bool,
 }
 
@@ -1075,4 +1078,246 @@ pub struct ChromeProfileImportResultDto {
     pub failed_count: u32,
     pub imported: Vec<ChromeProfileImportImportedDto>,
     pub failed: Vec<ChromeProfileImportFailureDto>,
+}
+
+// -----------------------------------------------------------------------------
+// P3b 登录、自动对话、选择器自检、自动重登、会话集/历史与 iCloud 隐私邮箱 DTO
+// -----------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+pub struct LoginStartInput {
+    pub account_id: String,
+    #[serde(default)]
+    #[cfg_attr(feature = "specta", specta(optional))]
+    pub force: Option<bool>,
+    #[serde(default)]
+    #[cfg_attr(feature = "specta", specta(optional))]
+    pub close_on_success: Option<bool>,
+    #[serde(default)]
+    #[cfg_attr(feature = "specta", specta(optional))]
+    pub check_promo_on_success: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+pub struct LoginTaskDto {
+    pub account_id: String,
+    pub force: bool,
+    pub status: String,
+    pub message: String,
+    pub started_at: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "specta", specta(optional))]
+    pub finished_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "specta", specta(optional))]
+    pub code: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "specta", specta(optional))]
+    pub conflict_task_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "specta", specta(optional))]
+    pub email: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "specta", specta(optional))]
+    pub token_status: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+pub struct SelectorCheckInput {
+    pub id: String,
+    #[serde(default)]
+    #[cfg_attr(feature = "specta", specta(optional))]
+    pub deep: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+pub struct AccountReloginInput {
+    pub ids: Vec<String>,
+    #[serde(default)]
+    #[cfg_attr(feature = "specta", specta(optional))]
+    pub proxy_id: Option<String>,
+    #[serde(default)]
+    #[cfg_attr(feature = "specta", specta(optional))]
+    pub force: Option<bool>,
+    #[serde(default)]
+    #[cfg_attr(feature = "specta", specta(optional))]
+    pub headless: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+pub struct ConversationSetDto {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "specta", specta(optional))]
+    pub id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "specta", specta(optional))]
+    pub sort_order: Option<i32>,
+    pub topic: String,
+    pub min_rounds: u32,
+    pub max_rounds: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+pub struct ConversationSetInput {
+    pub topic: String,
+    pub min_rounds: u32,
+    pub max_rounds: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+pub struct ConversationUpsertInput {
+    pub name: String,
+    pub set: ConversationSetInput,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+pub struct HistoryRoundDto {
+    pub question: Option<String>,
+    pub answer: Option<String>,
+    pub at: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+pub struct HistoryEntryDto {
+    pub time: Option<String>,
+    pub ok: Option<bool>,
+    pub set_name: Option<String>,
+    pub topic: Option<String>,
+    pub total_rounds: u32,
+    pub target_rounds: Option<u32>,
+    pub stop_reason: Option<String>,
+    pub error: Option<String>,
+    pub need_reauth: bool,
+    pub rounds: Vec<HistoryRoundDto>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+pub struct HistoryAccountDto {
+    pub account_id: String,
+    pub entry_count: u32,
+    pub deleted: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "specta", specta(optional))]
+    pub last_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "specta", specta(optional))]
+    pub last_ok: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "specta", specta(optional))]
+    pub note: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "specta", specta(optional))]
+    pub email: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "specta", specta(optional))]
+    pub gpt_name: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+pub struct HistoryQueryInput {
+    pub account_id: String,
+    #[serde(default)]
+    #[cfg_attr(feature = "specta", specta(optional))]
+    pub limit: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+pub struct IcloudConfigDto {
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "specta", specta(optional))]
+    pub mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "specta", specta(optional))]
+    pub batch_size: Option<u32>,
+    pub interval_minutes: u32,
+    pub label: String,
+    pub note: String,
+    pub network_mode: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+pub struct IcloudEmailDto {
+    pub id: String,
+    pub email: String,
+    pub label: String,
+    pub cloud_note: String,
+    pub local_note: String,
+    pub usage: String,
+    pub remote_state: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+pub struct IcloudHistoryEntryDto {
+    pub at: String,
+    pub action: String,
+    pub outcome: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+pub struct IcloudStateDto {
+    pub config: IcloudConfigDto,
+    pub status: String,
+    pub busy: bool,
+    pub browser_open: bool,
+    pub bound: bool,
+    pub next_run_at: Option<String>,
+    pub cooldown_until: Option<String>,
+    pub last_sync_at: Option<String>,
+    pub last_message: String,
+    pub pending_email: Option<String>,
+    pub emails: Vec<IcloudEmailDto>,
+    pub history: Vec<IcloudHistoryEntryDto>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+pub struct IcloudDeleteInput {
+    pub emails: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+pub struct IcloudLocalUpdateInput {
+    pub ids: Vec<String>,
+    #[serde(default)]
+    #[cfg_attr(feature = "specta", specta(optional))]
+    pub usage: Option<String>,
+    #[serde(default)]
+    #[cfg_attr(feature = "specta", specta(optional))]
+    pub local_note: Option<String>,
 }

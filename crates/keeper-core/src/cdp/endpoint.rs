@@ -17,7 +17,7 @@ use crate::process::ManagedProcess;
 
 pub const DEVTOOLS_ENDPOINT_TIMEOUT: Duration = Duration::from_secs(30);
 pub const DEVTOOLS_LISTENER_FALLBACK_AFTER: Duration = Duration::from_secs(3);
-pub const INTERACTIVE_CDP_TIMEOUT: Duration = Duration::from_secs(15);
+pub const INTERACTIVE_CDP_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// 预留一个本机 `127.0.0.1` 临时空闲端口，供交互式 Chrome `--remote-debugging-port=<port>` 使用。
 pub fn reserve_local_debug_port() -> Result<u16, CoreError> {

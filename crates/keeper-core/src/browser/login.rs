@@ -1181,10 +1181,12 @@ mod tests {
             .await
             .unwrap();
 
-        // 等待进入 waiting 状态
-        let wait_deadline = Instant::now() + Duration::from_secs(20);
+        // 等待进入 waiting 状态（冷启动真实有头 Chrome 在较慢环境/macOS CI 下可能需要超过 15s）
+        let wait_deadline = Instant::now() + Duration::from_secs(45);
         while Instant::now() < wait_deadline {
-            if started.updates.borrow().status == "waiting" {
+            let status = started.updates.borrow().status.clone();
+            if status == "waiting" || matches!(status.as_str(), "failed" | "cancelled" | "timeout")
+            {
                 break;
             }
             let remaining = wait_deadline.saturating_duration_since(Instant::now());
@@ -1196,7 +1198,11 @@ mod tests {
                 break;
             }
         }
-        assert_eq!(started.updates.borrow().status, "waiting");
+        let snap = started.updates.borrow().clone();
+        assert_eq!(
+            snap.status, "waiting",
+            "预期进入 waiting，实际状态={snap:?}"
+        );
 
         // 打开第二个标签页，再仅关闭原登录主标签（浏览器级 WS 仍保持连通）
         let client = {

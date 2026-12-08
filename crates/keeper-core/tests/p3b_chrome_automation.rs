@@ -2577,7 +2577,7 @@ sendBtn.onclick = async () => {{
             )
             .await
             .unwrap();
-        let login_deadline = Instant::now() + Duration::from_secs(20);
+        let login_deadline = Instant::now() + Duration::from_secs(45);
         while Instant::now() < login_deadline {
             let cur = started.updates.borrow().status.clone();
             if matches!(cur.as_str(), "success" | "failed" | "timeout") {

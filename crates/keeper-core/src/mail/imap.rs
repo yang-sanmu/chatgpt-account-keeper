@@ -1014,6 +1014,18 @@ mod tests {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::net::TcpListener;
 
+    fn decrement_if_nonzero(counter: &AtomicUsize) -> bool {
+        let mut current = counter.load(Ordering::SeqCst);
+        while current > 0 {
+            match counter.compare_exchange(current, current - 1, Ordering::SeqCst, Ordering::SeqCst)
+            {
+                Ok(_) => return true,
+                Err(next) => current = next,
+            }
+        }
+        false
+    }
+
     struct MockMsg {
         uid: u32,
         folder: &'static str,
@@ -1076,11 +1088,7 @@ mod tests {
                         } else if upper.starts_with("EXAMINE ") {
                             current_folder = rest[8..].trim().trim_matches('"').to_string();
                             if current_folder.eq_ignore_ascii_case("Junk")
-                                && fail_junk_examine
-                                    .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| {
-                                        v.checked_sub(1)
-                                    })
-                                    .is_ok()
+                                && decrement_if_nonzero(&fail_junk_examine)
                             {
                                 break;
                             }
@@ -1111,12 +1119,7 @@ mod tests {
                                 .write_all(format!("{tag} OK SEARCH completed\r\n").as_bytes())
                                 .await;
                         } else if upper.starts_with("UID FETCH ") {
-                            if fail_first_fetch
-                                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| {
-                                    v.checked_sub(1)
-                                })
-                                .is_ok()
-                            {
+                            if decrement_if_nonzero(&fail_first_fetch) {
                                 // 模拟瞬态连接断开，校验协调器重连且不丢 UID
                                 break;
                             }

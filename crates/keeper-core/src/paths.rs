@@ -106,6 +106,7 @@ fn environment_directory(key: &str) -> Option<PathBuf> {
 pub fn platform_roots(
     development: bool,
 ) -> Result<(PathBuf, PathBuf, PathBuf, PathBuf), PathError> {
+    #[cfg(any(windows, target_os = "macos"))]
     let directory_name = if development {
         "GptAccountKeeper-dev"
     } else {

@@ -37,6 +37,7 @@ use crate::dto::{
 use crate::error::{codes, CoreError};
 use crate::events::CoreEvent;
 use crate::mail::PromoCheckOutcome;
+use crate::runtime::queue::{QueueExecutionContext, QueueStage};
 use crate::storage::repository::{now_iso, KeeperRepository};
 use crate::storage::sealing::SealingBox;
 
@@ -1266,11 +1267,53 @@ pub struct RunAccountContext<'a> {
     pub resource_root: &'a Path,
 }
 
+pub struct RunAccountOptions<'a> {
+    pub already_locked: bool,
+    pub purpose: &'static str,
+    pub effective_source: String,
+    pub history_source: &'static str,
+    pub check_promo_override: Option<bool>,
+    pub headless_override: Option<bool>,
+    pub queue_ctx: Option<&'a QueueExecutionContext>,
+}
+
+impl Default for RunAccountOptions<'_> {
+    fn default() -> Self {
+        Self {
+            already_locked: false,
+            purpose: "manual-run",
+            effective_source: "manual".into(),
+            history_source: "manual",
+            check_promo_override: None,
+            headless_override: None,
+            queue_ctx: None,
+        }
+    }
+}
+
 /// 完整单账号立即运行一次自动对话（`accounts.runNow`）。
 pub async fn run_account_once(
     ctx: &RunAccountContext<'_>,
     account_id: &str,
     operation_id: Option<String>,
+    cancel: &CancellationToken,
+) -> Result<Value, CoreError> {
+    run_account_once_with_options(
+        ctx,
+        account_id,
+        operation_id,
+        RunAccountOptions::default(),
+        cancel,
+    )
+    .await
+}
+
+/// 支持统一后台队列调用（外部已持有账号锁、按阶段更新 Operation、同步 BrowserRun 归属）的自动对话入口。
+pub async fn run_account_once_with_options(
+    ctx: &RunAccountContext<'_>,
+    account_id: &str,
+    operation_id: Option<String>,
+    options: RunAccountOptions<'_>,
     cancel: &CancellationToken,
 ) -> Result<Value, CoreError> {
     let (account, settings, conversations) = {
@@ -1286,7 +1329,11 @@ pub async fn run_account_once(
         (account, settings, conversations)
     };
 
-    let _lock_guard = ctx.locks.try_acquire(account_id)?;
+    let _lock_guard = if options.already_locked {
+        None
+    } else {
+        Some(ctx.locks.try_acquire(account_id)?)
+    };
 
     let Some((set_name, set_dto, next_rot)) = select_set_for_account(&account, &conversations)
     else {
@@ -1299,15 +1346,35 @@ pub async fn run_account_once(
         set_dto.min_rounds.max(1) as u64,
         set_dto.max_rounds.max(set_dto.min_rounds.max(1)) as u64,
     ) as u32;
+    let check_promo = options
+        .check_promo_override
+        .unwrap_or(settings.promo_check_enabled);
+    let headless = options.headless_override.unwrap_or(settings.headless);
+
+    let pre_acquired_slot = if let Some(qctx) = options.queue_ctx {
+        qctx.set_stage(QueueStage::WaitingChrome, Some("等待 Chrome 槽".into()));
+        let slot = qctx
+            .slots
+            .acquire_chrome_slot(false, cancel, Some(account_id.to_string()))
+            .await?;
+        if cancel.is_cancelled() {
+            return Err(CoreError::new(codes::CANCELLED, "自动对话已取消", false));
+        }
+        qctx.revalidate()?;
+        qctx.set_stage(QueueStage::Launching, Some("正在启动 Chrome".into()));
+        Some(slot)
+    } else {
+        None
+    };
 
     let (_, spec) = ctx
         .launcher
         .prepare_account_spec(
             AccountLaunchRequest {
                 account_id,
-                headless: settings.headless,
-                purpose: "manual-run",
-                effective_source: Some("manual".into()),
+                headless,
+                purpose: options.purpose,
+                effective_source: Some(options.effective_source.clone()),
                 operation_id,
                 override_proxy_url: None,
                 proxy_bypass: Vec::new(),
@@ -1316,10 +1383,19 @@ pub async fn run_account_once(
         )
         .await?;
 
-    let handle = ctx.launcher.launch_automation(spec, cancel).await?;
+    let handle = ctx
+        .launcher
+        .launch_automation_with_slot(spec, pre_acquired_slot, cancel)
+        .await
+        .map_err(|(err, _)| err)?;
+    let run_id = handle.run_id.clone();
+    if let Some(qctx) = options.queue_ctx {
+        qctx.attach_browser_run(&run_id);
+        qctx.set_stage(QueueStage::Running, Some("正在执行".into()));
+    }
     let selectors = SelectorsConfig::load(ctx.data_dir, ctx.resource_root);
 
-    let (health, promo_eval, run_result) = async {
+    let (health, promo_eval, mut run_result) = async {
         if let Err(err) = handle
             .client
             .navigate_and_wait(
@@ -1387,7 +1463,7 @@ pub async fn run_account_once(
         }
 
         // 优惠探测继续限定于已确认登录态（SESSION_OK）
-        let promo_eval = if settings.promo_check_enabled && health.state == SESSION_OK {
+        let promo_eval = if check_promo && health.state == SESSION_OK {
             Some(
                 probe_promo_and_plan_on_automation(
                     &handle.client,
@@ -1417,12 +1493,25 @@ pub async fn run_account_once(
     }
     .await;
 
+    if let Some(qctx) = options.queue_ctx {
+        qctx.set_stage(QueueStage::Closing, Some("正在关闭 Chrome".into()));
+    }
     let close_reason = if cancel.is_cancelled() {
-        "manual-run-cancelled"
+        "task-cancelled"
     } else {
-        "manual-run-complete"
+        "task-complete"
     };
     handle.close(close_reason).await;
+
+    if let Some(closed_run) = ctx.launcher.runs().get(&run_id) {
+        if closed_run.state == "close_failed" && run_result.ok {
+            run_result.ok = false;
+            run_result.error = Some(format!(
+                "Chrome 未能确认回收：{}",
+                closed_run.close_error.as_deref().unwrap_or("unknown")
+            ));
+        }
+    }
 
     let finished_at = now_iso();
     let history_entry = HistoryEntryDto {
@@ -1437,6 +1526,10 @@ pub async fn run_account_once(
         need_reauth: run_result.need_reauth,
         rounds: run_result.rounds.clone(),
     };
+
+    if let Some(qctx) = options.queue_ctx {
+        qctx.mark_history_attempted();
+    }
 
     let updated_view = {
         let repo = ctx
@@ -1456,7 +1549,7 @@ pub async fn run_account_once(
                     .as_deref()
                     .or_else(|| health.as_ref().and_then(|h| h.detail.as_deref()))
                     .or(Some("对话期间会话已失效，需重新登录"));
-                let unconfirmed_promo = settings.promo_check_enabled.then(|| PromoCheckOutcome {
+                let unconfirmed_promo = check_promo.then(|| PromoCheckOutcome {
                     ok: false,
                     eligibility: None,
                     detail: Some("账号会话未确认，本次未检查优惠资格".into()),
@@ -1502,8 +1595,8 @@ pub async fn run_account_once(
                     repo.clear_access_token(account_id)?;
                 }
                 let prev = repo.get_account_status(account_id)?;
-                let unconfirmed_promo = (settings.promo_check_enabled && h.state != SESSION_OK)
-                    .then(|| PromoCheckOutcome {
+                let unconfirmed_promo =
+                    (check_promo && h.state != SESSION_OK).then(|| PromoCheckOutcome {
                         ok: false,
                         eligibility: None,
                         detail: Some("账号会话未确认，本次未检查优惠资格".into()),
@@ -1526,7 +1619,7 @@ pub async fn run_account_once(
             if let Some(ref rot) = rotation_to_commit {
                 repo.update_account_rotation(account_id, rot)?;
             }
-            repo.append_history(account_id, &history_entry, "manual")?;
+            repo.append_history(account_id, &history_entry, options.history_source)?;
             repo.get_account(account_id, ctx.sealing)
         })?
     };

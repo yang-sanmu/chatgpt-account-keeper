@@ -1,28 +1,32 @@
-//! 单进程壳层桥接：托管 `Arc<KeeperCore>`、`tauri-specta` 类型安全命令与进程内事件分发。
+//! 单进程壳层桥接：托管 `Arc<KeeperCore>`、`tauri-specta` 类型安全命令、直连托盘同步、更新安装与有序停机。
 //!
-//! 严禁在单进程模式下启动或连接旧 Node Agent，防止双进程并发写同一 SQLite 库。
+//! 全量单进程架构：零 Node 子进程、零 Named Pipe/UDS IPC 桥接、零 `agent_call` 兜底通道。
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::sync::{Arc, Mutex, RwLock, Weak};
+use std::time::{Duration, Instant};
 
 use keeper_core::browser::{is_terminal_login_status, IcloudDeleteProgress, LoginOptions};
 use keeper_core::dto::{
     AccountCredentialsInput, AccountInspectInput, AccountPatch, AccountPlanQueryInput,
     AccountPromoQueryInput, AccountRefreshStatusInput, AccountReloginInput, AccountStatusResultDto,
-    AccountTokensResultDto, AccountView, AddSubscriptionsInput, AppSettingsDto, AppSettingsPatch,
-    BrowserRunCloseResultDto, BrowserRunListResultDto, ChromeProfileImportParamsInput,
-    ChromeProfileScanParamsInput, ConversationSetDto, ConversationUpsertInput, CoreBootstrapDto,
-    CoreProxyStateDto, CreateAccountInput, CreateGroupInput, EnvironmentResetInput,
-    EnvironmentStateResultDto, EnvironmentUpdateInput, GroupDto, GroupPatch, HistoryAccountDto,
-    HistoryEntryDto, HistoryQueryInput, IcloudDeleteInput, IcloudLocalUpdateInput, IcloudStateDto,
+    AccountTokensResultDto, AccountView, ActivityBlockerDto, ActivityDto, AddSubscriptionsInput,
+    AppSettingsDto, AppSettingsPatch, BrowserRunCloseResultDto, BrowserRunListResultDto,
+    ChromeProfileImportParamsInput, ChromeProfileScanParamsInput, ConversationSetDto,
+    ConversationUpsertInput, CoreBootstrapDto, CoreProxyStateDto, CoreSchedulerStateDto,
+    CreateAccountInput, CreateGroupInput, EnvironmentResetInput, EnvironmentStateResultDto,
+    EnvironmentUpdateInput, GroupDto, GroupPatch, HistoryAccountDto, HistoryEntryDto,
+    HistoryQueryInput, IcloudDeleteInput, IcloudLocalUpdateInput, IcloudStateDto,
     ImportCustomProxyInput, JsonValue, LoginStartInput, LoginTaskDto, MailSettingsDto,
-    MailSettingsPatch, MailTestInput, OpenPageEntryDto, OperationDto, RefreshSubscriptionsInput,
-    RemoveAccountResult, RemoveGroupResult, SelectorCheckInput, SetNodeDirectOutboundInput,
-    TemporaryWindowClearDataInput, TemporaryWindowHomepagePresetAddInput,
-    TemporaryWindowHomepagePresetDto, TemporaryWindowRestoreInput, TemporaryWindowResultDto,
-    TemporaryWindowSaveInput, TemporaryWindowTrashItemDto, UpdateSubscriptionInput,
+    MailSettingsPatch, MailTestInput, OpenPageEntryDto, OperationDto, OperationListInput,
+    ProfileCleanInput, QueueSnapshotDto, RefreshSubscriptionsInput, RemoveAccountInput,
+    RemoveAccountResult, RemoveGroupResult, SchedulerActionResultDto, SelectorCheckInput,
+    SetNodeDirectOutboundInput, TemporaryWindowClearDataInput,
+    TemporaryWindowHomepagePresetAddInput, TemporaryWindowHomepagePresetDto,
+    TemporaryWindowRestoreInput, TemporaryWindowResultDto, TemporaryWindowSaveInput,
+    TemporaryWindowTrashItemDto, UpdateSubscriptionInput,
 };
 use keeper_core::error::{codes, ApiError};
 use keeper_core::mail::MailTestResultDto;
@@ -34,19 +38,52 @@ use keeper_core::network::{
 use keeper_core::paths::{
     assert_not_inside_installation, validate_data_root, write_bootstrap, AppPaths,
 };
+use keeper_core::runtime::{OperationDeclareOptions, OperationUpdate, TrackedOutcome};
 use keeper_core::storage::repository::now_iso;
 use keeper_core::KeeperCore;
 use specta_typescript::Typescript;
 use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_specta::{collect_commands, Builder};
 
-use crate::ipc::connection::ConnectionSnapshot;
 use crate::settings::{self, DesktopSettings};
-use crate::state::events;
 use crate::tray::{self, TrayHandles};
 use crate::update::InstallStage;
 
-/// 单进程桌面状态（替代旧的 IPC Connection + Node Agent Launcher）。
+/// 前端订阅的 Tauri 事件通道。
+pub mod events {
+    pub const AGENT_EVENT: &str = "keeper://agent-event";
+    pub const CONNECTION: &str = "keeper://connection";
+    pub const BOOTSTRAP: &str = "keeper://bootstrap";
+    pub const UPDATE: &str = "keeper://update";
+    pub const EXIT: &str = "keeper://exit";
+}
+
+/// 核心连接状态快照（单进程模式下表示 `KeeperCore` 就绪/受阻状态）。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectionSnapshot {
+    pub connected: bool,
+    pub status: String,
+    pub detail: String,
+    pub agent_version: Option<String>,
+    pub instance_id: Option<String>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ExitProgressPayload {
+    stage: &'static str,
+    message: String,
+    elapsed_seconds: u64,
+    can_force: bool,
+}
+
+const LIFECYCLE_IDLE: u8 = 0;
+const LIFECYCLE_UPDATING_CANCELLABLE: u8 = 1;
+const LIFECYCLE_UPDATING_COMMITTED: u8 = 2;
+const LIFECYCLE_EXITING: u8 = 3;
+
+/// 单进程桌面状态（托管 `Arc<KeeperCore>` 与托盘/更新/退出状态）。
 pub struct CoreState {
     pub paths: AppPaths,
     pub resource_root: Option<PathBuf>,
@@ -54,9 +91,10 @@ pub struct CoreState {
     pub app_version: String,
     core: RwLock<Option<Arc<KeeperCore>>>,
     startup_error: RwLock<Option<ApiError>>,
+    tray_handles: RwLock<Option<Arc<TrayHandles>>>,
     event_seq: AtomicU64,
     event_forwarder_instance: Mutex<Option<String>>,
-    exiting: AtomicBool,
+    lifecycle: AtomicU8,
 }
 
 impl CoreState {
@@ -77,13 +115,31 @@ impl CoreState {
             app_version,
             core: RwLock::new(None),
             startup_error: RwLock::new(None),
+            tray_handles: RwLock::new(None),
             event_seq: AtomicU64::new(0),
             event_forwarder_instance: Mutex::new(None),
-            exiting: AtomicBool::new(false),
+            lifecycle: AtomicU8::new(LIFECYCLE_IDLE),
         }
     }
 
-    /// 为当前 `KeeperCore` 实例启动唯一的核内事件转发协程，将 `BrowserRun`、打开网页采样与临时窗口状态推送至前端。
+    pub fn set_tray_handles(&self, handles: Arc<TrayHandles>) {
+        if let Ok(mut guard) = self.tray_handles.write() {
+            *guard = Some(handles);
+        }
+    }
+
+    fn sync_tray_scheduler(&self, app: &AppHandle, running: bool) {
+        if let Ok(guard) = self.tray_handles.read() {
+            if let Some(ref handles) = *guard {
+                let _ = tray::apply_scheduler_state(app, handles, running);
+            }
+        }
+    }
+
+    /// 为当前 `KeeperCore` 实例启动唯一的核内事件转发协程，同时由 Rust 直接同步托盘调度菜单状态。
+    ///
+    /// 注意：协程只持 `Weak<KeeperCore>`，绝不在 `rx.recv().await` 上持强引用，
+    /// 确保停机与自更新释放 `self.core` 后立即 Drop `KeeperCore` 与 SQLite 文件句柄。
     pub fn ensure_event_forwarder(self: &Arc<Self>, app: &AppHandle, core: &Arc<KeeperCore>) {
         let instance_id = core.instance_id().to_string();
         if let Ok(mut guard) = self.event_forwarder_instance.lock() {
@@ -95,12 +151,27 @@ impl CoreState {
         let mut rx = core.subscribe_events();
         let app = app.clone();
         let state = Arc::clone(self);
-        let core_ref = Arc::clone(core);
+        let weak_core: Weak<KeeperCore> = Arc::downgrade(core);
         tauri::async_runtime::spawn(async move {
-            core_ref.start_background_services();
+            if let Some(core_ref) = weak_core.upgrade() {
+                core_ref.start_background_services();
+                state.sync_tray_scheduler(&app, core_ref.scheduler_state().running);
+            } else {
+                return;
+            }
             loop {
                 match rx.recv().await {
                     Ok(evt) => {
+                        let Some(core_ref) = weak_core.upgrade() else {
+                            break;
+                        };
+                        if evt.name == "scheduler.changed" {
+                            if let Some(running) =
+                                evt.payload.get("running").and_then(|v| v.as_bool())
+                            {
+                                state.sync_tray_scheduler(&app, running);
+                            }
+                        }
                         let run_account_id = (evt.name == "browserRun.changed")
                             .then(|| evt.payload.get("accountId").and_then(|v| v.as_str()))
                             .flatten();
@@ -170,10 +241,6 @@ impl CoreState {
     }
 
     /// 经明确二次确认后重置主密钥并清空数据库 4 类密文列，随后重新打开 `KeeperCore`。
-    ///
-    /// 安全复核（R5）：
-    /// 1. 仅在核心尚未打开且当前阻断属于可重置密钥异常（`KEY_MISSING` / `KEY_CORRUPTED` / `KEY_UNREADABLE`）时允许执行；
-    /// 2. 重置前复查磁盘 `ipc.key`：若已恢复为合法 32 字节密钥（例如用户已从备份放回或另一窗口完成恢复），直接走正常打开流程，绝不覆盖合法密钥或清空凭据。
     pub fn reset_key_and_open(&self) -> Result<Arc<KeeperCore>, ApiError> {
         let mut core_guard = self
             .core
@@ -256,6 +323,7 @@ impl CoreState {
     pub fn emit_bootstrap(&self, app: &AppHandle) -> Result<CoreBootstrapDto, ApiError> {
         let core = self.require_core()?;
         let snapshot = core.bootstrap().map_err(ApiError::from)?;
+        self.sync_tray_scheduler(app, snapshot.scheduler.running);
         let _ = app.emit(events::BOOTSTRAP, &snapshot);
         Ok(snapshot)
     }
@@ -279,8 +347,57 @@ impl CoreState {
     }
 
     pub async fn shutdown_async(&self) {
-        if let Some(core) = self.core.write().ok().and_then(|mut guard| guard.take()) {
-            let _ = core.shutdown_async().await;
+        if let Some(core) = self.current_core() {
+            let _ = core.drain_and_shutdown(false, "user-exit-all").await;
+            if let Ok(mut guard) = self.core.write() {
+                if guard
+                    .as_ref()
+                    .is_some_and(|current| Arc::ptr_eq(current, &core))
+                {
+                    guard.take();
+                }
+            }
+        }
+    }
+
+    pub async fn shutdown_for_update(&self) -> Result<(), ApiError> {
+        if let Some(core) = self.current_core() {
+            let drain_res = core
+                .drain_and_shutdown(true, "desktop-update")
+                .await
+                .map_err(ApiError::from);
+            if let Ok(mut guard) = self.core.write() {
+                if guard
+                    .as_ref()
+                    .is_some_and(|current| Arc::ptr_eq(current, &core))
+                {
+                    guard.take();
+                }
+            }
+            drain_res?;
+        }
+        Ok(())
+    }
+
+    /// 更新排空或安装失败后重新打开单进程核心并恢复前台连接/快照，避免界面停留在无核心卡死态。
+    pub fn reopen_core_after_failed_update(self: &Arc<Self>, app: &AppHandle) {
+        match self.try_open_core() {
+            Ok(core) => {
+                self.ensure_event_forwarder(app, &core);
+                let conn = self.connected_snapshot(&core);
+                self.emit_connection(app, &conn);
+                let _ = self.emit_bootstrap(app);
+            }
+            Err(error) => {
+                let snapshot = ConnectionSnapshot {
+                    connected: false,
+                    status: "更新失败后核心恢复受阻".into(),
+                    detail: error.message,
+                    agent_version: None,
+                    instance_id: None,
+                };
+                self.emit_connection(app, &snapshot);
+            }
         }
     }
 
@@ -302,6 +419,7 @@ pub struct StartupInfo {
     pub ipc_key_file: String,
     pub endpoint: String,
     pub is_development: bool,
+    pub data_directory_from_env: bool,
     pub initialized: bool,
     pub bootstrap_warning: Option<String>,
     pub core_error: Option<ApiError>,
@@ -344,7 +462,7 @@ impl UpdateStatus {
 }
 
 // -----------------------------------------------------------------------------
-// P1 强类型单进程业务命令（经 tauri-specta 导出 TS 绑定）
+// 账号 / 分组 / 设置命令
 // -----------------------------------------------------------------------------
 
 #[tauri::command]
@@ -363,12 +481,13 @@ pub fn core_list_accounts(state: State<'_, Arc<CoreState>>) -> Result<Vec<Accoun
 
 #[tauri::command]
 #[specta::specta]
-pub fn core_create_account(
+pub async fn core_create_account(
     app: AppHandle,
     state: State<'_, Arc<CoreState>>,
     input: CreateAccountInput,
 ) -> Result<AccountView, ApiError> {
     let core = state.require_core()?;
+    state.ensure_event_forwarder(&app, &core);
     let created = core.create_account(&input).map_err(ApiError::from)?;
     state.emit_event(&app, &core, "account.changed", &created);
     Ok(created)
@@ -376,13 +495,14 @@ pub fn core_create_account(
 
 #[tauri::command]
 #[specta::specta]
-pub fn core_update_account(
+pub async fn core_update_account(
     app: AppHandle,
     state: State<'_, Arc<CoreState>>,
     id: String,
     patch: AccountPatch,
 ) -> Result<AccountView, ApiError> {
     let core = state.require_core()?;
+    state.ensure_event_forwarder(&app, &core);
     let updated = core.update_account(&id, &patch).map_err(ApiError::from)?;
     state.emit_event(&app, &core, "account.changed", &updated);
     Ok(updated)
@@ -390,18 +510,27 @@ pub fn core_update_account(
 
 #[tauri::command]
 #[specta::specta]
-pub fn core_remove_account(
+pub async fn core_remove_account(
     app: AppHandle,
     state: State<'_, Arc<CoreState>>,
-    id: String,
+    input: RemoveAccountInput,
 ) -> Result<RemoveAccountResult, ApiError> {
     let core = state.require_core()?;
-    let result = core.remove_account(&id).map_err(ApiError::from)?;
+    state.ensure_event_forwarder(&app, &core);
+    let id = input.id.clone();
+    let action = input.profile_action.unwrap_or_else(|| "detach".into());
+    let core_bg = Arc::clone(&core);
+    let id_bg = id.clone();
+    let result =
+        tokio::task::spawn_blocking(move || core_bg.remove_account_with_action(&id_bg, &action))
+            .await
+            .map_err(|e| ApiError::internal(format!("删除账号任务异常：{e}")))?
+            .map_err(ApiError::from)?;
     state.emit_event(
         &app,
         &core,
         "account.removed",
-        serde_json::json!({ "id": id, "profile": null }),
+        serde_json::json!({ "id": id, "profile": result.profile }),
     );
     Ok(result)
 }
@@ -421,6 +550,7 @@ pub fn core_create_group(
     input: CreateGroupInput,
 ) -> Result<GroupDto, ApiError> {
     let core = state.require_core()?;
+    state.ensure_event_forwarder(&app, &core);
     let created = core.create_group(&input).map_err(ApiError::from)?;
     state.emit_event(&app, &core, "group.changed", &created);
     if created.proxy_id.is_some() {
@@ -443,6 +573,7 @@ pub fn core_update_group(
     patch: GroupPatch,
 ) -> Result<GroupDto, ApiError> {
     let core = state.require_core()?;
+    state.ensure_event_forwarder(&app, &core);
     let outcome = core.update_group(&id, &patch).map_err(ApiError::from)?;
     state.emit_event(&app, &core, "group.changed", &outcome.group);
     for account in &outcome.affected_accounts {
@@ -472,6 +603,7 @@ pub fn core_remove_group(
     id: String,
 ) -> Result<RemoveGroupResult, ApiError> {
     let core = state.require_core()?;
+    state.ensure_event_forwarder(&app, &core);
     let outcome = core.remove_group(&id).map_err(ApiError::from)?;
     state.emit_event(
         &app,
@@ -495,12 +627,13 @@ pub fn core_get_settings(state: State<'_, Arc<CoreState>>) -> Result<AppSettings
 
 #[tauri::command]
 #[specta::specta]
-pub fn core_update_settings(
+pub async fn core_update_settings(
     app: AppHandle,
     state: State<'_, Arc<CoreState>>,
     patch: AppSettingsPatch,
 ) -> Result<AppSettingsDto, ApiError> {
     let core = state.require_core()?;
+    state.ensure_event_forwarder(&app, &core);
     let updated = core.update_settings(&patch).map_err(ApiError::from)?;
     state.emit_event(&app, &core, "settings.changed", &updated);
     Ok(updated)
@@ -526,7 +659,7 @@ pub fn core_reset_key_and_secrets(
 }
 
 // -----------------------------------------------------------------------------
-// P2 强类型单进程业务命令（网络 / 代理与订阅 / 接码邮箱 / 账号凭据与套餐查询）
+// 网络 / 代理与订阅 / 接码邮箱 / 账号凭据与套餐查询
 // -----------------------------------------------------------------------------
 
 fn to_json_value<T: serde::Serialize>(val: &T) -> Option<JsonValue> {
@@ -566,8 +699,8 @@ fn spawn_proxy_reconcile(
 
 async fn run_proxy_operation<T, F, Fut>(
     app: &AppHandle,
-    state: &CoreState,
-    core: &KeeperCore,
+    state: &Arc<CoreState>,
+    core: &Arc<KeeperCore>,
     kind: &str,
     resource_id: Option<String>,
     work: F,
@@ -577,52 +710,64 @@ where
     F: FnOnce() -> Fut,
     Fut: std::future::Future<Output = Result<T, keeper_core::error::CoreError>>,
 {
-    let started_at = now_iso();
-    let mut op = OperationDto {
-        id: uuid::Uuid::new_v4().to_string(),
-        kind: kind.into(),
-        resource_id,
-        state: "running".into(),
-        stage: Some("running".into()),
-        message: None,
-        progress: Some(0.0),
-        blocks_update: false,
-        started_at: started_at.clone(),
-        updated_at: started_at,
-        finished_at: None,
-        result: None,
-        error: None,
-    };
-    let _ = core.save_operation(&op);
-    state.emit_event(app, core, "operation.changed", &op);
+    core.ensure_not_draining().map_err(ApiError::from)?;
+    state.ensure_event_forwarder(app, core);
+    let op = core.operations().declare(
+        kind,
+        OperationDeclareOptions {
+            resource_id: resource_id.clone(),
+            stage: Some("running".into()),
+            progress: Some(0.0),
+            blocks_update: false,
+            ..Default::default()
+        },
+    );
+    let _ = core.operations().update(
+        &op.id,
+        OperationUpdate {
+            state: Some("running".into()),
+            ..Default::default()
+        },
+    );
 
-    match work().await {
-        Ok(value) => {
-            let finished = now_iso();
-            op.state = "succeeded".into();
-            op.stage = None;
-            op.progress = Some(1.0);
-            op.updated_at = finished.clone();
-            op.finished_at = Some(finished);
-            op.result = to_json_value(&value);
-        }
+    let final_op = match work().await {
+        Ok(value) => core
+            .operations()
+            .update(
+                &op.id,
+                OperationUpdate {
+                    state: Some("succeeded".into()),
+                    stage: Some(None),
+                    progress: Some(Some(1.0)),
+                    result: Some(to_json_value(&value)),
+                    blocks_update: Some(false),
+                    ..Default::default()
+                },
+            )
+            .unwrap_or(op),
         Err(err) => {
             let api_err = ApiError::from(err);
-            let finished = now_iso();
-            op.state = "failed".into();
-            op.stage = None;
-            op.message = Some(api_err.message.clone());
-            op.updated_at = finished.clone();
-            op.finished_at = Some(finished);
-            op.error = Some(api_err);
+            core.operations()
+                .update(
+                    &op.id,
+                    OperationUpdate {
+                        state: Some("failed".into()),
+                        stage: Some(None),
+                        message: Some(Some(api_err.message.clone())),
+                        error: Some(Some(api_err)),
+                        blocks_update: Some(false),
+                        ..Default::default()
+                    },
+                )
+                .unwrap_or(op)
         }
-    }
-    let _ = core.save_operation(&op);
-    state.emit_event(app, core, "operation.changed", &op);
+    };
+
     if let Ok(proxy_state) = core.proxies().get_state() {
         state.emit_event(app, core, "proxyState.changed", &proxy_state);
     }
-    if op.state == "succeeded" {
+    if final_op.state == "succeeded" {
+        core.queue().bump_config_epoch();
         match kind {
             "proxy-import"
             | "proxy-subscription-edit"
@@ -637,14 +782,14 @@ where
             | "proxy-node-rename"
             | "proxy-custom-remove"
             | "proxy-node-toggle" => {
-                emit_proxy_reference_accounts(app, state, core, op.resource_id.as_deref());
+                emit_proxy_reference_accounts(app, state, core, final_op.resource_id.as_deref());
                 core.temporary_windows().emit_changed();
                 core.temporary_windows().emit_trash_changed();
             }
             _ => {}
         }
     }
-    Ok(op)
+    Ok(final_op)
 }
 
 fn emit_proxy_reference_accounts(
@@ -707,11 +852,13 @@ pub async fn core_network_update_config(
     config: NetworkConfig,
 ) -> Result<NetworkConfigResultDto, ApiError> {
     let core = state.require_core()?;
+    core.ensure_not_draining().map_err(ApiError::from)?;
     let updated = core
         .proxies()
         .set_network_config(config)
         .await
         .map_err(ApiError::from)?;
+    core.queue().bump_config_epoch();
     if let Ok(proxy_state) = core.proxies().get_state() {
         state.emit_event(&app, &core, "proxyState.changed", &proxy_state);
     }
@@ -1063,100 +1210,54 @@ pub async fn core_proxies_test_all(
     input: TestAllNodesInput,
 ) -> Result<OperationDto, ApiError> {
     let core = state.require_core()?;
-    let started_at = now_iso();
-    let initial = OperationDto {
-        id: uuid::Uuid::new_v4().to_string(),
-        kind: "proxy-test-all".into(),
-        resource_id: None,
-        state: "running".into(),
-        stage: Some("testing".into()),
-        message: Some("正在测速".into()),
-        progress: Some(0.0),
-        blocks_update: false,
-        started_at: started_at.clone(),
-        updated_at: started_at,
-        finished_at: None,
-        result: None,
-        error: None,
-    };
-    let _ = core.save_operation(&initial);
-    state.emit_event(&app, &core, "operation.changed", &initial);
+    core.ensure_not_draining().map_err(ApiError::from)?;
+    state.ensure_event_forwarder(&app, &core);
 
     let bg_state = Arc::clone(&state);
     let bg_core = Arc::clone(&core);
-    let mut bg_op = initial.clone();
-    tokio::spawn(async move {
-        let app_for_progress = app.clone();
-        let state_for_progress = Arc::clone(&bg_state);
-        let core_for_progress = Arc::clone(&bg_core);
-        let op_id = bg_op.id.clone();
-        let started = bg_op.started_at.clone();
-
-        let res = bg_core
-            .proxies()
-            .test_all_nodes(input, |progress| {
-                state_for_progress.emit_event(
-                    &app_for_progress,
-                    &core_for_progress,
-                    "proxyNode.tested",
-                    &progress.result,
-                );
-                let tick = OperationDto {
-                    id: op_id.clone(),
-                    kind: "proxy-test-all".into(),
-                    resource_id: None,
-                    state: "running".into(),
-                    stage: Some("testing".into()),
-                    message: Some(format!(
-                        "已测试 {}/{}：{}",
-                        progress.done, progress.total, progress.node_name
-                    )),
-                    progress: Some(f64::from(progress.done) / f64::from(progress.total.max(1))),
-                    blocks_update: false,
-                    started_at: started.clone(),
-                    updated_at: now_iso(),
-                    finished_at: None,
-                    result: None,
-                    error: None,
-                };
-                state_for_progress.emit_event(
-                    &app_for_progress,
-                    &core_for_progress,
-                    "operation.changed",
-                    &tick,
-                );
-            })
-            .await;
-
-        let finished = now_iso();
-        match res {
-            Ok(summary) => {
-                bg_op.state = "succeeded".into();
-                bg_op.stage = None;
-                bg_op.progress = Some(1.0);
-                bg_op.message = Some(format!("已完成 {} 个节点测速", summary.total));
-                bg_op.updated_at = finished.clone();
-                bg_op.finished_at = Some(finished);
-                bg_op.result = to_json_value(&summary);
+    let op = core.operations().spawn_tracked(
+        "proxy-test-all",
+        OperationDeclareOptions {
+            stage: Some("testing".into()),
+            message: Some("正在测速".into()),
+            progress: Some(0.0),
+            blocks_update: false,
+            ..Default::default()
+        },
+        move |handle| async move {
+            let app_for_progress = app.clone();
+            let state_for_progress = Arc::clone(&bg_state);
+            let core_for_progress = Arc::clone(&bg_core);
+            let h_prog = handle.clone();
+            let summary = bg_core
+                .proxies()
+                .test_all_nodes(input, move |progress| {
+                    state_for_progress.emit_event(
+                        &app_for_progress,
+                        &core_for_progress,
+                        "proxyNode.tested",
+                        &progress.result,
+                    );
+                    h_prog.set_progress(
+                        Some("testing".into()),
+                        Some(format!(
+                            "已测试 {}/{}：{}",
+                            progress.done, progress.total, progress.node_name
+                        )),
+                        Some(f64::from(progress.done) / f64::from(progress.total.max(1))),
+                    );
+                })
+                .await?;
+            if let Ok(proxy_state) = bg_core.proxies().get_state() {
+                bg_state.emit_event(&app, &bg_core, "proxyState.changed", &proxy_state);
             }
-            Err(err) => {
-                let api_err = ApiError::from(err);
-                bg_op.state = "failed".into();
-                bg_op.stage = None;
-                bg_op.message = Some(api_err.message.clone());
-                bg_op.updated_at = finished.clone();
-                bg_op.finished_at = Some(finished);
-                bg_op.error = Some(api_err);
-            }
-        }
-        let _ = bg_core.save_operation(&bg_op);
-        bg_state.emit_event(&app, &bg_core, "operation.changed", &bg_op);
-        if let Ok(proxy_state) = bg_core.proxies().get_state() {
-            bg_state.emit_event(&app, &bg_core, "proxyState.changed", &proxy_state);
-        }
-    });
-
-    Ok(initial)
+            Ok(TrackedOutcome::succeeded_with_message(
+                to_json_value(&summary),
+                format!("已完成 {} 个节点测速", summary.total),
+            ))
+        },
+    );
+    Ok(op)
 }
 
 #[tauri::command]
@@ -1224,6 +1325,7 @@ async fn start_account_query_operation(
     single: bool,
 ) -> Result<OperationDto, ApiError> {
     let core = state.require_core()?;
+    state.ensure_event_forwarder(&app, &core);
     let (unique_ids, cancel) = core
         .begin_account_query(&ids, &proxy_id, promo_only, single)
         .map_err(ApiError::from)?;
@@ -1237,24 +1339,6 @@ async fn start_account_query_operation(
         "account-plan-check"
     };
     let resource_id = (unique_ids.len() == 1).then(|| unique_ids[0].clone());
-    let started_at = now_iso();
-    let initial = OperationDto {
-        id: uuid::Uuid::new_v4().to_string(),
-        kind: kind.into(),
-        resource_id: resource_id.clone(),
-        state: "running".into(),
-        stage: Some("queued".into()),
-        message: Some(format!("等待查询 {} 个账号的{subject}", unique_ids.len())),
-        progress: Some(0.0),
-        blocks_update: true,
-        started_at: started_at.clone(),
-        updated_at: started_at,
-        finished_at: None,
-        result: None,
-        error: None,
-    };
-    let _ = core.save_operation(&initial);
-    state.emit_event(&app, &core, "operation.changed", &initial);
 
     struct QuerySlotGuard(Arc<KeeperCore>);
     impl Drop for QuerySlotGuard {
@@ -1265,101 +1349,71 @@ async fn start_account_query_operation(
 
     let bg_state = Arc::clone(&state);
     let bg_core = Arc::clone(&core);
-    let mut bg_op = initial.clone();
-    tokio::spawn(async move {
-        let _query_slot = QuerySlotGuard(Arc::clone(&bg_core));
-        let app_prog = app.clone();
-        let state_prog = Arc::clone(&bg_state);
-        let core_prog = Arc::clone(&bg_core);
-        let op_id = bg_op.id.clone();
-        let op_kind = bg_op.kind.clone();
-        let op_res_id = resource_id.clone();
-        let op_started = bg_op.started_at.clone();
+    let op = core.operations().spawn_tracked(
+        kind,
+        OperationDeclareOptions {
+            resource_id,
+            stage: Some("queued".into()),
+            message: Some(format!("等待查询 {} 个账号的{subject}", unique_ids.len())),
+            progress: Some(0.0),
+            blocks_update: true,
+            ..Default::default()
+        },
+        move |handle| async move {
+            let _query_slot = QuerySlotGuard(Arc::clone(&bg_core));
+            let app_status = app.clone();
+            let state_status = Arc::clone(&bg_state);
+            let core_status = Arc::clone(&bg_core);
+            let h_prog = handle.clone();
 
-        let app_status = app.clone();
-        let state_status = Arc::clone(&bg_state);
-        let core_status = Arc::clone(&bg_core);
+            let res = bg_core
+                .execute_account_query(
+                    &unique_ids,
+                    &proxy_id,
+                    promo_only,
+                    cancel.clone(),
+                    move |done, total, succeeded, failed| {
+                        h_prog.set_progress(
+                            Some("checking".into()),
+                            Some(format!(
+                                "已查询 {done}/{total} 个账号，成功 {succeeded} 个，失败 {failed} 个"
+                            )),
+                            Some(f64::from(done) / f64::from(total.max(1))),
+                        );
+                    },
+                    move |patch| {
+                        state_status.emit_event(
+                            &app_status,
+                            &core_status,
+                            "accountStatus.changed",
+                            &patch,
+                        );
+                    },
+                )
+                .await;
 
-        let res = bg_core
-            .execute_account_query(
-                &unique_ids,
-                &proxy_id,
-                promo_only,
-                cancel.clone(),
-                move |done, total, succeeded, failed| {
-                    let tick = OperationDto {
-                        id: op_id.clone(),
-                        kind: op_kind.clone(),
-                        resource_id: op_res_id.clone(),
-                        state: "running".into(),
-                        stage: Some("checking".into()),
-                        message: Some(format!(
-                            "已查询 {done}/{total} 个账号，成功 {succeeded} 个，失败 {failed} 个"
-                        )),
-                        progress: Some(f64::from(done) / f64::from(total.max(1))),
-                        blocks_update: true,
-                        started_at: op_started.clone(),
-                        updated_at: now_iso(),
-                        finished_at: None,
-                        result: None,
-                        error: None,
-                    };
-                    state_prog.emit_event(&app_prog, &core_prog, "operation.changed", &tick);
-                },
-                move |patch| {
-                    state_status.emit_event(
-                        &app_status,
-                        &core_status,
-                        "accountStatus.changed",
-                        &patch,
-                    );
-                },
-            )
-            .await;
-
-        drop(_query_slot);
-        let finished = now_iso();
-        match res {
-            Ok(summary) => {
-                bg_op.state = "succeeded".into();
-                bg_op.stage = None;
-                bg_op.progress = Some(1.0);
-                bg_op.blocks_update = false;
-                bg_op.message = Some(format!(
-                    "已查询 {}/{} 个账号，成功 {} 个，失败 {} 个",
-                    summary.total,
-                    summary.total,
-                    summary.succeeded,
-                    summary.failures.len()
-                ));
-                bg_op.updated_at = finished.clone();
-                bg_op.finished_at = Some(finished);
-                bg_op.result = to_json_value(&summary);
+            match res {
+                Ok(summary) => Ok(TrackedOutcome::succeeded_with_message(
+                    to_json_value(&summary),
+                    format!(
+                        "已查询 {}/{} 个账号，成功 {} 个，失败 {} 个",
+                        summary.total,
+                        summary.total,
+                        summary.succeeded,
+                        summary.failures.len()
+                    ),
+                )),
+                Err(err) if cancel.is_cancelled() => Err(keeper_core::error::CoreError::new(
+                    codes::CANCELLED,
+                    err.message,
+                    false,
+                )),
+                Err(err) => Err(err),
             }
-            Err(err) if cancel.is_cancelled() => {
-                bg_op.state = "cancelled".into();
-                bg_op.stage = None;
-                bg_op.blocks_update = false;
-                bg_op.message = Some(err.message);
-                bg_op.updated_at = finished.clone();
-                bg_op.finished_at = Some(finished);
-            }
-            Err(err) => {
-                let api_err = ApiError::from(err);
-                bg_op.state = "failed".into();
-                bg_op.stage = None;
-                bg_op.blocks_update = false;
-                bg_op.message = Some(api_err.message.clone());
-                bg_op.updated_at = finished.clone();
-                bg_op.finished_at = Some(finished);
-                bg_op.error = Some(api_err);
-            }
-        }
-        let _ = bg_core.save_operation(&bg_op);
-        bg_state.emit_event(&app, &bg_core, "operation.changed", &bg_op);
-    });
+        },
+    );
 
-    Ok(initial)
+    Ok(op)
 }
 
 #[tauri::command]
@@ -1399,14 +1453,14 @@ pub async fn core_accounts_check_promos(
 }
 
 // -----------------------------------------------------------------------------
-// P3a BrowserRun / 打开网页 / 状态与优惠巡检 / 浏览器环境 / 临时窗口与 Profile 导入
+// BrowserRun / 打开网页 / 状态与优惠巡检 / 浏览器环境 / 临时窗口与 Profile 导入
 // -----------------------------------------------------------------------------
 
 #[allow(clippy::too_many_arguments)]
-fn spawn_async_operation<T, F, Fut>(
-    app: AppHandle,
-    state: Arc<CoreState>,
-    core: Arc<KeeperCore>,
+fn spawn_tracked_json<T, F, Fut>(
+    app: &AppHandle,
+    state: &Arc<CoreState>,
+    core: &Arc<KeeperCore>,
     kind: &str,
     resource_id: Option<String>,
     blocks_update: bool,
@@ -1418,60 +1472,22 @@ where
     F: FnOnce(String) -> Fut + Send + 'static,
     Fut: std::future::Future<Output = Result<T, keeper_core::error::CoreError>> + Send + 'static,
 {
-    let started_at = now_iso();
-    let initial = OperationDto {
-        id: uuid::Uuid::new_v4().to_string(),
-        kind: kind.into(),
-        resource_id,
-        state: "running".into(),
-        stage: Some("running".into()),
-        message: initial_message,
-        progress: Some(0.0),
-        blocks_update,
-        started_at: started_at.clone(),
-        updated_at: started_at,
-        finished_at: None,
-        result: None,
-        error: None,
-    };
-    let _ = core.save_operation(&initial);
-    state.emit_event(&app, &core, "operation.changed", &initial);
-
-    let mut bg_op = initial.clone();
-    let op_id = initial.id.clone();
-    tokio::spawn(async move {
-        let res = work(op_id).await;
-        let finished = now_iso();
-        match res {
-            Ok(value) => {
-                bg_op.state = "succeeded".into();
-                bg_op.stage = None;
-                bg_op.progress = Some(1.0);
-                bg_op.blocks_update = false;
-                bg_op.updated_at = finished.clone();
-                bg_op.finished_at = Some(finished);
-                bg_op.result = to_json_value(&value);
-            }
-            Err(err) => {
-                let api_err = ApiError::from(err);
-                bg_op.state = if api_err.code == codes::CANCELLED {
-                    "cancelled".into()
-                } else {
-                    "failed".into()
-                };
-                bg_op.stage = None;
-                bg_op.blocks_update = false;
-                bg_op.message = Some(api_err.message.clone());
-                bg_op.updated_at = finished.clone();
-                bg_op.finished_at = Some(finished);
-                bg_op.error = Some(api_err);
-            }
-        }
-        let _ = core.save_operation(&bg_op);
-        state.emit_event(&app, &core, "operation.changed", &bg_op);
-    });
-
-    initial
+    state.ensure_event_forwarder(app, core);
+    core.operations().spawn_tracked(
+        kind,
+        OperationDeclareOptions {
+            resource_id,
+            stage: Some("running".into()),
+            message: initial_message,
+            progress: Some(0.0),
+            blocks_update,
+            ..Default::default()
+        },
+        move |handle| async move {
+            let value = work(handle.id().to_string()).await?;
+            Ok(TrackedOutcome::succeeded(to_json_value(&value)))
+        },
+    )
 }
 
 #[tauri::command]
@@ -1511,13 +1527,13 @@ pub async fn core_browser_open_page(
     url: Option<String>,
 ) -> Result<OperationDto, ApiError> {
     let core = state.require_core()?;
-    state.ensure_event_forwarder(&app, &core);
+    core.ensure_not_draining().map_err(ApiError::from)?;
     let core_bg = Arc::clone(&core);
     let aid_bg = account_id.clone();
-    Ok(spawn_async_operation(
-        app,
-        Arc::clone(&state),
-        core,
+    Ok(spawn_tracked_json(
+        &app,
+        &state,
+        &core,
         "open-page-start",
         Some(account_id),
         false,
@@ -1538,7 +1554,10 @@ pub async fn core_browser_close_page(
 ) -> Result<RemoveAccountResult, ApiError> {
     let core = state.require_core()?;
     let closed = core.close_page(&account_id).await.map_err(ApiError::from)?;
-    Ok(RemoveAccountResult { ok: closed })
+    Ok(RemoveAccountResult {
+        ok: closed,
+        profile: None,
+    })
 }
 
 #[tauri::command]
@@ -1560,75 +1579,8 @@ pub async fn core_accounts_refresh_status(
 ) -> Result<OperationDto, ApiError> {
     let core = state.require_core()?;
     state.ensure_event_forwarder(&app, &core);
-    let core_bg = Arc::clone(&core);
-    let id = input.id.clone();
-    let proxy_id = input.proxy_id.clone();
-    let started_at = now_iso();
-    let initial = OperationDto {
-        id: uuid::Uuid::new_v4().to_string(),
-        kind: "account-status-refresh".into(),
-        resource_id: Some(input.id),
-        state: "running".into(),
-        stage: Some("running".into()),
-        message: Some("正在巡检账号登录状态".into()),
-        progress: Some(0.0),
-        blocks_update: true,
-        started_at: started_at.clone(),
-        updated_at: started_at,
-        finished_at: None,
-        result: None,
-        error: None,
-    };
-    let _ = core.save_operation(&initial);
-    state.emit_event(&app, &core, "operation.changed", &initial);
-
-    let bg_state = Arc::clone(&state);
-    let mut bg_op = initial.clone();
-    let op_id = initial.id.clone();
-    tokio::spawn(async move {
-        let res = core_bg
-            .refresh_account_status(&id, proxy_id.as_deref(), Some(op_id), None)
-            .await;
-        let finished = now_iso();
-        match res {
-            Ok(status) => {
-                if let Some(failure) =
-                    keeper_core::browser::inspection::status_refresh_failure(&status)
-                {
-                    bg_op.state = "failed".into();
-                    bg_op.stage = None;
-                    bg_op.blocks_update = false;
-                    bg_op.message = Some(failure);
-                } else {
-                    bg_op.state = "succeeded".into();
-                    bg_op.stage = None;
-                    bg_op.progress = Some(1.0);
-                    bg_op.blocks_update = false;
-                }
-                bg_op.updated_at = finished.clone();
-                bg_op.finished_at = Some(finished);
-                bg_op.result = to_json_value(&status);
-            }
-            Err(err) => {
-                let api_err = ApiError::from(err);
-                bg_op.state = if api_err.code == codes::CANCELLED {
-                    "cancelled".into()
-                } else {
-                    "failed".into()
-                };
-                bg_op.stage = None;
-                bg_op.blocks_update = false;
-                bg_op.message = Some(api_err.message.clone());
-                bg_op.updated_at = finished.clone();
-                bg_op.finished_at = Some(finished);
-                bg_op.error = Some(api_err);
-            }
-        }
-        let _ = core_bg.save_operation(&bg_op);
-        bg_state.emit_event(&app, &core_bg, "operation.changed", &bg_op);
-    });
-
-    Ok(initial)
+    core.enqueue_refresh_status(&input.id, input.proxy_id)
+        .map_err(ApiError::from)
 }
 
 #[tauri::command]
@@ -1639,103 +1591,56 @@ pub async fn core_accounts_inspect(
     input: AccountInspectInput,
 ) -> Result<OperationDto, ApiError> {
     let core = state.require_core()?;
+    core.ensure_not_draining().map_err(ApiError::from)?;
     state.ensure_event_forwarder(&app, &core);
     let total_count = input.ids.len();
     let resource_id = (total_count == 1).then(|| input.ids[0].clone());
-    let started_at = now_iso();
-    let initial = OperationDto {
-        id: uuid::Uuid::new_v4().to_string(),
-        kind: "account-inspection".into(),
-        resource_id: resource_id.clone(),
-        state: "running".into(),
-        stage: Some("checking".into()),
-        message: Some(format!("准备巡检 {total_count} 个账号")),
-        progress: Some(0.0),
-        blocks_update: true,
-        started_at: started_at.clone(),
-        updated_at: started_at,
-        finished_at: None,
-        result: None,
-        error: None,
-    };
-    let _ = core.save_operation(&initial);
-    state.emit_event(&app, &core, "operation.changed", &initial);
-
-    let bg_state = Arc::clone(&state);
     let bg_core = Arc::clone(&core);
-    let mut bg_op = initial.clone();
-    tokio::spawn(async move {
-        let app_p = app.clone();
-        let state_p = Arc::clone(&bg_state);
-        let core_p = Arc::clone(&bg_core);
-        let op_id = bg_op.id.clone();
-        let op_res = resource_id.clone();
-        let op_started = bg_op.started_at.clone();
 
-        let res = bg_core
-            .inspect_accounts(
-                &input.ids,
-                input.proxy_id.as_deref(),
-                input.auto_relogin == Some(true),
-                Some(bg_op.id.clone()),
-                None,
-                move |done, total, succeeded, failed| {
-                    let tick = OperationDto {
-                        id: op_id.clone(),
-                        kind: "account-inspection".into(),
-                        resource_id: op_res.clone(),
-                        state: "running".into(),
-                        stage: Some("checking".into()),
-                        message: Some(format!(
-                            "已巡检 {done}/{total} 个账号，在线 {succeeded} 个，异常 {failed} 个"
-                        )),
-                        progress: Some(f64::from(done) / f64::from(total.max(1))),
-                        blocks_update: true,
-                        started_at: op_started.clone(),
-                        updated_at: now_iso(),
-                        finished_at: None,
-                        result: None,
-                        error: None,
-                    };
-                    state_p.emit_event(&app_p, &core_p, "operation.changed", &tick);
-                },
-            )
-            .await;
-
-        let finished = now_iso();
-        match res {
-            Ok(summary) => {
-                bg_op.state = "succeeded".into();
-                bg_op.stage = None;
-                bg_op.progress = Some(1.0);
-                bg_op.blocks_update = false;
-                bg_op.message = Some(format!(
+    let op = core.operations().spawn_tracked(
+        "account-inspection",
+        OperationDeclareOptions {
+            resource_id,
+            stage: Some("checking".into()),
+            message: Some(format!("准备巡检 {total_count} 个账号")),
+            progress: Some(0.0),
+            blocks_update: true,
+            ..Default::default()
+        },
+        move |handle| async move {
+            let h_prog = handle.clone();
+            let summary = bg_core
+                .inspect_accounts(
+                    &input.ids,
+                    input.proxy_id.as_deref(),
+                    input.auto_relogin == Some(true),
+                    Some(handle.id().to_string()),
+                    None,
+                    move |done, total, succeeded, failed| {
+                        h_prog.set_progress(
+                            Some("checking".into()),
+                            Some(format!(
+                                "已巡检 {done}/{total} 个账号，在线 {succeeded} 个，异常 {failed} 个"
+                            )),
+                            Some(f64::from(done) / f64::from(total.max(1))),
+                        );
+                    },
+                )
+                .await?;
+            Ok(TrackedOutcome::succeeded_with_message(
+                to_json_value(&summary),
+                format!(
                     "已巡检 {}/{} 个账号，在线 {} 个，异常 {} 个",
                     summary.total,
                     summary.total,
                     summary.succeeded,
                     summary.failures.len()
-                ));
-                bg_op.updated_at = finished.clone();
-                bg_op.finished_at = Some(finished);
-                bg_op.result = to_json_value(&summary);
-            }
-            Err(err) => {
-                let api_err = ApiError::from(err);
-                bg_op.state = "failed".into();
-                bg_op.stage = None;
-                bg_op.blocks_update = false;
-                bg_op.message = Some(api_err.message.clone());
-                bg_op.updated_at = finished.clone();
-                bg_op.finished_at = Some(finished);
-                bg_op.error = Some(api_err);
-            }
-        }
-        let _ = bg_core.save_operation(&bg_op);
-        bg_state.emit_event(&app, &bg_core, "operation.changed", &bg_op);
-    });
+                ),
+            ))
+        },
+    );
 
-    Ok(initial)
+    Ok(op)
 }
 
 #[tauri::command]
@@ -1788,6 +1693,7 @@ pub fn core_temporary_windows_save(
     input: TemporaryWindowSaveInput,
 ) -> Result<TemporaryWindowResultDto, ApiError> {
     let core = state.require_core()?;
+    core.ensure_not_draining().map_err(ApiError::from)?;
     state.ensure_event_forwarder(&app, &core);
     let saved = core
         .temporary_windows()
@@ -1805,13 +1711,13 @@ pub async fn core_temporary_windows_open(
     id: String,
 ) -> Result<OperationDto, ApiError> {
     let core = state.require_core()?;
-    state.ensure_event_forwarder(&app, &core);
+    core.ensure_not_draining().map_err(ApiError::from)?;
     let core_bg = Arc::clone(&core);
     let id_bg = id.clone();
-    Ok(spawn_async_operation(
-        app,
-        Arc::clone(&state),
-        core,
+    Ok(spawn_tracked_json(
+        &app,
+        &state,
+        &core,
         "temporary-window-open",
         Some(id),
         false,
@@ -1821,7 +1727,7 @@ pub async fn core_temporary_windows_open(
                 .temporary_windows()
                 .open(&id_bg, Some(op_id))
                 .await?;
-            Ok(RemoveAccountResult { ok })
+            Ok(RemoveAccountResult { ok, profile: None })
         },
     ))
 }
@@ -1834,20 +1740,19 @@ pub async fn core_temporary_windows_close(
     id: String,
 ) -> Result<OperationDto, ApiError> {
     let core = state.require_core()?;
-    state.ensure_event_forwarder(&app, &core);
     let core_bg = Arc::clone(&core);
     let id_bg = id.clone();
-    Ok(spawn_async_operation(
-        app,
-        Arc::clone(&state),
-        core,
+    Ok(spawn_tracked_json(
+        &app,
+        &state,
+        &core,
         "temporary-window-close",
         Some(id),
         false,
         Some("正在关闭临时窗口".into()),
         move |_| async move {
             let ok = core_bg.temporary_windows().close(&id_bg).await?;
-            Ok(RemoveAccountResult { ok })
+            Ok(RemoveAccountResult { ok, profile: None })
         },
     ))
 }
@@ -1860,15 +1765,15 @@ pub async fn core_temporary_windows_remove(
     id: String,
 ) -> Result<OperationDto, ApiError> {
     let core = state.require_core()?;
-    state.ensure_event_forwarder(&app, &core);
+    core.ensure_not_draining().map_err(ApiError::from)?;
     let core_bg = Arc::clone(&core);
     let id_bg = id.clone();
     let app_reconcile = app.clone();
     let state_reconcile = Arc::clone(&state);
-    Ok(spawn_async_operation(
-        app,
-        Arc::clone(&state),
-        core,
+    Ok(spawn_tracked_json(
+        &app,
+        &state,
+        &core,
         "temporary-window-remove",
         Some(id),
         true,
@@ -1876,7 +1781,7 @@ pub async fn core_temporary_windows_remove(
         move |_| async move {
             let ok = core_bg.temporary_windows().remove(&id_bg).await?;
             spawn_proxy_reconcile(app_reconcile, state_reconcile, Arc::clone(&core_bg), None);
-            Ok(RemoveAccountResult { ok })
+            Ok(RemoveAccountResult { ok, profile: None })
         },
     ))
 }
@@ -1889,13 +1794,13 @@ pub async fn core_temporary_windows_detect_region(
     id: String,
 ) -> Result<OperationDto, ApiError> {
     let core = state.require_core()?;
-    state.ensure_event_forwarder(&app, &core);
+    core.ensure_not_draining().map_err(ApiError::from)?;
     let core_bg = Arc::clone(&core);
     let id_bg = id.clone();
-    Ok(spawn_async_operation(
-        app,
-        Arc::clone(&state),
-        core,
+    Ok(spawn_tracked_json(
+        &app,
+        &state,
+        &core,
         "temporary-window-detectRegion",
         Some(id),
         false,
@@ -1912,14 +1817,14 @@ pub async fn core_temporary_windows_clear_data(
     input: TemporaryWindowClearDataInput,
 ) -> Result<OperationDto, ApiError> {
     let core = state.require_core()?;
-    state.ensure_event_forwarder(&app, &core);
+    core.ensure_not_draining().map_err(ApiError::from)?;
     let core_bg = Arc::clone(&core);
     let id_bg = input.id.clone();
     let clear_linked = input.clear_linked_accounts == Some(true);
-    Ok(spawn_async_operation(
-        app,
-        Arc::clone(&state),
-        core,
+    Ok(spawn_tracked_json(
+        &app,
+        &state,
+        &core,
         "temporary-window-clearData",
         Some(input.id),
         true,
@@ -1929,7 +1834,7 @@ pub async fn core_temporary_windows_clear_data(
                 .temporary_windows()
                 .clear_data(&id_bg, clear_linked)
                 .await?;
-            Ok(RemoveAccountResult { ok })
+            Ok(RemoveAccountResult { ok, profile: None })
         },
     ))
 }
@@ -1942,12 +1847,11 @@ pub async fn core_temporary_windows_scan_chrome_profiles(
     input: ChromeProfileScanParamsInput,
 ) -> Result<OperationDto, ApiError> {
     let core = state.require_core()?;
-    state.ensure_event_forwarder(&app, &core);
     let core_bg = Arc::clone(&core);
-    Ok(spawn_async_operation(
-        app,
-        Arc::clone(&state),
-        core,
+    Ok(spawn_tracked_json(
+        &app,
+        &state,
+        &core,
         "temporary-window-scanChromeProfiles",
         None,
         false,
@@ -1969,99 +1873,54 @@ pub async fn core_temporary_windows_import_chrome_profiles(
     input: ChromeProfileImportParamsInput,
 ) -> Result<OperationDto, ApiError> {
     let core = state.require_core()?;
+    core.ensure_not_draining().map_err(ApiError::from)?;
     state.ensure_event_forwarder(&app, &core);
-    let started_at = now_iso();
-    let initial = OperationDto {
-        id: uuid::Uuid::new_v4().to_string(),
-        kind: "temporary-window-importChromeProfiles".into(),
-        resource_id: None,
-        state: "running".into(),
-        stage: Some("importing".into()),
-        message: Some("正在准备导入 Chrome Profile".into()),
-        progress: Some(0.0),
-        blocks_update: true,
-        started_at: started_at.clone(),
-        updated_at: started_at,
-        finished_at: None,
-        result: None,
-        error: None,
-    };
-    let _ = core.save_operation(&initial);
-    state.emit_event(&app, &core, "operation.changed", &initial);
 
     let bg_state = Arc::clone(&state);
     let bg_core = Arc::clone(&core);
-    let mut bg_op = initial.clone();
-    tokio::spawn(async move {
-        let app_p = app.clone();
-        let state_p = Arc::clone(&bg_state);
-        let core_p = Arc::clone(&bg_core);
-        let op_id = bg_op.id.clone();
-        let op_started = bg_op.started_at.clone();
+    let op = core.operations().spawn_tracked(
+        "temporary-window-importChromeProfiles",
+        OperationDeclareOptions {
+            stage: Some("importing".into()),
+            message: Some("正在准备导入 Chrome Profile".into()),
+            progress: Some(0.0),
+            blocks_update: true,
+            ..Default::default()
+        },
+        move |handle| async move {
+            let h_prog = handle.clone();
+            let summary = bg_core
+                .temporary_windows()
+                .import_chrome_profiles(
+                    input,
+                    handle.id().to_string(),
+                    move |stage, msg, progress| {
+                        h_prog.set_progress(Some(stage.to_string()), Some(msg), Some(progress));
+                    },
+                )
+                .await?;
+            spawn_proxy_reconcile(
+                app.clone(),
+                Arc::clone(&bg_state),
+                Arc::clone(&bg_core),
+                None,
+            );
+            let msg = if summary.failed_count > 0 {
+                format!(
+                    "已完成导入：成功 {} 个，失败 {} 个",
+                    summary.succeeded_count, summary.failed_count
+                )
+            } else {
+                format!("成功导入 {} 个 Chrome Profile", summary.succeeded_count)
+            };
+            Ok(TrackedOutcome::succeeded_with_message(
+                to_json_value(&summary),
+                msg,
+            ))
+        },
+    );
 
-        let res = bg_core
-            .temporary_windows()
-            .import_chrome_profiles(input, bg_op.id.clone(), move |stage, msg, progress| {
-                let tick = OperationDto {
-                    id: op_id.clone(),
-                    kind: "temporary-window-importChromeProfiles".into(),
-                    resource_id: None,
-                    state: "running".into(),
-                    stage: Some(stage.to_string()),
-                    message: Some(msg),
-                    progress: Some(progress),
-                    blocks_update: true,
-                    started_at: op_started.clone(),
-                    updated_at: now_iso(),
-                    finished_at: None,
-                    result: None,
-                    error: None,
-                };
-                state_p.emit_event(&app_p, &core_p, "operation.changed", &tick);
-            })
-            .await;
-
-        let finished = now_iso();
-        match res {
-            Ok(summary) => {
-                bg_op.state = "succeeded".into();
-                bg_op.stage = None;
-                bg_op.progress = Some(1.0);
-                bg_op.blocks_update = false;
-                bg_op.message = Some(if summary.failed_count > 0 {
-                    format!(
-                        "已完成导入：成功 {} 个，失败 {} 个",
-                        summary.succeeded_count, summary.failed_count
-                    )
-                } else {
-                    format!("成功导入 {} 个 Chrome Profile", summary.succeeded_count)
-                });
-                bg_op.updated_at = finished.clone();
-                bg_op.finished_at = Some(finished);
-                bg_op.result = to_json_value(&summary);
-                spawn_proxy_reconcile(
-                    app.clone(),
-                    Arc::clone(&bg_state),
-                    Arc::clone(&bg_core),
-                    None,
-                );
-            }
-            Err(err) => {
-                let api_err = ApiError::from(err);
-                bg_op.state = "failed".into();
-                bg_op.stage = None;
-                bg_op.blocks_update = false;
-                bg_op.message = Some(api_err.message.clone());
-                bg_op.updated_at = finished.clone();
-                bg_op.finished_at = Some(finished);
-                bg_op.error = Some(api_err);
-            }
-        }
-        let _ = bg_core.save_operation(&bg_op);
-        bg_state.emit_event(&app, &bg_core, "operation.changed", &bg_op);
-    });
-
-    Ok(initial)
+    Ok(op)
 }
 
 #[tauri::command]
@@ -2083,15 +1942,15 @@ pub async fn core_temporary_windows_restore(
     input: TemporaryWindowRestoreInput,
 ) -> Result<OperationDto, ApiError> {
     let core = state.require_core()?;
-    state.ensure_event_forwarder(&app, &core);
+    core.ensure_not_draining().map_err(ApiError::from)?;
     let core_bg = Arc::clone(&core);
     let id_bg = input.id.clone();
     let app_reconcile = app.clone();
     let state_reconcile = Arc::clone(&state);
-    Ok(spawn_async_operation(
-        app,
-        Arc::clone(&state),
-        core,
+    Ok(spawn_tracked_json(
+        &app,
+        &state,
+        &core,
         "temporary-window-restore",
         Some(input.id),
         true,
@@ -2115,20 +1974,20 @@ pub async fn core_temporary_windows_purge_trash(
     id: String,
 ) -> Result<OperationDto, ApiError> {
     let core = state.require_core()?;
-    state.ensure_event_forwarder(&app, &core);
+    core.ensure_not_draining().map_err(ApiError::from)?;
     let core_bg = Arc::clone(&core);
     let id_bg = id.clone();
-    Ok(spawn_async_operation(
-        app,
-        Arc::clone(&state),
-        core,
+    Ok(spawn_tracked_json(
+        &app,
+        &state,
+        &core,
         "temporary-window-purgeTrash",
         Some(id),
         true,
         Some("正在彻底删除临时窗口".into()),
         move |_| async move {
             let ok = core_bg.temporary_windows().purge_trash(&id_bg).await?;
-            Ok(RemoveAccountResult { ok })
+            Ok(RemoveAccountResult { ok, profile: None })
         },
     ))
 }
@@ -2140,12 +1999,12 @@ pub async fn core_temporary_windows_empty_trash(
     state: State<'_, Arc<CoreState>>,
 ) -> Result<OperationDto, ApiError> {
     let core = state.require_core()?;
-    state.ensure_event_forwarder(&app, &core);
+    core.ensure_not_draining().map_err(ApiError::from)?;
     let core_bg = Arc::clone(&core);
-    Ok(spawn_async_operation(
-        app,
-        Arc::clone(&state),
-        core,
+    Ok(spawn_tracked_json(
+        &app,
+        &state,
+        &core,
         "temporary-window-emptyTrash",
         None,
         true,
@@ -2173,6 +2032,7 @@ pub fn core_temporary_windows_add_homepage_preset(
     input: TemporaryWindowHomepagePresetAddInput,
 ) -> Result<Vec<TemporaryWindowHomepagePresetDto>, ApiError> {
     let core = state.require_core()?;
+    core.ensure_not_draining().map_err(ApiError::from)?;
     state.ensure_event_forwarder(&app, &core);
     core.temporary_windows()
         .add_homepage_preset(input.label.as_deref(), &input.url)
@@ -2187,6 +2047,7 @@ pub fn core_temporary_windows_remove_homepage_preset(
     id: String,
 ) -> Result<Vec<TemporaryWindowHomepagePresetDto>, ApiError> {
     let core = state.require_core()?;
+    core.ensure_not_draining().map_err(ApiError::from)?;
     state.ensure_event_forwarder(&app, &core);
     core.temporary_windows()
         .remove_homepage_preset(&id)
@@ -2194,7 +2055,7 @@ pub fn core_temporary_windows_remove_homepage_preset(
 }
 
 // -----------------------------------------------------------------------------
-// P3b 交互式登录、自动对话、选择器自检、自动重登、会话集、历史与 iCloud 隐私邮箱命令
+// 交互式登录 / 自动对话 / 选择器自检 / 自动重登 / 会话集 / 历史 / iCloud 隐私邮箱
 // -----------------------------------------------------------------------------
 
 #[tauri::command]
@@ -2221,94 +2082,88 @@ pub async fn core_browser_start_login(
         .await
         .map_err(ApiError::from)?;
 
-    let now = now_iso();
     let initial_state = if started.task.status == "waiting" {
         "waiting_user"
     } else {
         "running"
     };
-    let initial = OperationDto {
-        id: op_id,
-        kind: "account-login".into(),
-        resource_id: Some(input.account_id.clone()),
-        state: initial_state.into(),
-        stage: Some(started.task.status.clone()),
-        message: Some(started.task.message.clone()),
-        progress: None,
-        blocks_update: true,
-        started_at: now.clone(),
-        updated_at: now,
-        finished_at: None,
-        result: to_json_value(&serde_json::json!({
-            "taskId": started.task_id,
-            "reused": started.reused,
-        })),
-        error: None,
-    };
-    let _ = core.save_operation(&initial);
-    state.emit_event(&app, &core, "operation.changed", &initial);
-
-    let bg_state = Arc::clone(&state);
-    let bg_core = Arc::clone(&core);
-    let mut bg_op = initial.clone();
     let mut updates = started.updates;
-    let task_id = started.task_id;
-    tokio::spawn(async move {
-        loop {
-            let current = updates.borrow().clone();
-            bg_op.updated_at = now_iso();
-            bg_op.message = Some(current.message.clone());
+    let task_id = started.task_id.clone();
+    let initial_res = to_json_value(&serde_json::json!({
+        "taskId": started.task_id,
+        "reused": started.reused,
+    }));
 
-            if is_terminal_login_status(&current.status) {
-                bg_op.blocks_update = false;
-                bg_op.finished_at = current.finished_at.clone().or_else(|| Some(now_iso()));
-                bg_op.result = to_json_value(&current);
-                match current.status.as_str() {
-                    "success" => {
-                        bg_op.state = "succeeded".into();
-                        bg_op.stage = Some("complete".into());
-                    }
-                    "timeout" => {
-                        bg_op.state = "timed_out".into();
-                        bg_op.stage = None;
-                        bg_op.error = Some(ApiError::new(
-                            current.code.unwrap_or_else(|| codes::TIMEOUT.into()),
-                            current.message,
-                            true,
-                        ));
-                    }
-                    _ => {
-                        bg_op.state = "failed".into();
-                        bg_op.stage = None;
-                        bg_op.error = Some(ApiError::new(
-                            current.code.unwrap_or_else(|| codes::INTERNAL.into()),
-                            current.message,
-                            false,
-                        ));
-                    }
+    let op = core.operations().spawn_tracked(
+        "account-login",
+        OperationDeclareOptions {
+            id: Some(op_id),
+            resource_id: Some(input.account_id.clone()),
+            stage: Some(started.task.status.clone()),
+            message: Some(started.task.message.clone()),
+            blocks_update: true,
+            ..Default::default()
+        },
+        move |handle| async move {
+            handle.update(OperationUpdate {
+                state: Some(initial_state.into()),
+                result: Some(initial_res),
+                ..Default::default()
+            });
+            loop {
+                let current = updates.borrow().clone();
+                if is_terminal_login_status(&current.status) {
+                    let result_val = to_json_value(&current);
+                    return match current.status.as_str() {
+                        "success" => Ok(TrackedOutcome {
+                            state: Some("succeeded".into()),
+                            stage: Some(Some("complete".into())),
+                            message: Some(current.message),
+                            progress: Some(1.0),
+                            result: result_val,
+                        }),
+                        "timeout" => {
+                            handle.update(OperationUpdate {
+                                result: Some(result_val),
+                                ..Default::default()
+                            });
+                            Err(keeper_core::error::CoreError::new(
+                                codes::TIMEOUT,
+                                current.message,
+                                true,
+                            ))
+                        }
+                        _ => {
+                            handle.update(OperationUpdate {
+                                result: Some(result_val),
+                                ..Default::default()
+                            });
+                            Err(keeper_core::error::CoreError::internal(current.message))
+                        }
+                    };
                 }
-                let _ = bg_core.save_operation(&bg_op);
-                bg_state.emit_event(&app, &bg_core, "operation.changed", &bg_op);
-                break;
+
+                let next_state = if current.status == "waiting" {
+                    "waiting_user"
+                } else {
+                    "running"
+                };
+                handle.update(OperationUpdate {
+                    state: Some(next_state.into()),
+                    stage: Some(Some(current.status.clone())),
+                    message: Some(Some(current.message.clone())),
+                    result: Some(to_json_value(&serde_json::json!({ "taskId": task_id }))),
+                    ..Default::default()
+                });
+
+                if updates.changed().await.is_err() {
+                    return Err(keeper_core::error::CoreError::internal("登录任务意外中断"));
+                }
             }
+        },
+    );
 
-            bg_op.state = if current.status == "waiting" {
-                "waiting_user".into()
-            } else {
-                "running".into()
-            };
-            bg_op.stage = Some(current.status.clone());
-            bg_op.result = to_json_value(&serde_json::json!({ "taskId": task_id }));
-            let _ = bg_core.save_operation(&bg_op);
-            bg_state.emit_event(&app, &bg_core, "operation.changed", &bg_op);
-
-            if updates.changed().await.is_err() {
-                break;
-            }
-        }
-    });
-
-    Ok(initial)
+    Ok(op)
 }
 
 #[tauri::command]
@@ -2330,18 +2185,7 @@ pub async fn core_accounts_run_now(
 ) -> Result<OperationDto, ApiError> {
     let core = state.require_core()?;
     state.ensure_event_forwarder(&app, &core);
-    let core_bg = Arc::clone(&core);
-    let id_bg = id.clone();
-    Ok(spawn_async_operation(
-        app,
-        Arc::clone(&state),
-        core,
-        "account-run",
-        Some(id),
-        true,
-        Some("正在启动 Chrome 并执行自动对话".into()),
-        move |op_id| async move { core_bg.run_account_now(&id_bg, Some(op_id), None).await },
-    ))
+    core.enqueue_account_run(&id).map_err(ApiError::from)
 }
 
 #[tauri::command]
@@ -2353,72 +2197,8 @@ pub async fn core_accounts_check_selectors(
 ) -> Result<OperationDto, ApiError> {
     let core = state.require_core()?;
     state.ensure_event_forwarder(&app, &core);
-
-    let now = now_iso();
-    let initial = OperationDto {
-        id: format!("op_{}", uuid::Uuid::new_v4().simple()),
-        kind: "account-selector-check".into(),
-        resource_id: Some(input.id.clone()),
-        state: "running".into(),
-        stage: Some("browser".into()),
-        message: Some("正在启动 Chrome 并检查选择器".into()),
-        progress: None,
-        blocks_update: true,
-        started_at: now.clone(),
-        updated_at: now,
-        finished_at: None,
-        result: None,
-        error: None,
-    };
-    let _ = core.save_operation(&initial);
-    state.emit_event(&app, &core, "operation.changed", &initial);
-
-    let bg_state = Arc::clone(&state);
-    let bg_core = Arc::clone(&core);
-    let mut bg_op = initial.clone();
-    let deep = input.deep == Some(true);
-    tokio::spawn(async move {
-        let res = bg_core
-            .check_account_selectors(&input.id, deep, Some(bg_op.id.clone()), None)
-            .await;
-        let finished = now_iso();
-        match res {
-            Ok(report) => {
-                bg_op.updated_at = finished.clone();
-                bg_op.finished_at = Some(finished);
-                bg_op.blocks_update = false;
-                bg_op.result = to_json_value(&report);
-                if report.ok {
-                    bg_op.state = "succeeded".into();
-                    bg_op.stage = Some("complete".into());
-                    bg_op.message = Some(report.summary);
-                } else {
-                    bg_op.state = "failed".into();
-                    bg_op.stage = None;
-                    bg_op.message = Some(report.summary.clone());
-                    bg_op.error = Some(ApiError::new(
-                        report.code.unwrap_or_else(|| codes::INTERNAL.into()),
-                        report.summary,
-                        false,
-                    ));
-                }
-            }
-            Err(err) => {
-                let api_err = ApiError::from(err);
-                bg_op.state = "failed".into();
-                bg_op.stage = None;
-                bg_op.blocks_update = false;
-                bg_op.message = Some(api_err.message.clone());
-                bg_op.updated_at = finished.clone();
-                bg_op.finished_at = Some(finished);
-                bg_op.error = Some(api_err);
-            }
-        }
-        let _ = bg_core.save_operation(&bg_op);
-        bg_state.emit_event(&app, &bg_core, "operation.changed", &bg_op);
-    });
-
-    Ok(initial)
+    core.enqueue_selector_check(&input.id, input.deep == Some(true))
+        .map_err(ApiError::from)
 }
 
 #[tauri::command]
@@ -2429,117 +2209,61 @@ pub async fn core_accounts_relogin(
     input: AccountReloginInput,
 ) -> Result<OperationDto, ApiError> {
     let core = state.require_core()?;
+    core.ensure_not_draining().map_err(ApiError::from)?;
     state.ensure_event_forwarder(&app, &core);
 
     if input.ids.is_empty() {
         return Err(ApiError::validation("请至少选择一个账号"));
     }
-    let resource_id = if input.ids.len() == 1 {
-        Some(input.ids[0].clone())
-    } else {
-        None
-    };
-
-    let now = now_iso();
     let total_count = input.ids.len();
-    let initial = OperationDto {
-        id: format!("op_{}", uuid::Uuid::new_v4().simple()),
-        kind: "account-relogin".into(),
-        resource_id: resource_id.clone(),
-        state: "running".into(),
-        stage: Some("relogin".into()),
-        message: Some(format!("正在自动重登 {total_count} 个账号")),
-        progress: Some(0.0),
-        blocks_update: true,
-        started_at: now.clone(),
-        updated_at: now,
-        finished_at: None,
-        result: None,
-        error: None,
-    };
-    let _ = core.save_operation(&initial);
-    state.emit_event(&app, &core, "operation.changed", &initial);
-
-    let bg_state = Arc::clone(&state);
+    let resource_id = (total_count == 1).then(|| input.ids[0].clone());
     let bg_core = Arc::clone(&core);
-    let mut bg_op = initial.clone();
-    tokio::spawn(async move {
-        let app_p = app.clone();
-        let state_p = Arc::clone(&bg_state);
-        let core_p = Arc::clone(&bg_core);
-        let op_id = bg_op.id.clone();
-        let op_res = resource_id.clone();
-        let op_started = bg_op.started_at.clone();
 
-        let res = bg_core
-            .relogin_accounts(
-                &input.ids,
-                input.proxy_id.as_deref(),
-                input.force == Some(true),
-                input.headless,
-                Some(bg_op.id.clone()),
-                None,
-                move |done, total, succeeded, failed| {
-                    let tick = OperationDto {
-                        id: op_id.clone(),
-                        kind: "account-relogin".into(),
-                        resource_id: op_res.clone(),
-                        state: "running".into(),
-                        stage: Some("relogin".into()),
-                        message: Some(format!(
-                            "已重登 {done}/{total} 个账号，成功 {succeeded} 个，失败 {failed} 个"
-                        )),
-                        progress: Some(f64::from(done) / f64::from(total.max(1))),
-                        blocks_update: true,
-                        started_at: op_started.clone(),
-                        updated_at: now_iso(),
-                        finished_at: None,
-                        result: None,
-                        error: None,
-                    };
-                    state_p.emit_event(&app_p, &core_p, "operation.changed", &tick);
-                },
-            )
-            .await;
-
-        let finished = now_iso();
-        match res {
-            Ok(summary) => {
-                bg_op.state = "succeeded".into();
-                bg_op.stage = None;
-                bg_op.progress = Some(1.0);
-                bg_op.blocks_update = false;
-                bg_op.message = Some(format!(
+    let op = core.operations().spawn_tracked(
+        "account-relogin",
+        OperationDeclareOptions {
+            resource_id,
+            stage: Some("relogin".into()),
+            message: Some(format!("正在自动重登 {total_count} 个账号")),
+            progress: Some(0.0),
+            blocks_update: true,
+            ..Default::default()
+        },
+        move |handle| async move {
+            let h_prog = handle.clone();
+            let summary = bg_core
+                .relogin_accounts(
+                    &input.ids,
+                    input.proxy_id.as_deref(),
+                    input.force == Some(true),
+                    input.headless,
+                    Some(handle.id().to_string()),
+                    None,
+                    move |done, total, succeeded, failed| {
+                        h_prog.set_progress(
+                            Some("relogin".into()),
+                            Some(format!(
+                                "已重登 {done}/{total} 个账号，成功 {succeeded} 个，失败 {failed} 个"
+                            )),
+                            Some(f64::from(done) / f64::from(total.max(1))),
+                        );
+                    },
+                )
+                .await?;
+            Ok(TrackedOutcome::succeeded_with_message(
+                to_json_value(&summary),
+                format!(
                     "已重登 {}/{} 个账号，成功 {} 个，失败 {} 个",
                     summary.total,
                     summary.total,
                     summary.succeeded,
                     summary.failures.len()
-                ));
-                bg_op.updated_at = finished.clone();
-                bg_op.finished_at = Some(finished);
-                bg_op.result = to_json_value(&summary);
-            }
-            Err(err) => {
-                let api_err = ApiError::from(err);
-                bg_op.state = if api_err.code == codes::CANCELLED {
-                    "cancelled".into()
-                } else {
-                    "failed".into()
-                };
-                bg_op.stage = None;
-                bg_op.blocks_update = false;
-                bg_op.message = Some(api_err.message.clone());
-                bg_op.updated_at = finished.clone();
-                bg_op.finished_at = Some(finished);
-                bg_op.error = Some(api_err);
-            }
-        }
-        let _ = bg_core.save_operation(&bg_op);
-        bg_state.emit_event(&app, &bg_core, "operation.changed", &bg_op);
-    });
+                ),
+            ))
+        },
+    );
 
-    Ok(initial)
+    Ok(op)
 }
 
 #[tauri::command]
@@ -2588,7 +2312,7 @@ pub fn core_conversations_remove(
         "conversation.changed",
         serde_json::json!({ "name": name.trim(), "removed": true }),
     );
-    Ok(RemoveAccountResult { ok })
+    Ok(RemoveAccountResult { ok, profile: None })
 }
 
 #[tauri::command]
@@ -2624,12 +2348,13 @@ pub fn core_icloud_get_state(
 
 #[tauri::command]
 #[specta::specta]
-pub fn core_icloud_save_config(
+pub async fn core_icloud_save_config(
     app: AppHandle,
     state: State<'_, Arc<CoreState>>,
     config: JsonValue,
 ) -> Result<IcloudStateDto, ApiError> {
     let core = state.require_core()?;
+    core.ensure_not_draining().map_err(ApiError::from)?;
     state.ensure_event_forwarder(&app, &core);
     let val = serde_json::to_value(&config)
         .map_err(|e| ApiError::validation(format!("iCloud 配置格式无效：{e}")))?;
@@ -2643,12 +2368,12 @@ pub async fn core_icloud_open(
     state: State<'_, Arc<CoreState>>,
 ) -> Result<OperationDto, ApiError> {
     let core = state.require_core()?;
-    state.ensure_event_forwarder(&app, &core);
+    core.ensure_not_draining().map_err(ApiError::from)?;
     let core_bg = Arc::clone(&core);
-    Ok(spawn_async_operation(
-        app,
-        Arc::clone(&state),
-        core,
+    Ok(spawn_tracked_json(
+        &app,
+        &state,
+        &core,
         "icloud-open",
         Some("icloud_primary".into()),
         true,
@@ -2664,12 +2389,11 @@ pub async fn core_icloud_close(
     state: State<'_, Arc<CoreState>>,
 ) -> Result<OperationDto, ApiError> {
     let core = state.require_core()?;
-    state.ensure_event_forwarder(&app, &core);
     let core_bg = Arc::clone(&core);
-    Ok(spawn_async_operation(
-        app,
-        Arc::clone(&state),
-        core,
+    Ok(spawn_tracked_json(
+        &app,
+        &state,
+        &core,
         "icloud-close",
         Some("icloud_primary".into()),
         true,
@@ -2685,12 +2409,12 @@ pub async fn core_icloud_sync(
     state: State<'_, Arc<CoreState>>,
 ) -> Result<OperationDto, ApiError> {
     let core = state.require_core()?;
-    state.ensure_event_forwarder(&app, &core);
+    core.ensure_not_draining().map_err(ApiError::from)?;
     let core_bg = Arc::clone(&core);
-    Ok(spawn_async_operation(
-        app,
-        Arc::clone(&state),
-        core,
+    Ok(spawn_tracked_json(
+        &app,
+        &state,
+        &core,
         "icloud-sync",
         Some("icloud_primary".into()),
         true,
@@ -2706,12 +2430,12 @@ pub async fn core_icloud_create(
     state: State<'_, Arc<CoreState>>,
 ) -> Result<OperationDto, ApiError> {
     let core = state.require_core()?;
-    state.ensure_event_forwarder(&app, &core);
+    core.ensure_not_draining().map_err(ApiError::from)?;
     let core_bg = Arc::clone(&core);
-    Ok(spawn_async_operation(
-        app,
-        Arc::clone(&state),
-        core,
+    Ok(spawn_tracked_json(
+        &app,
+        &state,
+        &core,
         "icloud-create",
         Some("icloud_primary".into()),
         true,
@@ -2727,12 +2451,12 @@ pub async fn core_icloud_run_now(
     state: State<'_, Arc<CoreState>>,
 ) -> Result<OperationDto, ApiError> {
     let core = state.require_core()?;
-    state.ensure_event_forwarder(&app, &core);
+    core.ensure_not_draining().map_err(ApiError::from)?;
     let core_bg = Arc::clone(&core);
-    Ok(spawn_async_operation(
-        app,
-        Arc::clone(&state),
-        core,
+    Ok(spawn_tracked_json(
+        &app,
+        &state,
+        &core,
         "icloud-runNow",
         Some("icloud_primary".into()),
         true,
@@ -2749,101 +2473,68 @@ pub async fn core_icloud_delete(
     input: IcloudDeleteInput,
 ) -> Result<OperationDto, ApiError> {
     let core = state.require_core()?;
+    core.ensure_not_draining().map_err(ApiError::from)?;
     state.ensure_event_forwarder(&app, &core);
 
     let total = input.emails.len();
-    let now = now_iso();
-    let initial = OperationDto {
-        id: format!("op_{}", uuid::Uuid::new_v4().simple()),
-        kind: "icloud-delete".into(),
-        resource_id: Some("icloud_primary".into()),
-        state: "running".into(),
-        stage: Some("queued".into()),
-        message: Some(format!("等待删除 {total} 个邮箱")),
-        progress: Some(0.0),
-        blocks_update: true,
-        started_at: now.clone(),
-        updated_at: now,
-        finished_at: None,
-        result: None,
-        error: None,
-    };
-    let _ = core.save_operation(&initial);
-    state.emit_event(&app, &core, "operation.changed", &initial);
-
-    let bg_state = Arc::clone(&state);
     let bg_core = Arc::clone(&core);
-    let op_shared = Arc::new(Mutex::new(initial.clone()));
-    let op_for_progress = Arc::clone(&op_shared);
-    let app_p = app.clone();
-    let state_p = Arc::clone(&bg_state);
-    let core_p = Arc::clone(&bg_core);
+    let op = core.operations().spawn_tracked(
+        "icloud-delete",
+        OperationDeclareOptions {
+            resource_id: Some("icloud_primary".into()),
+            stage: Some("queued".into()),
+            message: Some(format!("等待删除 {total} 个邮箱")),
+            progress: Some(0.0),
+            blocks_update: true,
+            ..Default::default()
+        },
+        move |handle| async move {
+            let h_prog = handle.clone();
+            let on_progress = Arc::new(move |patch: IcloudDeleteProgress| {
+                h_prog.update(OperationUpdate {
+                    state: patch.state,
+                    stage: Some(Some(patch.stage)),
+                    progress: Some(Some(patch.progress)),
+                    message: Some(Some(patch.message)),
+                    result: Some(to_json_value(&patch.result)),
+                    blocks_update: patch.blocks_update,
+                    ..Default::default()
+                });
+            });
 
-    tokio::spawn(async move {
-        let on_progress = Arc::new(move |patch: IcloudDeleteProgress| {
-            let snapshot = {
-                let mut op = op_for_progress.lock().unwrap();
-                if let Some(st) = patch.state {
-                    op.state = st;
-                }
-                op.stage = Some(patch.stage);
-                op.progress = Some(patch.progress);
-                op.message = Some(patch.message);
-                op.result = to_json_value(&patch.result);
-                if let Some(b) = patch.blocks_update {
-                    op.blocks_update = b;
-                }
-                op.updated_at = now_iso();
-                op.clone()
-            };
-            let _ = core_p.save_operation(&snapshot);
-            state_p.emit_event(&app_p, &core_p, "operation.changed", &snapshot);
-        });
-
-        let op_id = op_shared.lock().unwrap().id.clone();
-        let res = bg_core
-            .icloud()
-            .delete(&input.emails, Some(op_id), Some(on_progress))
-            .await;
-
-        let finished = now_iso();
-        let final_op = {
-            let mut op = op_shared.lock().unwrap();
-            op.updated_at = finished.clone();
-            op.finished_at = Some(finished);
-            op.blocks_update = false;
-            match res {
-                Ok(val) => {
-                    let cancelled = val.get("cancelled").and_then(|v| v.as_bool()) == Some(true);
-                    if cancelled {
-                        op.state = "cancelled".into();
-                        op.stage = Some("cancelled".into());
-                    } else {
-                        op.state = "succeeded".into();
-                        op.stage = Some("complete".into());
-                        op.progress = Some(1.0);
-                        let count = val.get("count").and_then(|v| v.as_u64()).unwrap_or(0);
-                        let skipped = val.get("skipped").and_then(|v| v.as_u64()).unwrap_or(0);
-                        op.message =
-                            Some(format!("删除完成：已删除 {count} 个，跳过 {skipped} 个"));
-                    }
-                    op.result = to_json_value(&val);
-                }
-                Err(err) => {
-                    let api_err = ApiError::from(err);
-                    op.state = "failed".into();
-                    op.stage = None;
-                    op.message = Some(api_err.message.clone());
-                    op.error = Some(api_err);
-                }
+            let val = bg_core
+                .icloud()
+                .delete(
+                    &input.emails,
+                    Some(handle.id().to_string()),
+                    Some(on_progress),
+                )
+                .await?;
+            let cancelled = val.get("cancelled").and_then(|v| v.as_bool()) == Some(true);
+            let result_val = to_json_value(&val);
+            if cancelled {
+                Ok(TrackedOutcome {
+                    state: Some("cancelled".into()),
+                    stage: Some(Some("cancelled".into())),
+                    message: None,
+                    progress: None,
+                    result: result_val,
+                })
+            } else {
+                let count = val.get("count").and_then(|v| v.as_u64()).unwrap_or(0);
+                let skipped = val.get("skipped").and_then(|v| v.as_u64()).unwrap_or(0);
+                Ok(TrackedOutcome {
+                    state: Some("succeeded".into()),
+                    stage: Some(Some("complete".into())),
+                    message: Some(format!("删除完成：已删除 {count} 个，跳过 {skipped} 个")),
+                    progress: Some(1.0),
+                    result: result_val,
+                })
             }
-            op.clone()
-        };
-        let _ = bg_core.save_operation(&final_op);
-        bg_state.emit_event(&app, &bg_core, "operation.changed", &final_op);
-    });
+        },
+    );
 
-    Ok(initial)
+    Ok(op)
 }
 
 #[tauri::command]
@@ -2876,6 +2567,7 @@ pub fn core_icloud_update_local(
     input: IcloudLocalUpdateInput,
 ) -> Result<IcloudStateDto, ApiError> {
     let core = state.require_core()?;
+    core.ensure_not_draining().map_err(ApiError::from)?;
     state.ensure_event_forwarder(&app, &core);
     core.icloud().update_local(&input).map_err(ApiError::from)
 }
@@ -2887,12 +2579,176 @@ pub fn core_icloud_acknowledge(
     state: State<'_, Arc<CoreState>>,
 ) -> Result<IcloudStateDto, ApiError> {
     let core = state.require_core()?;
+    core.ensure_not_draining().map_err(ApiError::from)?;
     state.ensure_event_forwarder(&app, &core);
     core.icloud().acknowledge().map_err(ApiError::from)
 }
 
 // -----------------------------------------------------------------------------
-// 壳层命令（统一纳入 tauri-specta 导出与调用分发）
+// P4 编排闭环命令（Profiles / Scheduler / Operations / Queue / Activity）
+// -----------------------------------------------------------------------------
+
+#[tauri::command]
+#[specta::specta]
+pub async fn core_profiles_scan(
+    app: AppHandle,
+    state: State<'_, Arc<CoreState>>,
+) -> Result<OperationDto, ApiError> {
+    let core = state.require_core()?;
+    state.ensure_event_forwarder(&app, &core);
+    core.profiles_scan_start().map_err(ApiError::from)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn core_profiles_clean_cache(
+    app: AppHandle,
+    state: State<'_, Arc<CoreState>>,
+    input: ProfileCleanInput,
+) -> Result<OperationDto, ApiError> {
+    let core = state.require_core()?;
+    state.ensure_event_forwarder(&app, &core);
+    core.profiles_clean_cache_start(input.scope, input.name)
+        .map_err(ApiError::from)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn core_profiles_archive_orphan(
+    app: AppHandle,
+    state: State<'_, Arc<CoreState>>,
+    name: String,
+) -> Result<OperationDto, ApiError> {
+    let core = state.require_core()?;
+    state.ensure_event_forwarder(&app, &core);
+    core.profiles_archive_orphan_start(&name)
+        .map_err(ApiError::from)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn core_profiles_purge_orphan(
+    app: AppHandle,
+    state: State<'_, Arc<CoreState>>,
+    name: String,
+) -> Result<OperationDto, ApiError> {
+    let core = state.require_core()?;
+    state.ensure_event_forwarder(&app, &core);
+    core.profiles_purge_orphan_start(&name)
+        .map_err(ApiError::from)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn core_profiles_restore_archive(
+    app: AppHandle,
+    state: State<'_, Arc<CoreState>>,
+    name: String,
+) -> Result<OperationDto, ApiError> {
+    let core = state.require_core()?;
+    state.ensure_event_forwarder(&app, &core);
+    core.profiles_restore_archive_start(&name)
+        .map_err(ApiError::from)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn core_profiles_purge_archive(
+    app: AppHandle,
+    state: State<'_, Arc<CoreState>>,
+    name: String,
+) -> Result<OperationDto, ApiError> {
+    let core = state.require_core()?;
+    state.ensure_event_forwarder(&app, &core);
+    core.profiles_purge_archive_start(&name)
+        .map_err(ApiError::from)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn core_scheduler_get_state(
+    app: AppHandle,
+    state: State<'_, Arc<CoreState>>,
+) -> Result<CoreSchedulerStateDto, ApiError> {
+    let core = state.require_core()?;
+    state.ensure_event_forwarder(&app, &core);
+    Ok(core.scheduler_state())
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn core_scheduler_start(
+    app: AppHandle,
+    state: State<'_, Arc<CoreState>>,
+) -> Result<SchedulerActionResultDto, ApiError> {
+    let core = state.require_core()?;
+    state.ensure_event_forwarder(&app, &core);
+    core.ensure_not_draining().map_err(ApiError::from)?;
+    let res = core.scheduler_start();
+    state.sync_tray_scheduler(&app, res.running);
+    Ok(res)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn core_scheduler_stop(
+    app: AppHandle,
+    state: State<'_, Arc<CoreState>>,
+) -> Result<SchedulerActionResultDto, ApiError> {
+    let core = state.require_core()?;
+    state.ensure_event_forwarder(&app, &core);
+    let res = core.scheduler_stop();
+    state.sync_tray_scheduler(&app, res.running);
+    Ok(res)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn core_operations_get(
+    state: State<'_, Arc<CoreState>>,
+    id: String,
+) -> Result<OperationDto, ApiError> {
+    let core = state.require_core()?;
+    core.get_operation(&id).map_err(ApiError::from)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn core_operations_list_active(
+    state: State<'_, Arc<CoreState>>,
+) -> Result<Vec<OperationDto>, ApiError> {
+    let core = state.require_core()?;
+    Ok(core.list_active_operations())
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn core_operations_list(
+    state: State<'_, Arc<CoreState>>,
+    input: OperationListInput,
+) -> Result<Vec<OperationDto>, ApiError> {
+    let core = state.require_core()?;
+    Ok(core.list_operations(input.limit, input.include_terminal))
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn core_queue_get_snapshot(
+    state: State<'_, Arc<CoreState>>,
+) -> Result<QueueSnapshotDto, ApiError> {
+    let core = state.require_core()?;
+    Ok(core.queue_snapshot())
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn core_system_get_activity(state: State<'_, Arc<CoreState>>) -> Result<ActivityDto, ApiError> {
+    let core = state.require_core()?;
+    core.get_activity().map_err(ApiError::from)
+}
+
+// -----------------------------------------------------------------------------
+// 壳层命令（启动信息 / 窗口 / 设置 / 退出 / 数据目录 / 进程内自更新）
 // -----------------------------------------------------------------------------
 
 #[tauri::command]
@@ -2911,6 +2767,7 @@ pub async fn get_startup_info(
         ipc_key_file: state.paths.ipc_key_file.to_string_lossy().to_string(),
         endpoint: "in-process://keeper-core".into(),
         is_development: state.paths.is_development,
+        data_directory_from_env: state.paths.data_directory_from_env,
         initialized: state.paths.data_directory_initialized() || state.current_core().is_some(),
         bootstrap_warning: state.paths.bootstrap_warning.clone(),
         core_error: state.startup_error(),
@@ -2993,6 +2850,55 @@ pub fn hide_to_tray(app: AppHandle) -> Result<(), ApiError> {
     Ok(())
 }
 
+fn emit_exit_progress(
+    app: &AppHandle,
+    stage: &'static str,
+    message: &str,
+    started: Instant,
+    can_force: bool,
+) {
+    let _ = app.emit(
+        events::EXIT,
+        ExitProgressPayload {
+            stage,
+            message: message.to_string(),
+            elapsed_seconds: started.elapsed().as_secs(),
+            can_force,
+        },
+    );
+}
+
+fn try_begin_normal_exit(lifecycle: &AtomicU8) -> Result<bool, ApiError> {
+    loop {
+        match lifecycle.load(Ordering::Acquire) {
+            LIFECYCLE_IDLE | LIFECYCLE_UPDATING_CANCELLABLE => {
+                let current = lifecycle.load(Ordering::Acquire);
+                if matches!(current, LIFECYCLE_IDLE | LIFECYCLE_UPDATING_CANCELLABLE)
+                    && lifecycle
+                        .compare_exchange(
+                            current,
+                            LIFECYCLE_EXITING,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        )
+                        .is_ok()
+                {
+                    return Ok(true);
+                }
+            }
+            LIFECYCLE_UPDATING_COMMITTED => {
+                return Err(ApiError::new(
+                    codes::RESOURCE_BUSY,
+                    "正在提交并安装更新，无法中止，请等待安装完成",
+                    true,
+                ));
+            }
+            LIFECYCLE_EXITING => return Ok(false),
+            _ => return Ok(false),
+        }
+    }
+}
+
 #[tauri::command]
 #[specta::specta]
 pub async fn exit_all(
@@ -3000,15 +2906,58 @@ pub async fn exit_all(
     state: State<'_, Arc<CoreState>>,
     force: Option<bool>,
 ) -> Result<(), ApiError> {
-    // 幂等：普通退出仅允许首次调用负责排空并退出，避免重复点击跳过正在进行的排空清理。
-    if state.exiting.swap(true, Ordering::AcqRel) && force != Some(true) {
+    let started = Instant::now();
+    if force == Some(true) {
+        state.lifecycle.store(LIFECYCLE_EXITING, Ordering::Release);
+        emit_exit_progress(
+            &app,
+            "forcing",
+            "正在强制结束受管浏览器与代理并退出",
+            started,
+            false,
+        );
+        state.shutdown();
+        app.exit(0);
         return Ok(());
     }
-    if force != Some(true) {
-        state.shutdown_async().await;
-    } else {
-        state.shutdown();
+
+    // 互斥保护：更新已提交排空/安装后禁止普通退出抢跑破坏 scheduler.enabled；下载期允许取消退出；重复点击幂等。
+    if !try_begin_normal_exit(&state.lifecycle)? {
+        return Ok(());
     }
+
+    emit_exit_progress(
+        &app,
+        "draining",
+        "正在排空后台任务：取消排队项、关闭受管 Chrome 窗口",
+        started,
+        false,
+    );
+
+    let ticker_stop = Arc::new(AtomicBool::new(false));
+    let ticker_flag = Arc::clone(&ticker_stop);
+    let ticker_app = app.clone();
+    let ticker = tokio::spawn(async move {
+        while !ticker_flag.load(Ordering::Relaxed) {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            if ticker_flag.load(Ordering::Relaxed) {
+                break;
+            }
+            emit_exit_progress(
+                &ticker_app,
+                "waiting",
+                "正在等待核心释放数据库与 Profile 句柄",
+                started,
+                started.elapsed() >= Duration::from_secs(3),
+            );
+        }
+    });
+
+    state.shutdown_async().await;
+    ticker_stop.store(true, Ordering::Relaxed);
+    ticker.abort();
+
+    emit_exit_progress(&app, "done", "资源已释放，正在退出", started, false);
     app.exit(0);
     Ok(())
 }
@@ -3074,13 +3023,42 @@ pub fn new_command_id() -> String {
     uuid::Uuid::new_v4().to_string()
 }
 
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn self_update_supported() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        std::env::var_os("APPIMAGE").is_some()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        true
+    }
+}
+
+fn describe_activity_blockers(blockers: &[ActivityBlockerDto]) -> String {
+    if blockers.is_empty() {
+        return "未报告具体原因".into();
+    }
+    blockers
+        .iter()
+        .map(|b| {
+            let id = b.resource_id.trim();
+            if id.is_empty() {
+                b.kind.clone()
+            } else {
+                id.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("、")
+}
+
 #[tauri::command]
 #[specta::specta]
 pub async fn check_update(app: AppHandle) -> Result<UpdateStatus, ApiError> {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
-        #[cfg(target_os = "linux")]
-        if std::env::var_os("APPIMAGE").is_none() {
+        if !self_update_supported() {
             return Ok(UpdateStatus::simple(
                 "unsupported",
                 "该安装方式由系统包管理器升级（apt / dnf），应用内不检查更新",
@@ -3118,41 +3096,207 @@ pub async fn check_update(app: AppHandle) -> Result<UpdateStatus, ApiError> {
     }
 }
 
-#[tauri::command]
-#[specta::specta]
-pub async fn install_update() -> Result<(), ApiError> {
-    Err(ApiError::new(
-        codes::NOT_IMPLEMENTED,
-        "单进程自更新安装编排将在 P4 阶段接入",
-        false,
-    ))
+struct UpdateFlowGuard<'a> {
+    lifecycle: &'a AtomicU8,
 }
 
+impl<'a> UpdateFlowGuard<'a> {
+    fn acquire(lifecycle: &'a AtomicU8) -> Option<Self> {
+        lifecycle
+            .compare_exchange(
+                LIFECYCLE_IDLE,
+                LIFECYCLE_UPDATING_CANCELLABLE,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .ok()?;
+        Some(Self { lifecycle })
+    }
+
+    fn commit(&self) -> Result<(), ApiError> {
+        self.lifecycle
+            .compare_exchange(
+                LIFECYCLE_UPDATING_CANCELLABLE,
+                LIFECYCLE_UPDATING_COMMITTED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .map(|_| ())
+            .map_err(|_| ApiError::new(codes::CANCELLED, "应用正在退出，已中止本次更新安装", false))
+    }
+}
+
+impl Drop for UpdateFlowGuard<'_> {
+    fn drop(&mut self) {
+        let _ = self.lifecycle.compare_exchange(
+            LIFECYCLE_UPDATING_CANCELLABLE,
+            LIFECYCLE_IDLE,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+        let _ = self.lifecycle.compare_exchange(
+            LIFECYCLE_UPDATING_COMMITTED,
+            LIFECYCLE_IDLE,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+    }
+}
+
+/// 进程内自更新安装编排：预检 → 下载 → 提交排空与检查点 → 释放核心句柄 → 安装并重启。
 #[tauri::command]
 #[specta::specta]
-pub fn set_scheduler_tray_state(
+pub async fn install_update(
     app: AppHandle,
-    handles: State<'_, Arc<TrayHandles>>,
-    running: bool,
+    state: State<'_, Arc<CoreState>>,
 ) -> Result<(), ApiError> {
-    tray::apply_scheduler_state(&app, &handles, running)
-        .map_err(|error| ApiError::internal(error.to_string()))
-}
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        let _ = (&app, &state);
+        return Err(ApiError::internal("该平台不支持应用内更新"));
+    }
 
-/// 兜底通道：P1 阶段尚未迁入 `keeper-core` 的其余方法显式报错，绝不偷起 Node Agent。
-#[tauri::command]
-#[specta::specta]
-pub async fn agent_call(
-    method: String,
-    params: Option<JsonValue>,
-    command_id: Option<String>,
-) -> Result<JsonValue, ApiError> {
-    let _ = (params, command_id);
-    Err(ApiError::new(
-        codes::NOT_IMPLEMENTED,
-        format!("方法 {method} 将在后续单进程阶段（P3b~P4）迁移，当前阶段已启用账号、分组、设置、网络代理、接码邮箱、查套餐/优惠、打开网页、临时窗口、状态巡检与 BrowserRun 单进程链路"),
-        false,
-    ))
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        use tauri_plugin_updater::UpdaterExt;
+
+        if !self_update_supported() {
+            return Err(ApiError::new(
+                "UPDATE_UNSUPPORTED",
+                "该安装方式由系统包管理器升级（apt / dnf），不能在应用内安装更新",
+                false,
+            ));
+        }
+
+        let guard = UpdateFlowGuard::acquire(&state.lifecycle).ok_or_else(|| {
+            ApiError::new(
+                codes::RESOURCE_BUSY,
+                "更新或退出流程正在进行，请稍后重试",
+                true,
+            )
+        })?;
+
+        let report = |stage: InstallStage, percent: Option<u8>| {
+            let _ = app.emit(
+                events::UPDATE,
+                UpdateStatus {
+                    state: "installing".into(),
+                    message: stage.message().to_string(),
+                    version: None,
+                    notes: None,
+                    stage: Some(stage),
+                    percent,
+                    can_cancel: stage.can_cancel(),
+                },
+            );
+        };
+
+        // 1) 预检：有阻塞项时直接停止，不浪费一次完整下载。
+        report(InstallStage::Preflight, None);
+        if let Some(core) = state.current_core() {
+            let preflight = core
+                .prepare_update(false, Some("desktop-update"))
+                .await
+                .map_err(ApiError::from)?;
+            if !preflight.ready {
+                return Err(ApiError::new(
+                    codes::RESOURCE_BUSY,
+                    format!(
+                        "仍有阻塞项：{}",
+                        describe_activity_blockers(&preflight.blockers)
+                    ),
+                    true,
+                ));
+            }
+        }
+
+        // 2) 下载更新包。
+        report(InstallStage::Downloading, Some(0));
+        let updater = app
+            .updater()
+            .map_err(|error| ApiError::internal(error.to_string()))?;
+        let update = updater
+            .check()
+            .await
+            .map_err(|error| ApiError::internal(error.to_string()))?
+            .ok_or_else(|| ApiError::internal("当前没有可安装的更新"))?;
+
+        let total = Arc::new(AtomicU64::new(0));
+        let downloaded = Arc::new(AtomicU64::new(0));
+        let bytes = {
+            let app = app.clone();
+            let total = Arc::clone(&total);
+            let downloaded = Arc::clone(&downloaded);
+            update
+                .download(
+                    move |chunk, length| {
+                        if let Some(length) = length {
+                            total.store(length, Ordering::Relaxed);
+                        }
+                        let done =
+                            downloaded.fetch_add(chunk as u64, Ordering::Relaxed) + chunk as u64;
+                        let length = total.load(Ordering::Relaxed);
+                        let percent = (done * 100)
+                            .checked_div(length)
+                            .map(|value| value.min(100) as u8);
+                        let _ = app.emit(
+                            events::UPDATE,
+                            UpdateStatus {
+                                state: "installing".into(),
+                                message: InstallStage::Downloading.message().to_string(),
+                                version: None,
+                                notes: None,
+                                stage: Some(InstallStage::Downloading),
+                                percent,
+                                can_cancel: true,
+                            },
+                        );
+                    },
+                    || {},
+                )
+                .await
+                .map_err(|error| ApiError::internal(format!("下载更新失败：{error}")))?
+        };
+
+        // 3) 锁定不可取消提交态，并排空核心：保留 scheduler.enabled、完成数据库备份与 WAL checkpoint。
+        guard.commit()?;
+        if let Some(core) = state.current_core() {
+            report(InstallStage::Draining, None);
+            let drained = core
+                .prepare_update(true, Some("desktop-update"))
+                .await
+                .map_err(ApiError::from)?;
+            if !drained.ready || !drained.committed {
+                return Err(ApiError::new(
+                    codes::RESOURCE_BUSY,
+                    format!(
+                        "核心未能进入更新排空状态：{}",
+                        describe_activity_blockers(&drained.blockers)
+                    ),
+                    true,
+                ));
+            }
+
+            // 4) 释放核心：优雅收口受管进程与边车，并 Drop `Arc<KeeperCore>` 彻底释放 SQLite 文件句柄。
+            report(InstallStage::StoppingAgent, None);
+            drop(core);
+            if let Err(err) = state.shutdown_for_update().await {
+                state.reopen_core_after_failed_update(&app);
+                return Err(err);
+            }
+        }
+
+        // 5) 安装并按平台决定是否显式重启；若安装失败必须重新拉起核心避免界面停留在无核心死锁态。
+        report(InstallStage::Installing, None);
+        if let Err(error) = update.install(bytes) {
+            state.reopen_core_after_failed_update(&app);
+            return Err(ApiError::internal(format!("安装更新失败：{error}")));
+        }
+        if crate::update::needs_explicit_relaunch() {
+            app.restart();
+        }
+        Ok(())
+    }
 }
 
 /// 构造 `tauri-specta` Builder，统一注册全部壳层与核心命令。
@@ -3252,6 +3396,20 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
             core_icloud_stop,
             core_icloud_update_local,
             core_icloud_acknowledge,
+            core_profiles_scan,
+            core_profiles_clean_cache,
+            core_profiles_archive_orphan,
+            core_profiles_purge_orphan,
+            core_profiles_restore_archive,
+            core_profiles_purge_archive,
+            core_scheduler_get_state,
+            core_scheduler_start,
+            core_scheduler_stop,
+            core_operations_get,
+            core_operations_list_active,
+            core_operations_list,
+            core_queue_get_snapshot,
+            core_system_get_activity,
             get_startup_info,
             connect_agent,
             refresh_bootstrap,
@@ -3263,8 +3421,6 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
             new_command_id,
             check_update,
             install_update,
-            set_scheduler_tray_state,
-            agent_call,
         ])
 }
 
@@ -3320,6 +3476,54 @@ mod tests {
             checked_in, generated,
             "app/src/ipc/coreBindings.ts 与 Rust 命令定义漂移，请运行 UPDATE_SPECTA_BINDINGS=1 cargo test -p keeper-app exported_typescript_bindings_are_up_to_date 更新"
         );
+    }
+
+    #[test]
+    fn activity_blockers_summary_formats_resource_then_kind() {
+        let blockers = vec![
+            ActivityBlockerDto {
+                kind: "open-page".into(),
+                resource_id: "account-7".into(),
+                detail: JsonValue::Null,
+            },
+            ActivityBlockerDto {
+                kind: "operation".into(),
+                resource_id: "".into(),
+                detail: JsonValue::Null,
+            },
+        ];
+        assert_eq!(
+            describe_activity_blockers(&blockers),
+            "account-7、operation"
+        );
+        assert_eq!(describe_activity_blockers(&[]), "未报告具体原因");
+    }
+
+    #[test]
+    fn update_flow_guard_prevents_overlapping_update_and_exit() {
+        let lifecycle = AtomicU8::new(LIFECYCLE_IDLE);
+        {
+            let g1 = UpdateFlowGuard::acquire(&lifecycle).unwrap();
+            assert!(UpdateFlowGuard::acquire(&lifecycle).is_none());
+            // 已提交更新后必须拒绝普通退出，避免抢跑清掉 scheduler_enabled
+            g1.commit().unwrap();
+            let err = try_begin_normal_exit(&lifecycle).unwrap_err();
+            assert_eq!(err.code, codes::RESOURCE_BUSY);
+        }
+        assert_eq!(lifecycle.load(Ordering::Acquire), LIFECYCLE_IDLE);
+
+        // 下载期（尚未 commit）允许普通退出介入，且更新随后的 commit 必须感知取消
+        {
+            let g2 = UpdateFlowGuard::acquire(&lifecycle).unwrap();
+            assert!(try_begin_normal_exit(&lifecycle).unwrap());
+            // 重复退出调用幂等返回 false
+            assert!(!try_begin_normal_exit(&lifecycle).unwrap());
+            let commit_err = g2.commit().unwrap_err();
+            assert_eq!(commit_err.code, codes::CANCELLED);
+        }
+        // Drop 不得覆盖 EXITING 状态
+        assert_eq!(lifecycle.load(Ordering::Acquire), LIFECYCLE_EXITING);
+        assert!(UpdateFlowGuard::acquire(&lifecycle).is_none());
     }
 
     #[test]
@@ -3515,6 +3719,46 @@ mod tests {
         })
         .join()
         .expect("同步启动线程绝不能因缺少 Tokio reactor 而 panic");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn shutdown_for_update_propagates_non_convergence_and_core_can_reopen() {
+        let root = std::env::temp_dir().join(format!(
+            "keeper-bridge-update-fail-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let paths = AppPaths::from_roots(
+            root.join("config"),
+            root.join("data"),
+            root.join("cache"),
+            root.join("state"),
+            true,
+            None,
+        );
+        let state = CoreState::new(paths.clone(), DesktopSettings::default(), "0.2.21".into());
+        let core = state.try_open_core().unwrap();
+
+        let _stuck = core.operations().spawn_tracked(
+            "stuck-update-op",
+            OperationDeclareOptions::default(),
+            |_h| async move {
+                tokio::time::sleep(Duration::from_secs(12)).await;
+                Ok(TrackedOutcome::succeeded(None))
+            },
+        );
+        drop(core);
+
+        let err = state.shutdown_for_update().await.unwrap_err();
+        assert_eq!(err.code, codes::RESOURCE_BUSY);
+        assert!(state.current_core().is_none());
+
+        // 失败后必须能够重新打开核心并继续正常服务，而非卡死在 None 状态
+        let reopened = state.try_open_core().unwrap();
+        assert!(reopened.bootstrap().is_ok());
+        drop(reopened);
+        state.shutdown();
 
         let _ = std::fs::remove_dir_all(&root);
     }

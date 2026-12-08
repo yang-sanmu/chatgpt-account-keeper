@@ -1,28 +1,7 @@
 {
   "name": "chatgpt-account-keeper",
-  "version": "0.1.16",
-  "description": "多 ChatGPT 网页账号会话管理与定时对话工具（手动登录 + 持久化会话态）",
+  "private": true,
+  "description": "多 ChatGPT 网页账号会话管理与定时对话工具（单进程 Rust + Tauri）",
   "license": "AGPL-3.0-only",
-  "type": "module",
-  "scripts": {
-    "start:agent": "node src/agent/launcher.js",
-    "ipc:generate": "node scripts/generate-ipc-types.mjs",
-    "ipc:check": "node scripts/generate-ipc-types.mjs --check",
-    "test": "node --test --test-concurrency=4 \"test/**/*.test.js\"",
-    "test:node": "node --test --test-concurrency=4 \"test/**/*.test.js\""
-  },
-  "engines": {
-    "node": ">=24 <25"
-  },
-  "dependencies": {
-    "ajv": "8.20.0",
-    "ajv-formats": "3.0.1",
-    "better-sqlite3": "13.0.3",
-    "playwright-core": "1.61.1",
-    "ws": "^8.21.1",
-    "yaml": "2.9.0"
-  },
-  "devDependencies": {
-    "json-schema-to-typescript": "15.0.4"
-  }
+  "type": "module"
 }

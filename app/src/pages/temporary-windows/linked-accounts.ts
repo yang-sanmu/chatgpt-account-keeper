@@ -1,4 +1,4 @@
-import type { TemporaryWindowSiteAccounts } from "@/ipc/generated";
+import type { TemporaryWindowSiteAccounts } from "@/ipc/types";
 
 export interface WindowWithLinkedAccounts {
   id: string;

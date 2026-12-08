@@ -37,6 +37,7 @@ use crate::mail::{
     generate_totp_now, normalize_email_address, totp_seconds_remaining, ImapConfig,
     PromoCheckOutcome, SharedInboxRegistry, WaitOtpRequest,
 };
+use crate::runtime::queue::{QueueExecutionContext, QueueStage};
 use crate::storage::repository::AccountCredentials;
 
 const CHATGPT_LOGIN_URL: &str = "https://chatgpt.com/auth/login";
@@ -1349,6 +1350,53 @@ where
     })
 }
 
+/// 统一后台队列调用的单账号自动重登入口（支持外部持锁、Chrome 槽与分阶段上报）。
+#[allow(clippy::too_many_arguments)]
+pub async fn relogin_single_account_with_queue(
+    ctx: &InspectAccountContext<'_>,
+    account_id: &str,
+    proxy_id_override: Option<&str>,
+    force: bool,
+    headless_override: Option<bool>,
+    operation_id: Option<String>,
+    queue_ctx: Option<&QueueExecutionContext>,
+    cancel: &CancellationToken,
+) -> Result<(Option<String>, Option<String>), CoreError> {
+    let trimmed_override = proxy_id_override.map(str::trim).filter(|s| !s.is_empty());
+    match trimmed_override {
+        Some(pid) => {
+            ctx.proxies
+                .with_plan_proxy(pid, Some(cancel), |proxy_url| {
+                    relogin_single_account_inner(
+                        ctx,
+                        account_id,
+                        Some(proxy_url),
+                        force,
+                        headless_override,
+                        operation_id,
+                        queue_ctx,
+                        cancel,
+                    )
+                })
+                .await
+        }
+        None => {
+            relogin_single_account_inner(
+                ctx,
+                account_id,
+                None,
+                force,
+                headless_override,
+                operation_id,
+                queue_ctx,
+                cancel,
+            )
+            .await
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn relogin_single_account(
     ctx: &InspectAccountContext<'_>,
     account_id: &str,
@@ -1356,6 +1404,30 @@ async fn relogin_single_account(
     force: bool,
     headless_override: Option<bool>,
     operation_id: Option<String>,
+    cancel: &CancellationToken,
+) -> Result<(Option<String>, Option<String>), CoreError> {
+    relogin_single_account_inner(
+        ctx,
+        account_id,
+        override_proxy_url,
+        force,
+        headless_override,
+        operation_id,
+        None,
+        cancel,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn relogin_single_account_inner(
+    ctx: &InspectAccountContext<'_>,
+    account_id: &str,
+    override_proxy_url: Option<String>,
+    force: bool,
+    headless_override: Option<bool>,
+    operation_id: Option<String>,
+    queue_ctx: Option<&QueueExecutionContext>,
     cancel: &CancellationToken,
 ) -> Result<(Option<String>, Option<String>), CoreError> {
     let (account, credentials, imap_config, effective_headless, promo_check_enabled) = {
@@ -1382,10 +1454,34 @@ async fn relogin_single_account(
         )
     };
 
-    let _lock_guard = match ctx.locks.try_acquire(account_id) {
-        Ok(g) => g,
-        Err(err) => return Ok((None, Some(err.message))),
+    let _lock_guard = if queue_ctx.is_some() {
+        None
+    } else {
+        match ctx.locks.try_acquire(account_id) {
+            Ok(g) => Some(g),
+            Err(err) => return Ok((None, Some(err.message))),
+        }
     };
+
+    let pre_acquired_slot = if let Some(qctx) = queue_ctx {
+        qctx.set_stage(QueueStage::WaitingChrome, Some("等待 Chrome 槽".into()));
+        let slot = qctx
+            .slots
+            .acquire_chrome_slot(!effective_headless, cancel, Some(account_id.to_string()))
+            .await?;
+        if cancel.is_cancelled() {
+            return Err(CoreError::new(codes::CANCELLED, "自动重登已取消", false));
+        }
+        qctx.revalidate()?;
+        qctx.set_stage(QueueStage::Launching, Some("正在启动 Chrome".into()));
+        Some(slot)
+    } else {
+        None
+    };
+
+    let effective_source = queue_ctx
+        .map(|q| q.effective_source().as_str().to_string())
+        .unwrap_or_else(|| "manual".into());
 
     let (_, spec) = ctx
         .launcher
@@ -1394,7 +1490,7 @@ async fn relogin_single_account(
                 account_id,
                 headless: effective_headless,
                 purpose: "status-check",
-                effective_source: Some("manual".into()),
+                effective_source: Some(effective_source),
                 operation_id,
                 override_proxy_url,
                 proxy_bypass: Vec::new(),
@@ -1403,7 +1499,28 @@ async fn relogin_single_account(
         )
         .await?;
 
-    let handle = ctx.launcher.launch_automation(spec, cancel).await?;
+    let handle = match ctx
+        .launcher
+        .launch_automation_with_slot(spec, pre_acquired_slot, cancel)
+        .await
+    {
+        Ok(h) => h,
+        Err((err, close_reason)) => {
+            if cancel.is_cancelled()
+                || matches!(
+                    close_reason.as_deref(),
+                    Some("user-requested" | "app-shutdown" | "relogin-cancelled")
+                )
+            {
+                return Err(CoreError::new(codes::CANCELLED, "自动重登已取消", false));
+            }
+            return Err(err);
+        }
+    };
+    if let Some(qctx) = queue_ctx {
+        qctx.attach_browser_run(&handle.run_id);
+        qctx.set_stage(QueueStage::Running, Some("正在自动重登".into()));
+    }
     let home_url = read_chatgpt_url(ctx.data_dir, ctx.resource_root);
 
     let (relogin_outcome, promo_eval) = async {

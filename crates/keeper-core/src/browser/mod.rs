@@ -24,12 +24,14 @@ pub mod temporary_windows;
 pub use auto_relogin::{
     auto_relogin_on_session, auto_relogin_on_session_with_hook, classify_blocked_account,
     classify_human_challenge, classify_network_error, classify_signup_flow, relogin_accounts_batch,
-    should_attempt_auto_relogin, AutoReloginConfig, AutoReloginOutcome, ReloginPageSignals,
+    relogin_single_account_with_queue, should_attempt_auto_relogin, AutoReloginConfig,
+    AutoReloginOutcome, ReloginPageSignals,
 };
 pub use chat::{
-    commit_window, extract_next_question, read_conversation_state, run_account_once, run_agent,
-    select_set_for_account, send_prompt, validate_selector_config, AgentRunResult, ChatError,
-    RunAccountContext, SelectorsConfig, SendPromptOptions, SendPromptOutcome,
+    commit_window, extract_next_question, read_conversation_state, run_account_once,
+    run_account_once_with_options, run_agent, select_set_for_account, send_prompt,
+    validate_selector_config, AgentRunResult, ChatError, RunAccountContext, RunAccountOptions,
+    SelectorsConfig, SendPromptOptions, SendPromptOutcome,
 };
 pub use environment::{
     build_environment_snapshot, inherited_environment, is_environment_pending, normalize_locale,
@@ -47,7 +49,8 @@ pub use icloud::{
     IcloudManagerOptions, ICLOUD_HOME_URL, ICLOUD_PROFILE_REL, ICLOUD_RESOURCE_ID,
 };
 pub use inspection::{
-    inspect_accounts_batch, read_account_status_dto, refresh_account_status, should_backfill_plan,
+    inspect_accounts_batch, read_account_status_dto, refresh_account_status,
+    refresh_account_status_with_queue, should_backfill_plan, status_refresh_failure,
     InspectAccountContext,
 };
 pub use launcher::{
@@ -65,8 +68,8 @@ pub use profile_prefs::apply_webrtc_profile_policy;
 pub use promo::{evaluate_promo_probe, probe_promo_and_plan_on_automation, PromoProbeEvaluation};
 pub use runs::{BrowserRunRegistry, RegisterRunInput};
 pub use selector_check::{
-    check_selectors_for_account, probe_selectors, summarize_selector_report, SelectorCheckReport,
-    SelectorGroupProbe,
+    check_selectors_for_account, check_selectors_for_account_with_queue, probe_selectors,
+    summarize_selector_report, SelectorCheckReport, SelectorGroupProbe,
 };
 pub use session_policy::{
     clear_session_on_automation, prepare_session_for_login, should_clear_session_before_login,

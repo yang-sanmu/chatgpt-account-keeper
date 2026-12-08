@@ -2434,14 +2434,8 @@ dependencies = [
 name = "keeper-app"
 version = "0.2.21"
 dependencies = [
- "base64 0.22.1",
- "futures-util",
  "hex",
  "keeper-core",
- "libc",
- "log",
- "rand 0.9.5",
- "reqwest",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -2457,10 +2451,7 @@ dependencies = [
  "tauri-plugin-window-state",
  "tauri-specta",
  "thiserror 2.0.21",
- "time",
  "tokio",
- "tokio-tungstenite",
- "tokio-util",
  "uuid",
  "windows",
 ]

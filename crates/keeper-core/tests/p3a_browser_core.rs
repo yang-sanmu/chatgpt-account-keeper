@@ -91,6 +91,7 @@ async fn browser_run_registry_pre_register_forget_and_close() {
         profile_path: None,
         headless: true,
         engine: BrowserEngine::Chrome,
+        chrome_slot: None,
     });
     assert_eq!(reg.list().chrome_occupancy, 1);
     reg.forget_unstarted(&unstarted.browser_run_id, "launch-failed");
@@ -108,6 +109,7 @@ async fn browser_run_registry_pre_register_forget_and_close() {
         profile_path: Some("profiles/acc-2".into()),
         headless: false,
         engine: BrowserEngine::Chrome,
+        chrome_slot: None,
     });
 
     #[cfg(windows)]
@@ -562,6 +564,7 @@ async fn browser_run_concurrent_close_never_hangs() {
             profile_path: None,
             headless: false,
             engine: BrowserEngine::Chrome,
+            chrome_slot: None,
         });
         let r1 = Arc::clone(&reg);
         let r2 = Arc::clone(&reg);

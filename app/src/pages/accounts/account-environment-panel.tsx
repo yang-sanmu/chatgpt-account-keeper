@@ -1,7 +1,7 @@
 import * as React from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { agentCall, newCommandId, normalizeApiError } from "@/ipc/bridge";
-import type { EnvironmentStateResult } from "@/ipc/generated";
+import type { EnvironmentStateResult } from "@/ipc/types";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Button } from "@/components/ui/button";

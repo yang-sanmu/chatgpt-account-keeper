@@ -169,6 +169,9 @@ impl IcloudManager {
 
     /// 启动后台自动排期与待核对重试协程（在 Tokio runtime 中调用）。
     pub fn start_scheduler(self: &Arc<Self>) {
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
         let mut slot = match self.scheduler_abort.lock() {
             Ok(g) => g,
             Err(_) => return,
@@ -177,7 +180,7 @@ impl IcloudManager {
             return;
         }
         let mgr = Arc::clone(self);
-        let task = tokio::spawn(async move {
+        let task = handle.spawn(async move {
             loop {
                 if mgr.stopping.load(Ordering::SeqCst) || mgr.cancel.is_cancelled() {
                     break;
@@ -222,6 +225,21 @@ impl IcloudManager {
             }
         });
         *slot = Some(task.abort_handle());
+    }
+
+    /// 更新排空期暂停/恢复 iCloud 写入与后台自动排期（不改写配置中的 `enabled`）。
+    pub fn set_draining(self: &Arc<Self>, draining: bool) {
+        self.stopping.store(draining, Ordering::SeqCst);
+        if draining {
+            self.schedule_notify.notify_waiters();
+            if let Ok(mut slot) = self.scheduler_abort.lock() {
+                if let Some(handle) = slot.take() {
+                    handle.abort();
+                }
+            }
+        } else {
+            self.start_scheduler();
+        }
     }
 
     pub fn now(&self) -> i64 {
@@ -317,7 +335,14 @@ impl IcloudManager {
     }
 
     pub fn save_config(&self, raw_input: &Value) -> Result<IcloudStateDto, CoreError> {
-        if self.stopping.load(Ordering::SeqCst) || self.busy.load(Ordering::SeqCst) {
+        if self.stopping.load(Ordering::SeqCst) {
+            return Err(CoreError::new(
+                codes::AGENT_DRAINING,
+                "核心正在排空准备更新或退出，暂时拒绝写入",
+                false,
+            ));
+        }
+        if self.busy.load(Ordering::SeqCst) {
             return Err(busy_error());
         }
         let now = self.now();
@@ -460,6 +485,13 @@ impl IcloudManager {
         &self,
         input: &IcloudLocalUpdateInput,
     ) -> Result<IcloudStateDto, CoreError> {
+        if self.stopping.load(Ordering::SeqCst) {
+            return Err(CoreError::new(
+                codes::AGENT_DRAINING,
+                "核心正在排空准备更新或退出，暂时拒绝写入",
+                false,
+            ));
+        }
         if input.ids.is_empty() || input.ids.len() > 10_000 {
             return Err(CoreError::validation("无效的邮箱属性更新"));
         }
@@ -513,6 +545,13 @@ impl IcloudManager {
     }
 
     pub fn acknowledge(&self) -> Result<IcloudStateDto, CoreError> {
+        if self.stopping.load(Ordering::SeqCst) {
+            return Err(CoreError::new(
+                codes::AGENT_DRAINING,
+                "核心正在排空准备更新或退出，暂时拒绝写入",
+                false,
+            ));
+        }
         if self.busy.load(Ordering::SeqCst) {
             return Err(busy_error());
         }

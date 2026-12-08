@@ -1,7 +1,7 @@
 import { beforeEach, expect, it } from "vitest";
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { tauri } from "@/test/harness";
-import type { EnvironmentStateResult } from "@/ipc/generated";
+import type { EnvironmentStateResult } from "@/ipc/types";
 import { AccountEnvironmentPanel } from "../account-environment-panel";
 
 function result(mode: "inherit" | "fixed" = "inherit", version = 0): EnvironmentStateResult {

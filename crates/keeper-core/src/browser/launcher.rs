@@ -28,6 +28,9 @@ use crate::network::connection_mode::NetworkMode;
 use crate::network::geo::{preview_group_region, LaunchRegion};
 use crate::network::ProxyManager;
 use crate::process::{launch as launch_process, LaunchRequest, StdioMode};
+use crate::runtime::slots::{
+    ChromeSlotGuard, SlotManager, DEFAULT_CHROME_SLOTS, DEFAULT_WORK_SLOTS,
+};
 use crate::storage::repository::KeeperRepository;
 use crate::storage::sealing::SealingBox;
 
@@ -189,6 +192,7 @@ impl ManualBrowserHandle {
 
 pub struct BrowserLauncher {
     runs: Arc<BrowserRunRegistry>,
+    slots: Arc<SlotManager>,
     identity_cache: Arc<HeadlessIdentityCache>,
     repo: Arc<Mutex<KeeperRepository>>,
     sealing: SealingBox,
@@ -207,8 +211,33 @@ impl BrowserLauncher {
         proxies: Arc<ProxyManager>,
         data_dir: PathBuf,
     ) -> Self {
+        Self::with_slots(
+            runs,
+            Arc::new(SlotManager::new(
+                DEFAULT_WORK_SLOTS,
+                DEFAULT_CHROME_SLOTS,
+                Duration::ZERO,
+            )),
+            identity_cache,
+            repo,
+            sealing,
+            proxies,
+            data_dir,
+        )
+    }
+
+    pub fn with_slots(
+        runs: Arc<BrowserRunRegistry>,
+        slots: Arc<SlotManager>,
+        identity_cache: Arc<HeadlessIdentityCache>,
+        repo: Arc<Mutex<KeeperRepository>>,
+        sealing: SealingBox,
+        proxies: Arc<ProxyManager>,
+        data_dir: PathBuf,
+    ) -> Self {
         Self {
             runs,
+            slots,
             identity_cache,
             repo,
             sealing,
@@ -544,6 +573,16 @@ impl BrowserLauncher {
         spec: LaunchSpec,
         cancel: &CancellationToken,
     ) -> Result<AutomationBrowserHandle, (CoreError, Option<String>)> {
+        self.launch_automation_with_slot(spec, None, cancel).await
+    }
+
+    /// 启动自动化浏览器，支持复用后台队列预先取得的 `ChromeSlotGuard`；未预取时按有头=交互优先、无头=后台队列向 `SlotManager` 申请槽位并走错峰许可。
+    pub async fn launch_automation_with_slot(
+        &self,
+        spec: LaunchSpec,
+        pre_acquired_slot: Option<ChromeSlotGuard>,
+        cancel: &CancellationToken,
+    ) -> Result<AutomationBrowserHandle, (CoreError, Option<String>)> {
         if self.is_shutting_down() {
             return Err((
                 CoreError::new(
@@ -560,6 +599,19 @@ impl BrowserLauncher {
                 None,
             ));
         }
+
+        let chrome_slot = match pre_acquired_slot {
+            Some(slot) => slot,
+            None => self
+                .slots
+                .acquire_chrome_slot(!spec.headless, cancel, Some(spec.account_id.clone()))
+                .await
+                .map_err(|e| (e, None))?,
+        };
+        self.slots
+            .await_launch_permit(cancel)
+            .await
+            .map_err(|e| (e, None))?;
 
         std::fs::create_dir_all(&spec.user_data_dir).map_err(|e| {
             (
@@ -594,7 +646,7 @@ impl BrowserLauncher {
         };
         let not_before = SystemTime::now();
 
-        // 先登记再启动
+        // 先登记再启动（将 ChromeSlotGuard 所有权移交 BrowserRunRegistry，直到进程树确认归零才释放）
         let registered = self.runs.register(RegisterRunInput {
             account_id: spec.account_id.clone(),
             operation_id: spec.operation_id.clone(),
@@ -603,6 +655,7 @@ impl BrowserLauncher {
             profile_path: Some(spec.user_data_dir.to_string_lossy().into_owned()),
             headless: spec.headless,
             engine: BrowserEngine::Chrome,
+            chrome_slot: Some(chrome_slot),
         });
         let run_id = registered.browser_run_id.clone();
 
@@ -769,6 +822,12 @@ impl BrowserLauncher {
             ));
         }
 
+        let chrome_slot = self
+            .slots
+            .acquire_chrome_slot(true, cancel, Some(spec.account_id.clone()))
+            .await?;
+        self.slots.await_launch_permit(cancel).await?;
+
         std::fs::create_dir_all(&spec.user_data_dir)
             .map_err(|e| CoreError::internal(format!("创建 Profile 目录失败：{e}")))?;
         apply_webrtc_profile_policy(&spec.user_data_dir)?;
@@ -789,6 +848,7 @@ impl BrowserLauncher {
             profile_path: Some(spec.user_data_dir.to_string_lossy().into_owned()),
             headless: false,
             engine: spec.engine,
+            chrome_slot: Some(chrome_slot),
         });
         let run_id = registered.browser_run_id.clone();
 

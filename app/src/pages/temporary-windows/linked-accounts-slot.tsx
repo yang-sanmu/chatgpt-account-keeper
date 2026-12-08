@@ -3,7 +3,7 @@ import { ChevronDown, Copy, Pencil, Users } from "lucide-react";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
-import type { TemporaryWindowSiteAccounts } from "@/ipc/generated";
+import type { TemporaryWindowSiteAccounts } from "@/ipc/types";
 import { isAccountHighlighted, isSiteHighlighted } from "./linked-accounts";
 
 interface LinkedAccountsSlotProps {

@@ -12,7 +12,6 @@ import type {
   DataRootCheck,
   DesktopSettings,
   ExitProgress,
-  MigrationProgress,
   PromoEligibility,
   StartupInfo,
   UpdateStatus,
@@ -24,41 +23,44 @@ import { TAURI_EVENTS } from "./constants";
 import {
   commands as coreCommands,
   type AccountCredentialsInput as CoreAccountCredentialsInput,
+  type AccountInspectInput as CoreAccountInspectInput,
   type AccountPatch as CoreAccountPatch,
   type AccountPlanQueryInput as CoreAccountPlanQueryInput,
   type AccountPromoQueryInput as CoreAccountPromoQueryInput,
-  type AddSubscriptionsInput as CoreAddSubscriptionsInput,
-  type AppSettingsPatch as CoreAppSettingsPatch,
-  type CreateAccountInput as CoreCreateAccountInput,
-  type CreateGroupInput as CoreCreateGroupInput,
-  type CustomProxyDetailsDto as CoreCustomProxyDetailsDto,
-  type GroupPatch as CoreGroupPatch,
-  type ImportCustomProxyInput as CoreImportCustomProxyInput,
-  type JsonValue as CoreJsonValue,
-  type MailSettingsPatch as CoreMailSettingsPatch,
-  type MailTestInput as CoreMailTestInput,
-  type NetworkConfig as CoreNetworkConfig,
-  type RefreshSubscriptionsInput as CoreRefreshSubscriptionsInput,
-  type SaveCustomConfigInput as CoreSaveCustomConfigInput,
-  type SetNodeDirectOutboundInput as CoreSetNodeDirectOutboundInput,
-  type TestAllNodesInput as CoreTestAllNodesInput,
-  type AccountInspectInput as CoreAccountInspectInput,
   type AccountRefreshStatusInput as CoreAccountRefreshStatusInput,
   type AccountReloginInput as CoreAccountReloginInput,
+  type AddSubscriptionsInput as CoreAddSubscriptionsInput,
+  type AppSettingsPatch as CoreAppSettingsPatch,
   type ChromeProfileImportParamsInput as CoreChromeProfileImportParamsInput,
   type ChromeProfileScanParamsInput as CoreChromeProfileScanParamsInput,
   type ConversationUpsertInput as CoreConversationUpsertInput,
+  type CreateAccountInput as CoreCreateAccountInput,
+  type CreateGroupInput as CoreCreateGroupInput,
+  type CustomProxyDetailsDto as CoreCustomProxyDetailsDto,
   type EnvironmentResetInput as CoreEnvironmentResetInput,
   type EnvironmentUpdateInput as CoreEnvironmentUpdateInput,
+  type GroupPatch as CoreGroupPatch,
   type HistoryQueryInput as CoreHistoryQueryInput,
   type IcloudDeleteInput as CoreIcloudDeleteInput,
   type IcloudLocalUpdateInput as CoreIcloudLocalUpdateInput,
+  type ImportCustomProxyInput as CoreImportCustomProxyInput,
+  type JsonValue as CoreJsonValue,
   type LoginStartInput as CoreLoginStartInput,
+  type MailSettingsPatch as CoreMailSettingsPatch,
+  type MailTestInput as CoreMailTestInput,
+  type NetworkConfig as CoreNetworkConfig,
+  type OperationListInput as CoreOperationListInput,
+  type ProfileCleanInput as CoreProfileCleanInput,
+  type RefreshSubscriptionsInput as CoreRefreshSubscriptionsInput,
+  type RemoveAccountInput as CoreRemoveAccountInput,
+  type SaveCustomConfigInput as CoreSaveCustomConfigInput,
   type SelectorCheckInput as CoreSelectorCheckInput,
+  type SetNodeDirectOutboundInput as CoreSetNodeDirectOutboundInput,
   type TemporaryWindowClearDataInput as CoreTemporaryWindowClearDataInput,
   type TemporaryWindowHomepagePresetAddInput as CoreTemporaryWindowHomepagePresetAddInput,
   type TemporaryWindowRestoreInput as CoreTemporaryWindowRestoreInput,
   type TemporaryWindowSaveInput as CoreTemporaryWindowSaveInput,
+  type TestAllNodesInput as CoreTestAllNodesInput,
   type UpdateSubscriptionInput as CoreUpdateSubscriptionInput,
 } from "./coreBindings";
 
@@ -91,11 +93,11 @@ export function normalizeApiError(error: unknown): ApiError {
   };
 }
 
-// 统一业务 IPC 通道：P1~P2 账号/分组/设置/网络代理/接码邮箱与查套餐直连 tauri-specta 强类型命令，其余方法走显式未迁移通道
+// 统一业务调用通道：全部方法直连单进程 tauri-specta 强类型命令
 export async function agentCall<M extends IpcMethod>(
   method: M,
   params: IpcParams<M>,
-  commandId?: string
+  _commandId?: string
 ): Promise<IpcResult<M>> {
   try {
     const raw = (params ?? {}) as Record<string, unknown>;
@@ -111,10 +113,13 @@ export async function agentCall<M extends IpcMethod>(
           String(raw.id ?? ""),
           (raw.patch ?? {}) as CoreAccountPatch
         )) as unknown as IpcResult<M>;
-      case "accounts.remove":
-        return (await coreCommands.coreRemoveAccount(
-          String(raw.id ?? "")
-        )) as unknown as IpcResult<M>;
+      case "accounts.remove": {
+        const input: CoreRemoveAccountInput = {
+          id: String(raw.id ?? ""),
+          ...(typeof raw.profileAction === "string" ? { profileAction: raw.profileAction } : {}),
+        };
+        return (await coreCommands.coreRemoveAccount(input)) as unknown as IpcResult<M>;
+      }
       case "groups.list":
         return (await coreCommands.coreListGroups()) as unknown as IpcResult<M>;
       case "groups.create":
@@ -419,12 +424,58 @@ export async function agentCall<M extends IpcMethod>(
         )) as unknown as IpcResult<M>;
       case "icloud.acknowledge":
         return (await coreCommands.coreIcloudAcknowledge()) as unknown as IpcResult<M>;
-      default:
-        return (await coreCommands.agentCall(
-          method,
-          (params ?? null) as CoreJsonValue | null,
-          commandId ?? null
+      case "profiles.scan":
+        return (await coreCommands.coreProfilesScan()) as unknown as IpcResult<M>;
+      case "profiles.cleanCache":
+        return (await coreCommands.coreProfilesCleanCache(
+          raw as CoreProfileCleanInput
         )) as unknown as IpcResult<M>;
+      case "profiles.archiveOrphan":
+        return (await coreCommands.coreProfilesArchiveOrphan(
+          String(raw.name ?? "")
+        )) as unknown as IpcResult<M>;
+      case "profiles.purgeOrphan":
+        return (await coreCommands.coreProfilesPurgeOrphan(
+          String(raw.name ?? "")
+        )) as unknown as IpcResult<M>;
+      case "profiles.restoreArchive":
+        return (await coreCommands.coreProfilesRestoreArchive(
+          String(raw.name ?? "")
+        )) as unknown as IpcResult<M>;
+      case "profiles.purgeArchive":
+        return (await coreCommands.coreProfilesPurgeArchive(
+          String(raw.name ?? "")
+        )) as unknown as IpcResult<M>;
+      case "scheduler.getState":
+        return (await coreCommands.coreSchedulerGetState()) as unknown as IpcResult<M>;
+      case "scheduler.start":
+        return (await coreCommands.coreSchedulerStart()) as unknown as IpcResult<M>;
+      case "scheduler.stop":
+        return (await coreCommands.coreSchedulerStop()) as unknown as IpcResult<M>;
+      case "operations.get":
+        return (await coreCommands.coreOperationsGet(
+          String(raw.id ?? "")
+        )) as unknown as IpcResult<M>;
+      case "operations.listActive":
+        return (await coreCommands.coreOperationsListActive()) as unknown as IpcResult<M>;
+      case "operations.list":
+        return (await coreCommands.coreOperationsList(
+          raw as CoreOperationListInput
+        )) as unknown as IpcResult<M>;
+      case "queue.getSnapshot":
+        return (await coreCommands.coreQueueGetSnapshot()) as unknown as IpcResult<M>;
+      case "system.getActivity":
+        return (await coreCommands.coreSystemGetActivity()) as unknown as IpcResult<M>;
+      case "system.bootstrap":
+        return (await coreCommands.coreBootstrap()) as unknown as IpcResult<M>;
+      default: {
+        const unhandled: never = method;
+        throw {
+          code: "NOT_IMPLEMENTED",
+          message: `未实现的单进程核心命令：${String(unhandled)}`,
+          retryable: false,
+        } satisfies ApiError;
+      }
     }
   } catch (error) {
     throw normalizeApiError(error);
@@ -445,7 +496,6 @@ export async function newCommandId(): Promise<string> {
   try {
     return await coreCommands.newCommandId();
   } catch {
-    // 降级为前端 UUID 生成，保证即便 Rust 桥接抖动也不影响幂等性传递
     return "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(/[xy]/g, (c) => {
       const r = (Math.random() * 16) | 0;
       const v = c === "x" ? r : (r & 0x3) | 0x8;
@@ -556,15 +606,6 @@ export async function installUpdate(): Promise<void> {
   }
 }
 
-// 同步调度状态到系统托盘菜单
-export async function setSchedulerTrayState(running: boolean): Promise<void> {
-  try {
-    await coreCommands.setSchedulerTrayState(running);
-  } catch {
-    // 托盘更新属于辅助通知，出错不应阻断主业务流程
-  }
-}
-
 // 账号原始对象字段兼容归一化
 export function normalizeAccount(raw: unknown): Account {
   const r = (typeof raw === "object" && raw !== null ? raw : {}) as Record<string, unknown>;
@@ -578,18 +619,14 @@ export function normalizeAccount(raw: unknown): Account {
   const minWindows = typeof r.minWindows === "number" && r.minWindows >= 1 ? r.minWindows : 1;
   const maxWindows = typeof r.maxWindows === "number" && r.maxWindows >= 1 ? r.maxWindows : 1;
 
-  // 状态字段：可能来自 status、state 或 loggedIn
   let status = "unknown";
   if (typeof r.status === "string" && r.status.length > 0) {
     status = r.status;
   } else if (typeof r.state === "string" && r.state.length > 0) {
     status = r.state;
   } else if (Object.hasOwn(r, "state") && r.state === null) {
-    // 尚未检查不等于退出；loggedIn=false 在新协议中也用于未确认的状态。
     status = "unknown";
   } else if (r.loggedIn === false) {
-    // loggedIn 只能区分登录/未登录，对应 Agent 的 out。不要合成 needs_login：
-    // 那个值 Agent 从来不发（真实取值见 src/health.js），造出来只会多一个没人认识的状态。
     status = "out";
   } else if (r.loggedIn === true) {
     status = "ok";
@@ -709,7 +746,6 @@ export async function subscribeTauriEvents(handlers: {
   onBootstrap?: (snapshot: BootstrapSnapshot) => void;
   onAgentEvent?: (event: AgentEventEnvelope) => void;
   onConnection?: (conn: ConnectionSnapshot) => void;
-  onMigration?: (progress: MigrationProgress) => void;
   onUpdate?: (update: UpdateStatus) => void;
   onTrayAction?: (action: string) => void;
   onCloseRequested?: () => void;
@@ -737,14 +773,6 @@ export async function subscribeTauriEvents(handlers: {
     unlisteners.push(
       await listen<ConnectionSnapshot>(TAURI_EVENTS.CONNECTION, (e) => {
         handlers.onConnection?.(e.payload);
-      })
-    );
-  }
-
-  if (handlers.onMigration) {
-    unlisteners.push(
-      await listen<MigrationProgress>(TAURI_EVENTS.MIGRATION, (e) => {
-        handlers.onMigration?.(e.payload);
       })
     );
   }

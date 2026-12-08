@@ -6,7 +6,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { agentCall } from "@/ipc/bridge";
 import { notify } from "@/lib/notify";
-import type { HistoryEntryResult } from "@/ipc/generated";
+import type { HistoryEntryResult } from "@/ipc/types";
 
 /// 一次取多少条。
 ///

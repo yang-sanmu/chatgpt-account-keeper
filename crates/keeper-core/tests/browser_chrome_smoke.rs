@@ -352,6 +352,7 @@ async fn real_chrome_headless_identity_scripts_manual_and_job_hard_kill_smoke() 
         profile_path: Some(kill_profile.to_string_lossy().into_owned()),
         headless: true,
         engine: BrowserEngine::Chrome,
+        chrome_slot: None,
     });
     let mut kill_req = LaunchRequest::new(&chrome_path);
     kill_req.arguments = [

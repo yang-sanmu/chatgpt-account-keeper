@@ -3,9 +3,9 @@
 Builds an unsigned Windows Tauri inspection candidate on this machine.
 
 .DESCRIPTION
-Uses the same pinned private Node, Agent resource layout, package verifier and
-Tauri updater signature as the four-platform workflow. It cannot create or
-publish a GitHub Release and does not satisfy macOS/Linux acceptance gates.
+Uses the same single-process Rust/Tauri core, pinned mihomo resource layout, package verifier and
+Tauri updater signature as the four-platform workflow. It cannot create or publish a GitHub Release
+and does not satisfy macOS/Linux acceptance gates.
 #>
 [CmdletBinding()]
 param(
@@ -23,7 +23,6 @@ $ErrorActionPreference = 'Stop'
 $repositoryRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 $artifactRoot = Join-Path $repositoryRoot 'artifacts'
 $runtimeRoot = Join-Path $artifactRoot 'local-runtime-win-x64'
-$brokerRoot = Join-Path $artifactRoot 'local-chrome-launcher'
 $targetRoot = Join-Path $artifactRoot 'local-tauri-target-win-x64'
 $outputRoot = Join-Path $artifactRoot "local-tauri-win-x64-$Version"
 $resourceRoot = Join-Path $repositoryRoot 'app\src-tauri\release-resources'
@@ -61,7 +60,6 @@ function Invoke-Native {
 
 $node = Resolve-Tool 'node.exe'
 $npm = Resolve-Tool 'npm.cmd'
-$dotnet = Resolve-Tool 'dotnet.exe'
 $cargo = Resolve-Tool 'cargo.exe'
 
 if ([string]::IsNullOrWhiteSpace($env:TAURI_SIGNING_PRIVATE_KEY)) {
@@ -88,58 +86,38 @@ if (-not $AllowDirty) {
 Invoke-Native $node @('scripts/verify-release-version.mjs', $Version) 'Release version verification failed'
 
 Reset-WorkspaceDirectory $runtimeRoot
-Reset-WorkspaceDirectory $brokerRoot
 Reset-WorkspaceDirectory $targetRoot
 Reset-WorkspaceDirectory $outputRoot
 Reset-WorkspaceDirectory $resourceRoot
 
-Invoke-Native $npm @('ci', '--ignore-scripts', '--no-audit', '--no-fund') 'Agent dependency installation failed'
 Invoke-Native $npm @('ci', '--prefix', 'app', '--ignore-scripts', '--no-audit', '--no-fund') 'Tauri frontend dependency installation failed'
-Invoke-Native $dotnet @('publish', 'tools/chrome-launcher/ChromeLauncher.csproj', '-c', 'Release', '-r', 'win-x64', '-o', $brokerRoot) 'chrome-launcher publish failed'
 
 if (-not $SkipTests) {
-    $previousBroker = $env:GPT_ACCOUNT_KEEPER_CHROME_LAUNCHER
-    try {
-        $env:GPT_ACCOUNT_KEEPER_CHROME_LAUNCHER = Join-Path $brokerRoot 'chrome-launcher.exe'
-        Invoke-Native $npm @('test') 'Agent tests failed'
-    }
-    finally {
-        $env:GPT_ACCOUNT_KEEPER_CHROME_LAUNCHER = $previousBroker
-    }
+    Invoke-Native $npm @('run', 'typecheck', '--prefix', 'app') 'Tauri frontend typecheck failed'
     Invoke-Native $npm @('test', '--prefix', 'app') 'Tauri frontend tests failed'
-    Push-Location (Join-Path $repositoryRoot 'app\src-tauri')
+    Invoke-Native $npm @('run', 'build', '--prefix', 'app') 'Tauri frontend build failed'
+    Push-Location $repositoryRoot
     try {
         Invoke-Native $cargo @('fmt', '--all', '--', '--check') 'Rust formatting gate failed'
-        Invoke-Native $cargo @('clippy', '--all-targets', '--all-features', '--', '-D', 'warnings') 'Rust lint gate failed'
-        Invoke-Native $cargo @('test', '--all-targets', '--all-features') 'Rust tests failed'
+        Invoke-Native $cargo @('clippy', '--workspace', '--all-targets', '--', '-D', 'warnings') 'Rust lint gate failed'
+        Invoke-Native $cargo @('test', '--workspace') 'Rust workspace tests failed'
     }
     finally {
         Pop-Location
     }
 }
 
-Invoke-Native $node @('scripts/download-release-runtime.mjs', '--rid', 'win-x64', '--output', $runtimeRoot) 'Pinned runtime download failed'
+Invoke-Native $node @('scripts/download-release-runtime.mjs', '--rid', 'win-x64', '--output', $runtimeRoot) 'Pinned mihomo download failed'
 Invoke-Native $node @(
     'scripts/stage-release.mjs',
     '--version', $Version,
     '--rid', 'win-x64',
-    '--node', (Join-Path $runtimeRoot 'node\node.exe'),
-    '--node-license', (Join-Path $runtimeRoot 'node\LICENSE'),
     '--mihomo', (Join-Path $runtimeRoot 'mihomo\mihomo.exe'),
     '--mihomo-license', (Join-Path $runtimeRoot 'mihomo\LICENSE'),
-    '--chrome-launcher', (Join-Path $brokerRoot 'chrome-launcher.exe'),
     '--output', $resourceRoot
 ) 'Tauri resource staging failed'
 
-$sbom = & $npm sbom --prefix (Join-Path $resourceRoot 'agent') --omit=dev --package-lock-only --sbom-format cyclonedx
-if ($LASTEXITCODE -ne 0) { throw 'Agent SBOM generation failed.' }
-[IO.File]::WriteAllText(
-    (Join-Path $resourceRoot 'licenses\agent.cdx.json'),
-    (($sbom -join [Environment]::NewLine) + [Environment]::NewLine),
-    [Text.UTF8Encoding]::new($false)
-)
 Invoke-Native $node @('scripts/verify-package.mjs', $resourceRoot, $Version, 'win-x64') 'Resource verification failed'
-Invoke-Native $node @('scripts/smoke-staged-agent.mjs', $resourceRoot) 'Staged Agent smoke test failed'
 
 $previousTarget = $env:CARGO_TARGET_DIR
 try {
@@ -165,7 +143,6 @@ Invoke-Native $node @(
     '--bundles', $targetRoot,
     '--version', $Version,
     '--rid', 'win-x64',
-    '--sbom', (Join-Path $resourceRoot 'licenses\agent.cdx.json'),
     '--output', $outputRoot
 ) 'Tauri artifact collection failed'
 

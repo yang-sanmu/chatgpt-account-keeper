@@ -12,7 +12,23 @@ use std::path::Path;
 
 use sha2::{Digest, Sha256};
 
-use crate::ipc::endpoint::canonical_data_root;
+/// 规范化数据根用于单实例分域（Windows 大小写不敏感统一大写并去尾分隔符）。
+fn canonical_data_root(data_root: &Path) -> String {
+    let absolute = if data_root.is_absolute() {
+        data_root.to_path_buf()
+    } else {
+        std::env::current_dir().unwrap_or_default().join(data_root)
+    };
+    let text = absolute.to_string_lossy();
+    let trimmed = text
+        .trim_end_matches(std::path::MAIN_SEPARATOR)
+        .trim_end_matches('/');
+    if cfg!(windows) {
+        trimmed.to_uppercase()
+    } else {
+        trimmed.to_string()
+    }
+}
 
 fn scope_hash(data_root: &Path) -> String {
     let digest = Sha256::digest(canonical_data_root(data_root).as_bytes());

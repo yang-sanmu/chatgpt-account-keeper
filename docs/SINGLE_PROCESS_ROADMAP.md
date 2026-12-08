@@ -29,13 +29,13 @@
 | **P2** | 系统与网络层（进程树纳管 + `mihomo`/代理/Geo + 邮件/查套餐） | P1 | 5~7 天 | `DONE` | Windows 强杀宿主验 Chrome 孙进程与 `mihomo` 退出；`yaml-rust2` 代理/订阅/网络模式；IMAP/OTP/TOTP；`reqwest` 查套餐 |
 | **P3a** | 薄 CDP 生产层 + `BrowserRun` 接入 + 轻量浏览器功能 | P0, P2 | 5~7 天 | `DONE` | 首次启动 Chrome 即接 `BrowserRun` 登记/回收；`chatgpt-health/promo.js`；打开网页、临时窗口、巡检（匹配账号时回填套餐） |
 | **P3b** | 核心重自动化流（登录 / 对话 / 自检 / 重登 / iCloud） | P3a | 7~10 天 | `DONE` | `chatgpt-chat/relogin.js`、`icloud-hme.js`；登录、对话、自动重登、iCloud 双源 OOPIF 集成测试与零重发全绿 |
-| **P4** | 编排闭环 + 全量切壳拆桥 + 发布与存量升级验收 | P3b | 5~7 天 | `NOT_STARTED` | 队列/调度/锁/Profile/任务 `JoinError` 收口；删 `src/`、`contracts/`、`chrome-launcher`、私有 Node 与 .NET CI；包体 ~45 MB；0.2.x 副本升级全绿 |
+| **P4** | 编排闭环 + 全量切壳拆桥 + 发布与存量升级验收 | P3b | 5~7 天 | `DONE` | 队列/调度/锁/Profile/任务 `JoinError` 收口；删 `src/`、`contracts/`、`chrome-launcher`、私有 Node 与 .NET CI；包体 ~45 MB；0.2.x 副本升级全绿 |
 
 ---
 
 ## 1.5 后续阶段开新窗口提示词（直接整块复制，无需另拟）
 
-> P0、P1、P2、P3a、P3b 均已 `DONE`。后续每开启一个新窗口，直接复制对应阶段的整块提示词即可；提示词已强制要求读取前序交接日志与后续工单（`[F*]`），并在收尾时自动回填本文件。
+> 全部阶段（P0、P1、P2、P3a、P3b、P4）均已 `DONE`，单进程重构已正式收网。以下历史开窗提示词仅作过程留档。
 
 ### 启动 `P3a`（复制以下整块）
 
@@ -405,6 +405,61 @@
 - **下一窗口（P4）注意**：
   - P4 直接基于 `KeeperCore` 已就绪的全部业务能力收口编排闭环：`locks`（已有 `AccountLockRegistry`，补齐交互抢占后台策略）、`resourceSlots`、`backgroundQueue`、`operations`（含后台 `tokio::spawn` `JoinError` 自动收口）、`scheduler` / `scheduleClock` / `rotation` / `statusMonitor`、`profileManager` / `profileMaintenance`、以及进程内 `prepare_update` 与有序 `drain_and_shutdown`；
   - P4 同步完成全量单进程切壳与拆桥（清理 `keeperStore.ts` 旧 Agent 断线/重连分支与 `app/src/ipc/generated.ts`，删除 `src/`、`contracts/`、`tools/chrome-launcher/`、`app/src-tauri/src/{ipc,agent}/` 与私有 Node/`.NET` CI 打包链），并逐一核销或归档历次交接记录中的 `[F1]`~`[F13]`（重点：`[F1]` 移除 `.NET`、`[F2]` `accounts.remove` Profile 清理、`[F3]` CI 根 `target/` 路径、`[F6]` Windows `ipc.key` DACL 加固、`[F7]` Tauri 前后端次版本对齐）。
+
+### P4 交接与 ADR-006（2026-12-08 · 最终收网）
+- **状态**：`DONE`（已完成自检、GPT 双边复审 R1 全量扫尾与三处分歧共识对齐、12.5 项阻断修复与回归测试补齐，以及 R2 封口复验——GPT 正式裁定 **`READY_TO_CLOSE`**，零 P0 阻断项，全部发布门禁绿灯）
+- **改动摘要**：
+  - **`KeeperCore` 编排闭环**（`crates/keeper-core/src/runtime/{mod,slots,operations,queue,scheduler,status_monitor}.rs` + `crates/keeper-core/src/profile/{mod,manager,maintenance}.rs` + `lib.rs`）：
+    - `SlotManager`：工作槽 / Chrome 槽并发上限与启动间隔节流，交互优先，等待队列经 `oneshot::channel<ChromeSlotGuard>` 直接交付 RAII permit（被丢弃/取消自动归还零泄漏）；
+    - `OperationRegistry`：持久化操作台账 + `spawn_tracked` 外层 `JoinError` 监督器（panic/abort 自动收口为 `failed` 并置 `blocks_update=false`）+ `wait_for_terminal` + 停机前 `flush()` / `seal()`；
+    - `BackgroundQueue`：严格偏序（工作槽 → 账号锁 try-lock 失败立刻退还工作槽 → Chrome 槽）、`submit_mu` 原子去重与 `effective_source` 提升、事件驱动账号锁释放唤醒、`config_epoch`/`scheduler_epoch` 语义复验，注册 `AccountRun` / `StatusCheck` / `SelectorCheck` / `AccountRelogin` 四类处理器，并将批量 `inspect_accounts`（透传 `auto_relogin`）与 `relogin_accounts` 全量接入队列调度；
+    - `SchedulerService` / `ScheduleClock` / `StatusMonitorService`：持久化恢复、逾期账号每账号最多补跑一次、定时巡检；无 Tokio 运行时上下文时不发布假运行态也不破坏已有巡检任务；
+    - `ProfileManager` / `ProfileMaintenanceService`：全盘边界校验（`is_reparse_or_symlink` 覆盖 Windows junction、`canonicalize` 校验 `profiles` / `profiles-archive` / `profile-trash` 真实工作区边界）、`create_new` 临时文件安全替换 `.keeper-archive.json` 与失败回滚、`accounts.remove` 全三态（`detach`/`archive`/`purge`）账号排他锁保护 + `spawn_blocking` 异步卸载；
+    - 进程内 `prepare_update(commit)` 与有序 `drain_and_shutdown(preserve_scheduler)`：停准入（含维护暂停、临时窗口与 iCloud `set_draining`）→ 等队列/操作/维护收敛 → 复检 `blockers.is_empty()` → 严格校验更新前数据库备份（保留最近 3 份 `pre-update-*.db`）与 `checkpoint_truncate().busy == 0`（任一步失败事务回滚）；`drain_and_shutdown` 未收敛时返回 `RESOURCE_BUSY` 且不封口操作表。
+  - **全量单进程切壳与前端收口**（`app/src-tauri/src/{core_bridge,lib,instance,paths,update}.rs` + `app/src/{ipc,store,lib,pages}/`）：
+    - `CoreState` 全量托管 `Arc<KeeperCore>`，核内事件转发协程仅持 `Weak<KeeperCore>` 并由 Rust 直接同步托盘调度菜单与 tooltip；
+    - 全部会启动 Tokio 任务/定时器或阻塞磁盘 I/O 的命令改为 `pub async fn`，全部写入口统一前置 `core.ensure_not_draining()`；
+    - 更新与退出改用单一 `AtomicU8` 生命周期状态机（`IDLE` / `UPDATING_CANCELLABLE` / `UPDATING_COMMITTED` / `EXITING`），下载期允许取消退出、提交后拒绝普通退出并保留 `force=true` 强退逃生通道；排空或安装失败后经 `reopen_core_after_failed_update` 自动重开核心并广播连接与 bootstrap；
+    - 删除 `app/src/ipc/generated.ts`、`app/src-tauri/src/{ipc,agent,commands.rs,state.rs}` 与 `app/src-tauri/examples/`；`app/src/ipc/{bridge,types}.ts` 全量直连 `coreBindings.ts`（零 `agent_call`、零 `setSchedulerTrayState`），清理 `keeperStore.ts` 旧 Agent 断线/重连分支，将 `customProxyInput.js` 迁入 `app/src/lib/custom-proxy-input.ts` 并解除前端测试对根目录 `contracts/` 与 `ajv` 的依赖。
+  - **彻底拆桥与四平台打包/CI 改造**：
+    - 删除根目录 `src/`、`contracts/`、`tools/chrome-launcher/`、`test/`（`page-scripts` 单测已在 `app/src/page-scripts/__tests__/` Vitest 全覆盖）、根目录 `package-lock.json`、`crates/keeper-core/tests/node_interop.rs`（替换为纯 Rust `storage_compat.rs`）及 5 个旧 Node 辅助脚本；
+    - 更新根 `package.json`、`build/runtime-versions.json`、`app/src-tauri/tauri.release.conf.json`、`scripts/{download-release-runtime,stage-release,verify-package,collect-tauri-artifacts,verify-release-version}.mjs`、`scripts/{stage-windows-release,build-local-release,publish-windows-release}.ps1`：仅打包 `mihomo` + `config/selectors.json` + `licenses/` + `SHA256SUMS`，`verify-package.mjs` 强制浏览器黑名单（含 `bin/chromium`/`bin/chrome.exe`）与按 RID 精确 8 文件白名单；
+    - 更新 `.github/workflows/{ci,windows-release}.yml`：移除 `.NET 10 SDK`、`chrome-launcher` 与私有 Node 24 矩阵，`ci.yml` 增加 `frontend-dist` 产物传递、`linux-x64` 安装 `xvfb`，`windows-release.yml` 全面切至根 `target/`；
+    - 更新 `README.md`、`THIRD_PARTY_NOTICES.md`、`SOURCE.md`。
+- **前序工单 `[F1]`–`[F13]` 最终核销台账**：
+  - **`[F1]` 已核销**：彻底移除 `tools/chrome-launcher/` 与两处 workflow 的 `.NET 10 SDK` / `dotnet publish`。
+  - **`[F2]` 已核销**：`accounts.remove`（`core_remove_account` → `KeeperCore::remove_account_with_action` → `ProfileManager`）完整实现 `detach`/`archive`/`purge`、共享 Profile 保护、账号级排他锁与 `spawn_blocking`。
+  - **`[F3]` 已核销**：`.github/workflows/{ci,windows-release}.yml`、`scripts/collect-tauri-artifacts.mjs` 等全量切换至根 `target/`。
+  - **`[F4]` 已核销**：`FirstRunWizard` 在 `GPTACCOUNTKEEPER_DESKTOP_DATA_ROOT` 生效时展示实际覆盖路径与重启说明。
+  - **`[F5]` 已核销**：`app/src/lib/__tests__/format.test.ts` 固定测试时钟，消除毫秒边界抖动。
+  - **`[F6]` 已核销**：`crates/keeper-core/src/storage/sealing.rs` Windows 受保护 DACL 原生收紧，并通过 `windows_protected_dacl_strips_explicit_builtin_users_read_ace` 实测移除显式 `BUILTIN\Users:(R)` ACE。
+  - **`[F7]` 已核销**：`app/package.json` & `app/package-lock.json` 中 `@tauri-apps/*` 与 Rust `Cargo.lock` 次版本全面对齐（`2.13.0`/`2.9.0`/`2.7.3`/`2.4.0`）。
+  - **`[F8]` 已核销**：接码邮箱配置保存与连接测试要求主机/端口/TLS/用户名全匹配才复用旧授权码，回归用例 `p4_f8_imap_saved_password_requires_full_endpoint_match` 通过。
+  - **`[F9]` 已核销**：`GroupDialog` 仅提交用户改动的时区/语言增量字段，新增 `app/src/pages/proxies/group-dialog.test.tsx` 通过。
+  - **`[F10]` 已核销**：`OpenPageManager` 在初始 `primary_target_id` 关闭时自动回退激活窗口内仍存活页面 target。
+  - **`[F11]` 已核销**：`temporary-windows-page.test.tsx` 补齐显式超时裕量，稳定通过。
+  - **`[F12]` 已核销**：`icloud-page.test.tsx` 批量删除用例补齐显式超时裕量，稳定通过。
+  - **`[F13]` 按设计保留**：手工将 `config/selectors.json` 置为空数组时启动 Chrome 前即 fail-fast 返回明确字段级 `VALIDATION_FAILED`，属预期校验行为。
+- **最终发布门禁实测证据**：
+  1. **编译、Lint 与全量测试全绿**：
+     - `cargo fmt --all -- --check`：PASS；`cargo clippy --workspace --all-targets -- -D warnings`：PASS（0 warnings）；
+     - `cargo test --workspace -- --test-threads=1` 全绿：`keeper-core` lib **97/97**、`keeper-core --features specta --lib` **97/97**、`keeper-app` lib **44/44**（含 `exported_typescript_bindings_are_up_to_date`）、`p4_runtime_orchestration` **9/9**、`storage_compat` **3/3**、`process_containment_windows` **2/2**、`browser_chrome_smoke` **2/2**、`p3a_browser_core` **9/9**、`p3b_chrome_automation` **11/11**；
+     - 前端：`cd app && npm run typecheck && npx vitest run --maxWorkers=2 && npm run build` 全绿（**40/40 文件、337/337 用例**）。
+  2. **体积与包安全门禁**：`verify-release-version.mjs 0.2.21` 通过；`stage-release.mjs` 产出 `release-resources` 共 **8 个文件 + `SHA256SUMS`，总大小 45.37 MB**（原 160 MB → 45.37 MB）；`verify-package.mjs` 正向通过，且分别注入 `bin/chromium` 与白名单外 `extra.txt` 均以退出码 1 拒绝；零管理端口监听、零 Node/Chromium/C# 残留。
+  3. **存量 0.2.21 隔离升级冒烟与 Windows 强杀宿主验收**：
+     - 隔离数据根 + 隔离配置根 0.2.21 真实 Node 密文夹具（`p4_isolated_0221_upgrade_smoke_if_fixture_provided`）全绿：账号/分组/代理/临时窗口/iCloud/会话集/小数分钟设置（`120.5`/`0.5`）完整无损加载，4 类密文均正常解密，Profile 扫描与缓存清理正常；
+     - `process_containment_windows::hard_killing_host_reclaims_grandchildren_and_mihomo_standin` 通过：`TerminateProcess` 强杀宿主进程后，全部受管子/孙进程与 `mihomo` 替身均自动退出，零残留。
+- **ADR-006（P4 双边复审收网口径）与后续非阻断优化工单 `[F14]`–`[F23]`**：
+  - **`[F14]`**（原 `[R1-16]` / `[R1-6]` 后半）：普通有序退出维持 WAL `checkpoint_truncate` 关闭数据库（与 0.2.21 `main.js` 一致）；如需退出前额外备份 DB 可作为后续独立增强。
+  - **`[F15]`**（原 `[R1-17]`）：少量界面提示文案中仍沿用旧“后端服务”措辞，可按需微调为单进程表述。
+  - **`[F16]`**（原 `[R1-18]`）：`docs/RELEASE_LOCAL.md` 中的本地发布操作文档可按需同步单进程资源与脚本命令。
+  - **`[F17]`**（原 `[R1-19]`）：`app/src/store/keeperStore.ts` 中少量为旧测试桩兼容保留的冗余字段/注释可按需精简。
+  - **`[F18]`**（原 `[R1-20]`）：路线图状态更新与 `[F1]`–`[F13]` 台账核销（已于本次收网归档闭环）。
+  - **`[F19]`**（原 `[R1-13]`）：逾期恢复维持 0.2.21 行为（每账号最多补跑一次、FIFO 入队由槽位与启动间隔消化，补跑完成后下一周期使用 `interval ± jitter`）；若后续需要额外启动期交错抖动可单独规划。
+  - **`[F20]`**（原 `[R1-14]`）：定时 `StatusMonitor` 巡检维持 0.2.21 行为（仅用户在“一键巡检”明确勾选自动重登时经队列透传 `auto_relogin=true`）；后台定时自动重登作为独立产品需求留待后续评估。
+  - **`[F21]`**（R2 补充）：`SchedulerService::start`（`crates/keeper-core/src/runtime/scheduler.rs:652`）先派发时钟再更新队列调度代次，启动瞬间已到期账号可能因旧代次被取消而缺下一次内存排期；后续调整为先就绪本轮状态与代次再启动时钟派发。
+  - **`[F22]`**（R2 补充）：`app/src-tauri/src/core_bridge.rs:715` 中手工 `declare` 的在途代理写操作（`run_proxy_operation`）未纳入 `operations.wait_active_tasks` / `blockers`，更新提交前已发出的慢响应订阅导入可在提交后写库；后续改经 `spawn_tracked` 或计入排空收敛条件。
+  - **`[F23]`**（R2 补充）：`.github/workflows/ci.yml` 中 `linux-x64` 矩阵第二条命令 `cargo test -p keeper-core --features specta --lib` 也包含启动 Chrome 的登录测试，后续在该命令前补加 `xvfb-run -a`。
 
 <!-- 后续阶段按如下格式追加：
 ### P0 交接（YYYY-MM-DD）

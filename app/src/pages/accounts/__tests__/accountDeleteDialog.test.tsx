@@ -52,7 +52,7 @@ describe("account lifecycle choices", () => {
     await waitFor(() => {
       expect(removeSpy).toHaveBeenCalledWith("acc-1", "purge");
       const call = tauri.calls.find((item) => item.command === "core_remove_account");
-      expect(call?.args).toEqual({ id: "acc-1" });
+      expect(call?.args).toEqual({ input: { id: "acc-1", profileAction: "purge" } });
     });
   });
 });

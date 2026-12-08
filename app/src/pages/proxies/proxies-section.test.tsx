@@ -6,7 +6,7 @@ import { GroupsSection } from "./groups-section";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import type { ProxyNode } from "@/ipc/types";
 import * as bridge from "@/ipc/bridge";
-import { parseCustomProxyInput } from "../../../../src/customProxyInput.js";
+import { parseCustomProxyInput } from "@/lib/custom-proxy-input";
 
 beforeEach(() => {
   vi.restoreAllMocks();

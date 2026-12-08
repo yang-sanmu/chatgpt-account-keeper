@@ -56,7 +56,7 @@ describe("启动调度时询问自动启动偏好", () => {
 
     await waitFor(() => expect(schedulerStarts()).toHaveLength(1));
     const savedIndex = tauri.calls.findIndex((call) => call.command === "save_settings");
-    const startedIndex = tauri.calls.findIndex((call) => call.args?.method === "scheduler.start");
+    const startedIndex = tauri.calls.findIndex((call) => call.command === "core_scheduler_start");
     expect(savedIndex).toBeGreaterThanOrEqual(0);
     expect(savedIndex).toBeLessThan(startedIndex);
     expect(tauri.calls[savedIndex]?.args?.next).toMatchObject({ autoStartScheduler: true });

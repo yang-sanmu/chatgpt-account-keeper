@@ -26,7 +26,7 @@ const RID_SPECS = Object.freeze({
 
 const SEMVER = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
 
-export function collectTauriArtifacts({ bundleRoot, version, rid, outputDirectory, sbom } = {}) {
+export function collectTauriArtifacts({ bundleRoot, version, rid, outputDirectory } = {}) {
   if (!SEMVER.test(version ?? "")) throw new Error(`Invalid release version: ${version ?? ""}`);
   const specs = RID_SPECS[rid];
   if (!specs) throw new Error(`Unsupported release RID: ${rid ?? ""}`);
@@ -58,13 +58,6 @@ export function collectTauriArtifacts({ bundleRoot, version, rid, outputDirector
     }
   }
 
-  const sbomFile = path.resolve(sbom ?? "");
-  if (!sbom || !fs.statSync(sbomFile, { throwIfNoEntry: false })?.isFile()) {
-    throw new Error(`Agent SBOM does not exist: ${sbom ?? "<unset>"}`);
-  }
-  const sbomDestination = path.join(output, `ChatGPT-Account-Keeper_${version}_${rid}-agent.cdx.json`);
-  copyFile(sbomFile, sbomDestination);
-  copied.push(sbomDestination);
   return copied;
 }
 
@@ -114,7 +107,6 @@ function main() {
       version: { type: "string" },
       rid: { type: "string" },
       output: { type: "string" },
-      sbom: { type: "string" },
     },
   });
   const copied = collectTauriArtifacts({
@@ -122,7 +114,6 @@ function main() {
     version: values.version,
     rid: values.rid,
     outputDirectory: values.output,
-    sbom: values.sbom,
   });
   console.log(`Collected ${copied.length} Tauri release assets for ${values.rid}.`);
 }

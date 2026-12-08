@@ -13,7 +13,7 @@ import { StatusDot } from "@/components/ui/status-dot";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, DialogFooter } from "@/components/ui/dialog";
 import { AlertDialog, AlertDialogContent, AlertDialogHeader, AlertDialogTitle, AlertDialogDescription, AlertDialogFooter, AlertDialogCancel } from "@/components/ui/alert-dialog";
 import { agentCall, newCommandId } from "@/ipc/bridge";
-import type { IcloudConfig, IcloudEmail, IcloudState, Operation } from "@/ipc/generated";
+import type { IcloudConfig, IcloudEmail, IcloudState, Operation } from "@/ipc/types";
 import { useKeeperStore } from "@/store/keeperStore";
 import { notify } from "@/lib/notify";
 import { cn } from "@/lib/utils";

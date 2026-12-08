@@ -102,8 +102,8 @@ impl InstallStage {
         match self {
             InstallStage::Preflight => "正在检查安装条件：Chrome 窗口、运行任务和数据目录状态",
             InstallStage::Downloading => "正在下载更新包",
-            InstallStage::Draining => "正在安全排空 Agent：完成任务收尾和数据库检查点",
-            InstallStage::StoppingAgent => "正在等待 Agent 释放数据库和 Profile 句柄",
+            InstallStage::Draining => "正在安全排空后台任务并落盘数据库检查点",
+            InstallStage::StoppingAgent => "正在释放数据库和 Profile 句柄",
             InstallStage::Installing => "正在安装更新并重启",
         }
     }

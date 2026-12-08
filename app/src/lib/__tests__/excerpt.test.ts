@@ -5,7 +5,7 @@
 
 import { describe, expect, it } from "vitest";
 import { describeEntryPreview, excerptText } from "../history-summary";
-import type { HistoryEntryResult } from "@/ipc/generated";
+import type { HistoryEntryResult } from "@/ipc/types";
 
 describe("摘要折叠", () => {
   it("短文本原样返回，且不标记为已截断", () => {

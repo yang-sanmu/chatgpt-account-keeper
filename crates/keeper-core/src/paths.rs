@@ -49,6 +49,8 @@ pub struct AppPaths {
     pub agent_log_file: PathBuf,
     pub migration_progress_file: PathBuf,
     pub is_development: bool,
+    /// 是否由环境变量 `GPTACCOUNTKEEPER_DESKTOP_DATA_ROOT` 显式覆盖了数据目录。
+    pub data_directory_from_env: bool,
     /// 引导文件损坏时的告警。回落到默认目录，但必须让用户看到原因。
     pub bootstrap_warning: Option<String>,
 }
@@ -181,9 +183,11 @@ impl AppPaths {
 
         let mut data_root = default_data_root;
         let mut bootstrap_warning = None;
+        let mut data_directory_from_env = false;
 
         if let Some(explicit) = environment_directory(EXPLICIT_DATA_ROOT_VARIABLE) {
             data_root = validate_data_root(&explicit)?;
+            data_directory_from_env = true;
         } else if bootstrap_file.exists() {
             match read_bootstrap(&bootstrap_file) {
                 Ok(configured) => data_root = configured,
@@ -194,14 +198,16 @@ impl AppPaths {
             }
         }
 
-        Ok(Self::from_roots(
+        let mut resolved = Self::from_roots(
             configuration_root,
             data_root,
             cache_root,
             state_root,
             development,
             bootstrap_warning,
-        ))
+        );
+        resolved.data_directory_from_env = data_directory_from_env;
+        Ok(resolved)
     }
 
     /// 使用显式四目录根构造（便于隔离测试与副本验证）。
@@ -226,6 +232,7 @@ impl AppPaths {
             cache_directory,
             state_directory,
             is_development,
+            data_directory_from_env: false,
             bootstrap_warning,
         }
     }

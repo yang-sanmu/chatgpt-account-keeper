@@ -3,7 +3,7 @@
 // 这些函数的输入全部来自另一个进程，null / 空串 / 非法时间戳是常态而不是异常。测试的重点
 // 是「取不到值时显示什么」——把 "Invalid Date" 或 "null" 铺给用户是真实发生过的问题。
 
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   displayEmail,
   formatBytes,
@@ -63,7 +63,13 @@ describe("时间格式化", () => {
     expect(formatDate("这不是时间")).toBe("这不是时间");
   });
 
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
   it("相对时间区分过去与将来", () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-06-01T12:00:00.000Z"));
     const inTwoHours = new Date(Date.now() + 2 * 3600_000).toISOString();
     const twoHoursAgo = new Date(Date.now() - 2 * 3600_000).toISOString();
 
@@ -72,11 +78,15 @@ describe("时间格式化", () => {
   });
 
   it("一分钟内的差值不显示 0 分钟", () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-06-01T12:00:00.000Z"));
     expect(formatRelative(new Date(Date.now() + 5_000).toISOString())).toBe("即将开始");
     expect(formatRelative(new Date(Date.now() - 5_000).toISOString())).toBe("刚刚");
   });
 
   it("跨天的相对时间带上小时数", () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-06-01T12:00:00.000Z"));
     const later = new Date(Date.now() + (3 * 86_400_000 + 5 * 3600_000)).toISOString();
     expect(formatRelative(later)).toBe("3 天 5 小时后");
   });

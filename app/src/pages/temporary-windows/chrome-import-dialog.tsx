@@ -34,7 +34,7 @@ import type {
   ChromeProfileScanResult,
   ProxyStateResult,
   TemporaryWindowHomepagePreset,
-} from "@/ipc/generated";
+} from "@/ipc/types";
 import { useKeeperStore } from "@/store/keeperStore";
 import { HomepagePresetPicker, isValidOptionalHomepage } from "./homepage-preset-picker";
 

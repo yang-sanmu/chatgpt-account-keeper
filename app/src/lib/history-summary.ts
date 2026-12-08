@@ -4,7 +4,7 @@
 // 历史页要在最显眼的位置回答「最后一次跑成功了吗、没成功是为什么」，所以这里把四个字段
 // 收敛成一句话。
 
-import type { HistoryEntryResult } from "@/ipc/generated";
+import type { HistoryEntryResult } from "@/ipc/types";
 
 export type RunOutcome = "ok" | "failed" | "unknown";
 

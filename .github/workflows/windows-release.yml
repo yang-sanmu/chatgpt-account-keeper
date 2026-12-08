@@ -281,7 +281,6 @@ jobs:
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 75
     env:
-      PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: "1"
       TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
       TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
       WINDOWS_SIGNING_CERTIFICATE_BASE64: ${{ secrets.WINDOWS_SIGNING_CERTIFICATE_BASE64 }}
@@ -296,9 +295,7 @@ jobs:
         with:
           node-version-file: .node-version
           cache: npm
-          cache-dependency-path: |
-            package-lock.json
-            app/package-lock.json
+          cache-dependency-path: app/package-lock.json
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -306,13 +303,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: app/src-tauri -> target
-          key: ${{ matrix.target }}
-
-      - uses: actions/setup-dotnet@v4
-        if: matrix.rid == 'win-x64'
-        with:
-          global-json-file: tools/chrome-launcher/global.json
+          key: release-${{ matrix.target }}
 
       - name: Install Linux Tauri bundler prerequisites
         if: matrix.rid == 'linux-x64'
@@ -321,36 +312,24 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends build-essential curl file libssl-dev libgtk-3-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libfuse2 patchelf rpm xdg-utils
 
-      - name: Install Agent and Tauri frontend dependencies
-        run: |
-          npm ci --ignore-scripts --no-audit --no-fund
-          npm ci --prefix app --ignore-scripts --no-audit --no-fund
+      - name: Install Tauri frontend dependencies
+        run: npm ci --prefix app --ignore-scripts --no-audit --no-fund
 
-      - name: Download and verify pinned private runtimes
+      - name: Download and verify pinned mihomo runtime
         run: node scripts/download-release-runtime.mjs --rid '${{ matrix.rid }}' --output artifacts/runtime
 
-      - name: Publish chrome-launcher broker
-        if: matrix.rid == 'win-x64'
-        run: dotnet publish tools/chrome-launcher/ChromeLauncher.csproj -c Release -r win-x64 -o artifacts/chrome-launcher
-
-      - name: Stage Tauri resources, generate Agent SBOM and smoke the private Agent
+      - name: Stage and verify single-process Tauri resources
         shell: bash
         env:
           VERSION: ${{ inputs.version }}
           RID: ${{ matrix.rid }}
         run: |
-          node_name=node
           mihomo_name=mihomo
           if [[ "$RID" == win-x64 ]]; then
-            node_name=node.exe
             mihomo_name=mihomo.exe
-            node scripts/stage-release.mjs --version "$VERSION" --rid "$RID" --node "artifacts/runtime/node/$node_name" --node-license artifacts/runtime/node/LICENSE --mihomo "artifacts/runtime/mihomo/$mihomo_name" --mihomo-license artifacts/runtime/mihomo/LICENSE --chrome-launcher artifacts/chrome-launcher/chrome-launcher.exe --output app/src-tauri/release-resources
-          else
-            node scripts/stage-release.mjs --version "$VERSION" --rid "$RID" --node "artifacts/runtime/node/$node_name" --node-license artifacts/runtime/node/LICENSE --mihomo "artifacts/runtime/mihomo/$mihomo_name" --mihomo-license artifacts/runtime/mihomo/LICENSE --output app/src-tauri/release-resources
           fi
-          npm sbom --prefix app/src-tauri/release-resources/agent --omit=dev --package-lock-only --sbom-format cyclonedx > app/src-tauri/release-resources/licenses/agent.cdx.json
+          node scripts/stage-release.mjs --version "$VERSION" --rid "$RID" --mihomo "artifacts/runtime/mihomo/$mihomo_name" --mihomo-license artifacts/runtime/mihomo/LICENSE --output app/src-tauri/release-resources
           node scripts/verify-package.mjs app/src-tauri/release-resources "$VERSION" "$RID"
-          node scripts/smoke-staged-agent.mjs app/src-tauri/release-resources
 
       - name: Verify staged Unix binary architecture
         if: matrix.rid != 'win-x64'
@@ -358,17 +337,16 @@ jobs:
         env:
           RID: ${{ matrix.rid }}
         run: |
-          file app/src-tauri/release-resources/agent/runtime/node
-          file app/src-tauri/release-resources/agent/bin/mihomo
+          file app/src-tauri/release-resources/bin/mihomo
           case "$RID" in
             osx-arm64)
-              file app/src-tauri/release-resources/agent/runtime/node | grep -q arm64
+              file app/src-tauri/release-resources/bin/mihomo | grep -q arm64
               ;;
             osx-x64)
-              file app/src-tauri/release-resources/agent/runtime/node | grep -q x86_64
+              file app/src-tauri/release-resources/bin/mihomo | grep -q x86_64
               ;;
             linux-x64)
-              file app/src-tauri/release-resources/agent/runtime/node | grep -Eq 'x86-64|x86_64'
+              file app/src-tauri/release-resources/bin/mihomo | grep -Eq 'x86-64|x86_64'
               ;;
           esac
 
@@ -473,10 +451,9 @@ jobs:
       - name: Collect deterministic release assets
         run: >-
           node scripts/collect-tauri-artifacts.mjs
-          --bundles app/src-tauri/target
+          --bundles target
           --version '${{ inputs.version }}'
           --rid '${{ matrix.rid }}'
-          --sbom app/src-tauri/release-resources/licenses/agent.cdx.json
           --output artifacts/release-assets
 
       - name: Verify Authenticode signatures
@@ -484,7 +461,7 @@ jobs:
         shell: pwsh
         run: |
           $installers = @(Get-ChildItem artifacts/release-assets -File -Filter '*-setup.exe')
-          $applications = @(Get-ChildItem app/src-tauri/target -Recurse -File -Filter 'keeper-app.exe' |
+          $applications = @(Get-ChildItem target -Recurse -File -Filter 'keeper-app.exe' |
             Where-Object { $_.FullName -match '[\\/]release[\\/]keeper-app\.exe$' })
           if ($installers.Count -ne 1 -or $applications.Count -ne 1) {
             throw "Expected one NSIS installer and one release application, found $($installers.Count) and $($applications.Count)."
@@ -510,7 +487,7 @@ jobs:
         env:
           RID: ${{ matrix.rid }}
         run: |
-          app_bundle=$(find app/src-tauri/target -type d -path '*/release/bundle/macos/*.app' -print -quit)
+          app_bundle=$(find target -type d -path '*/release/bundle/macos/*.app' -print -quit)
           dmg=$(find artifacts/release-assets -maxdepth 1 -type f -name '*.dmg' -print -quit)
           test -n "$app_bundle"
           test -n "$dmg"
@@ -634,7 +611,6 @@ jobs:
           test -s "$root/ChatGPT-Account-Keeper_${VERSION}_linux_x86_64.AppImage.sig"
           test -s "$root/ChatGPT-Account-Keeper_${VERSION}_linux_x86_64.deb"
           test -s "$root/ChatGPT-Account-Keeper_${VERSION}_linux_x86_64.rpm"
-          test "$(find "$root" -maxdepth 1 -type f -name '*-agent.cdx.json' | wc -l | tr -d ' ')" = 4
 
       - name: Create source archives and latest.json
         shell: bash

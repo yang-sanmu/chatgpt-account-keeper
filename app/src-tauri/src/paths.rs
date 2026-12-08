@@ -32,18 +32,10 @@ pub struct AppPaths {
     pub agent_log_file: PathBuf,
     pub migration_progress_file: PathBuf,
     pub is_development: bool,
-    /// 是否允许从源码树解析 Agent、并使用 PATH 上的 node。见 `allows_source_agent()`。
-    pub allows_source_agent: bool,
+    /// `[F4]` 是否通过 `GPTACCOUNTKEEPER_DESKTOP_DATA_ROOT` 环境变量显式覆盖了数据目录。
+    pub data_directory_from_env: bool,
     /// 引导文件损坏时的告警。回落到默认目录，但必须让用户看到原因。
     pub bootstrap_warning: Option<String>,
-}
-
-fn development_override() -> Option<bool> {
-    match std::env::var(DEVELOPMENT_ENVIRONMENT_VARIABLE).as_deref() {
-        Ok("1") | Ok("true") | Ok("TRUE") | Ok("yes") | Ok("YES") => Some(true),
-        Ok("0") | Ok("false") | Ok("FALSE") | Ok("no") | Ok("NO") => Some(false),
-        _ => None,
-    }
 }
 
 #[cfg(test)]
@@ -52,13 +44,6 @@ fn development_data_root_initialized() -> bool {
         Ok((_, data_root, _, _)) => data_root.join("keeper.db").is_file(),
         Err(_) => false,
     }
-}
-
-pub fn allows_source_agent() -> bool {
-    if let Some(explicit) = development_override() {
-        return explicit;
-    }
-    cfg!(debug_assertions)
 }
 
 impl AppPaths {
@@ -76,20 +61,22 @@ impl AppPaths {
             agent_log_file: core.agent_log_file,
             migration_progress_file: core.migration_progress_file,
             is_development: core.is_development,
-            allows_source_agent: allows_source_agent(),
+            data_directory_from_env: core.data_directory_from_env,
             bootstrap_warning: core.bootstrap_warning,
         })
     }
 
     pub fn to_core_paths(&self) -> keeper_core::paths::AppPaths {
-        keeper_core::paths::AppPaths::from_roots(
+        let mut core = keeper_core::paths::AppPaths::from_roots(
             self.configuration_directory.clone(),
             self.data_directory.clone(),
             self.cache_directory.clone(),
             self.state_directory.clone(),
             self.is_development,
             self.bootstrap_warning.clone(),
-        )
+        );
+        core.data_directory_from_env = self.data_directory_from_env;
+        core
     }
 
     /// 数据目录是否已经初始化过。**不代表**后台还有 Agent 在跑。
@@ -142,50 +129,6 @@ mod tests {
             cfg!(debug_assertions) && has_dev_data,
             "未设环境变量时应看构建类型 + 开发目录是否已建库"
         );
-    }
-
-    #[test]
-    fn a_debug_build_may_use_the_source_agent_even_when_it_uses_production_data() {
-        // 回归测试。这两个判断曾是同一个布尔值，而它们回答的是两个无关的问题。
-        //
-        // 一台只有生产数据的机器上 is_development() 为 false（刻意的：让 tauri dev 能调
-        // 真实数据），如果 Agent 解析也跟着它，debug 构建就会去找 target/debug/agent/…
-        // 里根本不存在的随包 Agent，CommandNotFound，界面永远未连接，每个页面各刷一串
-        // AGENT_NOT_CONNECTED。
-        let _guard = lock_environment();
-        std::env::remove_var(DEVELOPMENT_ENVIRONMENT_VARIABLE);
-        assert_eq!(
-            allows_source_agent(),
-            cfg!(debug_assertions),
-            "源码 Agent 的可用性只取决于构建类型，与数据目录无关"
-        );
-        if cfg!(debug_assertions) && !development_data_root_initialized() {
-            assert!(!is_development(), "前提不成立：开发数据目录竟然已建库");
-            assert!(
-                allows_source_agent(),
-                "debug 构建即使用生产数据目录，也必须仍能解析源码树里的 Agent"
-            );
-        }
-    }
-
-    #[test]
-    fn a_release_build_never_allows_the_source_agent() {
-        // 发布路径上用源码树的 Agent 或 PATH 的 node 等于让任意 Node 版本参与运行。
-        let _guard = lock_environment();
-        std::env::remove_var(DEVELOPMENT_ENVIRONMENT_VARIABLE);
-        if !cfg!(debug_assertions) {
-            assert!(!allows_source_agent());
-        }
-    }
-
-    #[test]
-    fn the_environment_variable_also_overrides_source_agent_resolution_in_both_directions() {
-        let _guard = lock_environment();
-        std::env::set_var(DEVELOPMENT_ENVIRONMENT_VARIABLE, "0");
-        assert!(!allows_source_agent());
-        std::env::set_var(DEVELOPMENT_ENVIRONMENT_VARIABLE, "1");
-        assert!(allows_source_agent());
-        std::env::remove_var(DEVELOPMENT_ENVIRONMENT_VARIABLE);
     }
 
     #[test]

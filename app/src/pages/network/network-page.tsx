@@ -28,7 +28,7 @@ import { SearchableSelect } from "@/components/ui/searchable-select";
 import { proxyNodeLabels, proxyNodeOptions } from "@/lib/proxy-node-labels";
 import { StatusDot } from "@/components/ui/status-dot";
 import { agentCall, newCommandId } from "@/ipc/bridge";
-import type { NetworkConfigParams, NetworkConfigResult } from "@/ipc/generated";
+import type { NetworkConfigParams, NetworkConfigResult } from "@/ipc/types";
 import { notify } from "@/lib/notify";
 import { cn } from "@/lib/utils";
 import { useKeeperStore } from "@/store/keeperStore";

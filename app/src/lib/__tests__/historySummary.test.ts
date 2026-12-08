@@ -5,7 +5,7 @@
 
 import { describe, expect, it } from "vitest";
 import { describeLastRun, summarizeEntry } from "../history-summary";
-import type { HistoryEntryResult } from "@/ipc/generated";
+import type { HistoryEntryResult } from "@/ipc/types";
 
 function entry(overrides: Partial<HistoryEntryResult> = {}): HistoryEntryResult {
   return {

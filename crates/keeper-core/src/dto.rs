@@ -177,11 +177,24 @@ pub struct AccountPatch {
     pub max_windows: Option<u32>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 #[cfg_attr(feature = "specta", derive(specta::Type))]
 pub struct RemoveAccountResult {
     pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "specta", specta(optional))]
+    pub profile: Option<JsonValue>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+pub struct RemoveAccountInput {
+    pub id: String,
+    #[serde(default)]
+    #[cfg_attr(feature = "specta", specta(optional))]
+    pub profile_action: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -313,6 +326,9 @@ pub struct OperationDto {
     pub finished_at: Option<String>,
     pub result: Option<JsonValue>,
     pub error: Option<ApiError>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "specta", specta(optional))]
+    pub effective_source: Option<String>,
 }
 
 /// 代理与网络完整状态快照（与前端 `ProxyStateResult` 形状严格对齐）。
@@ -1320,4 +1336,185 @@ pub struct IcloudLocalUpdateInput {
     #[serde(default)]
     #[cfg_attr(feature = "specta", specta(optional))]
     pub local_note: Option<String>,
+}
+
+// -----------------------------------------------------------------------------
+// P4 编排闭环 DTO（队列 / 槽位 / 调度 / Operations / Profile / Activity / Update）
+// -----------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+pub struct SlotUsageDto {
+    pub used: u32,
+    pub limit: u32,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+pub struct QueueWaitingDto {
+    pub queued: u32,
+    pub work_slot: u32,
+    pub account: u32,
+    pub chrome: u32,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+pub struct QueueBrowserRunsSummaryDto {
+    pub active: u32,
+    pub by_purpose: BTreeMap<String, u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+pub struct QueueSnapshotDto {
+    pub queued_total: u32,
+    pub waiting: QueueWaitingDto,
+    pub running: u32,
+    pub closing: u32,
+    pub work_slots: SlotUsageDto,
+    pub chrome_slots: SlotUsageDto,
+    pub by_source: BTreeMap<String, u32>,
+    pub by_work_kind: BTreeMap<String, u32>,
+    pub admission_paused: bool,
+    pub browser_runs: QueueBrowserRunsSummaryDto,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+pub struct SchedulerActionResultDto {
+    pub running: bool,
+    pub enabled: bool,
+    pub accounts: BTreeMap<String, SchedulerAccountSummaryDto>,
+    pub last_results: BTreeMap<String, JsonValue>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "specta", specta(optional))]
+    pub message: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+pub struct OperationListInput {
+    #[serde(default)]
+    #[cfg_attr(feature = "specta", specta(optional))]
+    pub limit: Option<u32>,
+    #[serde(default)]
+    #[cfg_attr(feature = "specta", specta(optional))]
+    pub include_terminal: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+pub struct ProfileInfoDto {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "specta", specta(optional))]
+    pub archived: Option<bool>,
+    pub linked: bool,
+    pub account_ids: Vec<String>,
+    pub account_labels: Vec<String>,
+    pub non_standard_reference: bool,
+    pub busy: bool,
+    pub bytes: f64,
+    pub files: u32,
+    pub cache_bytes: f64,
+    pub cache_files: u32,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+pub struct ProfileTotalsDto {
+    pub profiles: u32,
+    pub linked: u32,
+    pub orphans: u32,
+    pub bytes: f64,
+    pub cache_bytes: f64,
+    pub orphan_bytes: f64,
+    pub archive_count: u32,
+    pub archive_bytes: f64,
+    pub trash_count: u32,
+    pub trash_bytes: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+pub struct ProfileScanResultDto {
+    pub profiles: Vec<ProfileInfoDto>,
+    pub orphans: Vec<ProfileInfoDto>,
+    pub archives: Vec<ProfileInfoDto>,
+    pub totals: ProfileTotalsDto,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+pub struct ProfileCleanInput {
+    #[serde(default)]
+    #[cfg_attr(feature = "specta", specta(optional))]
+    pub scope: Option<String>,
+    #[serde(default)]
+    #[cfg_attr(feature = "specta", specta(optional))]
+    pub name: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+pub struct ProfileCleanSkippedDto {
+    pub name: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+pub struct ProfileCleanResultDto {
+    pub profiles_cleaned: u32,
+    pub freed_bytes: f64,
+    pub freed_files: u32,
+    pub skipped: Vec<ProfileCleanSkippedDto>,
+    pub scope: String,
+    pub name: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+pub struct ActivityBlockerDto {
+    pub kind: String,
+    pub resource_id: String,
+    pub detail: JsonValue,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+pub struct ActivityDto {
+    pub draining: bool,
+    pub scheduler: CoreSchedulerStateDto,
+    pub open_pages: BTreeMap<String, OpenPageEntryDto>,
+    pub operations: Vec<OperationDto>,
+    pub blockers: Vec<ActivityBlockerDto>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+pub struct PrepareUpdateResultDto {
+    pub ready: bool,
+    pub committed: bool,
+    pub draining: bool,
+    pub scheduler: CoreSchedulerStateDto,
+    pub open_pages: BTreeMap<String, OpenPageEntryDto>,
+    pub operations: Vec<OperationDto>,
+    pub blockers: Vec<ActivityBlockerDto>,
 }

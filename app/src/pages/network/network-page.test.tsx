@@ -4,7 +4,7 @@ import userEvent from "@testing-library/user-event";
 import { tauri, makeBootstrap, makeAccount } from "@/test/harness";
 import { __resetKeeperStoreForTests, useKeeperStore } from "@/store/keeperStore";
 import { NetworkPage } from "./network-page";
-import type { NetworkConfigResult } from "@/ipc/generated";
+import type { NetworkConfigResult } from "@/ipc/types";
 
 const network: NetworkConfigResult = {
   config: { mode: "system", relayProxyId: null, systemProxyUrl: null, outboundInterface: null },

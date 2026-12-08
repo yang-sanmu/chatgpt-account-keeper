@@ -270,38 +270,115 @@ fn restrict_permissions(path: &Path) -> Result<(), CoreError> {
 
 #[cfg(windows)]
 fn restrict_permissions(path: &Path) -> Result<(), CoreError> {
-    use std::os::windows::process::CommandExt;
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
 
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
-    let domain = std::env::var("USERDOMAIN").unwrap_or_default();
-    let user = std::env::var("USERNAME").unwrap_or_default();
-    let identity = if domain.is_empty() {
-        user
-    } else {
-        format!("{domain}\\{user}")
+    use windows::core::PWSTR;
+    use windows::Win32::Foundation::{CloseHandle, LocalFree, HANDLE, HLOCAL, WIN32_ERROR};
+    use windows::Win32::Security::Authorization::{
+        SetEntriesInAclW, SetNamedSecurityInfoW, EXPLICIT_ACCESS_W, SET_ACCESS, SE_FILE_OBJECT,
+        TRUSTEE_IS_SID, TRUSTEE_IS_USER, TRUSTEE_W,
     };
-    let output = std::process::Command::new("icacls.exe")
-        .creation_flags(CREATE_NO_WINDOW)
-        .arg(path)
-        .arg("/inheritance:r")
-        .arg("/grant:r")
-        .arg(format!("{identity}:(F)"))
-        .output()
-        .map_err(|error| {
-            CoreError::new(
-                codes::KEY_PERMISSION_FAILED,
-                format!("无法执行 icacls.exe 限制主密钥权限：{error}"),
-                false,
-            )
-        })?;
-    if !output.status.success() {
-        let detail = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        return Err(CoreError::new(
+    use windows::Win32::Security::{
+        GetTokenInformation, TokenUser, ACL, DACL_SECURITY_INFORMATION, NO_INHERITANCE,
+        PROTECTED_DACL_SECURITY_INFORMATION, TOKEN_QUERY, TOKEN_USER,
+    };
+    use windows::Win32::Storage::FileSystem::FILE_ALL_ACCESS;
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    fn perm_err(path: &Path, detail: impl fmt::Display) -> CoreError {
+        CoreError::new(
             codes::KEY_PERMISSION_FAILED,
             format!("无法限制主密钥文件权限（{}）：{detail}", path.display()),
             false,
-        ));
+        )
+    }
+
+    // [F6] 使用 Windows 原生受保护 DACL（替代 icacls.exe 子进程）：
+    // 清空继承与一切显式旧 ACE（如 BUILTIN\Users:(R)），仅授予当前进程用户 SID 完全控制权。
+    unsafe {
+        let mut token = HANDLE::default();
+        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token)
+            .map_err(|e| perm_err(path, format!("OpenProcessToken 失败：{e}")))?;
+
+        struct HandleGuard(HANDLE);
+        impl Drop for HandleGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    let _ = CloseHandle(self.0);
+                }
+            }
+        }
+        let _token_guard = HandleGuard(token);
+
+        let mut needed: u32 = 0;
+        let _ = GetTokenInformation(token, TokenUser, None, 0, &mut needed);
+        if needed == 0 {
+            return Err(perm_err(path, "无法查询当前用户 SID 长度"));
+        }
+        let mut buffer = vec![0u8; needed as usize];
+        GetTokenInformation(
+            token,
+            TokenUser,
+            Some(buffer.as_mut_ptr() as *mut c_void),
+            needed,
+            &mut needed,
+        )
+        .map_err(|e| perm_err(path, format!("GetTokenInformation 失败：{e}")))?;
+
+        let token_user = &*(buffer.as_ptr() as *const TOKEN_USER);
+        let user_sid = token_user.User.Sid;
+
+        let explicit = EXPLICIT_ACCESS_W {
+            grfAccessPermissions: FILE_ALL_ACCESS.0,
+            grfAccessMode: SET_ACCESS,
+            grfInheritance: NO_INHERITANCE,
+            Trustee: TRUSTEE_W {
+                pMultipleTrustee: std::ptr::null_mut(),
+                MultipleTrusteeOperation: Default::default(),
+                TrusteeForm: TRUSTEE_IS_SID,
+                TrusteeType: TRUSTEE_IS_USER,
+                ptstrName: PWSTR(user_sid.0 as *mut u16),
+            },
+        };
+
+        let mut new_acl: *mut ACL = std::ptr::null_mut();
+        let acl_status = SetEntriesInAclW(Some(&[explicit]), None, &mut new_acl);
+        if acl_status != WIN32_ERROR(0) || new_acl.is_null() {
+            return Err(perm_err(
+                path,
+                format!("SetEntriesInAclW 失败（错误码 {}）", acl_status.0),
+            ));
+        }
+
+        struct AclGuard(*mut ACL);
+        impl Drop for AclGuard {
+            fn drop(&mut self) {
+                if !self.0.is_null() {
+                    unsafe {
+                        let _ = LocalFree(Some(HLOCAL(self.0 as *mut c_void)));
+                    }
+                }
+            }
+        }
+        let _acl_guard = AclGuard(new_acl);
+
+        let mut wide_path: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        let sec_status = SetNamedSecurityInfoW(
+            PWSTR(wide_path.as_mut_ptr()),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            None,
+            None,
+            Some(new_acl),
+            None,
+        );
+        if sec_status != WIN32_ERROR(0) {
+            return Err(perm_err(
+                path,
+                format!("SetNamedSecurityInfoW 失败（错误码 {}）", sec_status.0),
+            ));
+        }
     }
     Ok(())
 }
@@ -595,6 +672,53 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().contains(".tmp"))
             .collect();
         assert!(leftovers.is_empty());
+
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_protected_dacl_strips_explicit_builtin_users_read_ace() {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        let root = temp_dir("keeper-key-f6-dacl");
+        let key_file = root.join("config").join("ipc.key");
+        let db_file = root.join("data").join("keeper.db");
+        std::fs::create_dir_all(key_file.parent().unwrap()).unwrap();
+        let key = MasterKey::generate();
+        std::fs::write(&key_file, key.as_str()).unwrap();
+
+        // 模拟从备份恢复带显式 BUILTIN\Users:(R) ACE 的 ipc.key（*S-1-5-32-545 = BUILTIN\Users）。
+        let grant = std::process::Command::new("icacls.exe")
+            .creation_flags(CREATE_NO_WINDOW)
+            .arg(&key_file)
+            .arg("/grant")
+            .arg("*S-1-5-32-545:(R)")
+            .output()
+            .expect("执行 icacls 授予测试 ACE 失败");
+        assert!(
+            grant.status.success(),
+            "授予 BUILTIN\\Users:(R) 失败：{}",
+            String::from_utf8_lossy(&grant.stderr)
+        );
+
+        // 加载主密钥必须通过受保护 DACL 自动移除 BUILTIN\Users 等外部读权限。
+        let loaded = load_or_init_master_key(&key_file, &db_file).unwrap();
+        assert_eq!(loaded, key);
+
+        let inspect = std::process::Command::new("icacls.exe")
+            .creation_flags(CREATE_NO_WINDOW)
+            .arg(&key_file)
+            .output()
+            .expect("读取 ACL 失败");
+        assert!(inspect.status.success());
+        let stdout = String::from_utf8_lossy(&inspect.stdout);
+        let lower = stdout.to_ascii_lowercase();
+        assert!(
+            !lower.contains("builtin\\users") && !lower.contains("s-1-5-32-545"),
+            "受保护 DACL 必须清除 BUILTIN\\Users 读权限，实际 ACL:\n{stdout}"
+        );
 
         std::fs::remove_dir_all(&root).ok();
     }

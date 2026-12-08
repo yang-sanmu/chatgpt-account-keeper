@@ -1,4 +1,4 @@
-import type { HistoryEntryResult } from "@/ipc/generated";
+import type { HistoryEntryResult } from "@/ipc/types";
 import { summarizeEntry } from "@/lib/history-summary";
 import { RelativeTime } from "@/components/ui/relative-time";
 import { CheckCircle2, AlertCircle, HelpCircle, ShieldAlert } from "lucide-react";

@@ -32,13 +32,13 @@ export function AboutCard() {
           </div>
           
           <div className="grid grid-cols-[120px_1fr] items-baseline gap-4">
-            <Label className="text-secondary text-right">核心服务版本</Label>
-            <span className="text-sm">{connection.agentVersion ?? "未连接"}</span>
+            <Label className="text-secondary text-right">核心引擎版本</Label>
+            <span className="text-sm">{connection.agentVersion ?? startupInfo?.version ?? "未就绪"}</span>
           </div>
 
           <div className="grid grid-cols-[120px_1fr] items-baseline gap-4">
-            <Label className="text-secondary text-right">IPC 协议版本</Label>
-            <span className="text-sm">v1</span>
+            <Label className="text-secondary text-right">运行架构</Label>
+            <span className="text-sm">单进程内置核心 (keeper-core)</span>
           </div>
 
           <div className="grid grid-cols-[120px_1fr] items-baseline gap-4">
@@ -48,7 +48,14 @@ export function AboutCard() {
 
           <div className="grid grid-cols-[120px_1fr] items-baseline gap-4">
             <Label className="text-secondary text-right">数据目录</Label>
-            <span className="text-xs break-all font-mono text-secondary">{startupInfo?.dataDirectory ?? "未知"}</span>
+            <div className="space-y-1">
+              <span className="text-xs break-all font-mono text-secondary">{startupInfo?.dataDirectory ?? "未知"}</span>
+              {startupInfo?.dataDirectoryFromEnv && (
+                <p className="text-xs text-warn">
+                  当前由环境变量 GPTACCOUNTKEEPER_DESKTOP_DATA_ROOT 指定
+                </p>
+              )}
+            </div>
           </div>
         </div>
       </CardContent>

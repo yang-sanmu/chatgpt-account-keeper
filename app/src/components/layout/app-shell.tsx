@@ -214,8 +214,8 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                 size="icon-sm"
                 className="h-6 w-6 text-muted hover:text-primary"
                 onClick={() => void syncBootstrap()}
-                aria-label={connection.connected ? "手动同步" : "重新连接 Agent"}
-                title={connection.connected ? "手动同步状态" : "重新连接 Agent"}
+                aria-label={connection.connected ? "手动同步" : "重新初始化核心"}
+                title={connection.connected ? "手动同步状态" : "重新初始化核心"}
               >
                 <RefreshCw className="size-3" />
               </Button>
@@ -268,12 +268,12 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                   size="icon"
                   className="mx-auto mt-1"
                   onClick={() => void syncBootstrap()}
-                  aria-label={connection.connected ? "手动同步" : "重新连接 Agent"}
+                  aria-label={connection.connected ? "手动同步" : "重新初始化核心"}
                 >
                   <RefreshCw className="size-4 text-muted" />
                 </Button>
               </TooltipTrigger>
-              <TooltipContent side="right">{connection.connected ? "手动同步状态" : "重新连接 Agent"}</TooltipContent>
+              <TooltipContent side="right">{connection.connected ? "手动同步状态" : "重新初始化核心"}</TooltipContent>
             </Tooltip>
           )}
         </div>

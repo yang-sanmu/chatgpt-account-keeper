@@ -50,16 +50,16 @@ describe("断线后的手动恢复", () => {
     expect(tauri.calls.some((call) => call.command === "refresh_bootstrap")).toBe(false);
   });
 
-  it("重连失败保留真实原因，不把连接显示为已恢复", async () => {
-    tauri.emitConnection({ connected: false, status: "未连接", detail: "启动超时" });
+  it("初始化失败保留真实原因，不把连接显示为已恢复", async () => {
+    tauri.emitConnection({ connected: false, status: "核心未就绪", detail: "等待初始化" });
     tauri.onInvoke("connect_agent", () => ({
-      connected: false, status: "Agent 启动失败", detail: "找不到私有 Node",
+      connected: false, status: "核心启动受阻", detail: "主密钥未就绪",
     }));
 
     await store().syncBootstrap();
 
     expect(store().connection.connected).toBe(false);
-    expect(store().connection.detail).toBe("找不到私有 Node");
+    expect(store().connection.detail).toBe("主密钥未就绪");
   });
 
   it("在线同步只请求快照，不重新启动 Agent", async () => {
@@ -168,7 +168,7 @@ describe("全量快照与增量事件的闭环", () => {
     expect(store().scheduler.accounts["acc-1"]?.busy).toBe(false);
   });
 
-  it("scheduler.changed 之后同步托盘状态", () => {
+  it("scheduler.changed 更新调度状态且托盘同步由 Rust 侧直接完成", () => {
     tauri.emitAgentEvent("scheduler.changed", {
       running: true,
       enabled: true,
@@ -178,10 +178,8 @@ describe("全量快照与增量事件的闭环", () => {
 
     expect(store().scheduler.running).toBe(true);
     expect(
-      tauri.calls.some(
-        (call) => call.command === "set_scheduler_tray_state" && call.args?.running === true
-      )
-    ).toBe(true);
+      tauri.calls.some((call) => call.command === "set_scheduler_tray_state")
+    ).toBe(false);
   });
 
   it("完整调度快照也校正卡片占用，停止调度时保留仍在执行的账号", () => {

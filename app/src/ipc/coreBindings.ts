@@ -9,7 +9,7 @@ export const commands = {
 	coreListAccounts: (options?: InvokeOptions) => __TAURI_INVOKE<AccountView[]>("core_list_accounts", undefined, options),
 	coreCreateAccount: (input: CreateAccountInput, options?: InvokeOptions) => __TAURI_INVOKE<AccountView>("core_create_account", { input }, options),
 	coreUpdateAccount: (id: string, patch: AccountPatch, options?: InvokeOptions) => __TAURI_INVOKE<AccountView>("core_update_account", { id, patch }, options),
-	coreRemoveAccount: (id: string, options?: InvokeOptions) => __TAURI_INVOKE<RemoveAccountResult>("core_remove_account", { id }, options),
+	coreRemoveAccount: (input: RemoveAccountInput, options?: InvokeOptions) => __TAURI_INVOKE<RemoveAccountResult>("core_remove_account", { input }, options),
 	coreListGroups: (options?: InvokeOptions) => __TAURI_INVOKE<GroupDto[]>("core_list_groups", undefined, options),
 	coreCreateGroup: (input: CreateGroupInput, options?: InvokeOptions) => __TAURI_INVOKE<GroupDto>("core_create_group", { input }, options),
 	coreUpdateGroup: (id: string, patch: GroupPatch, options?: InvokeOptions) => __TAURI_INVOKE<GroupDto>("core_update_group", { id, patch }, options),
@@ -97,6 +97,20 @@ export const commands = {
 	coreIcloudStop: (options?: InvokeOptions) => __TAURI_INVOKE<IcloudStateDto>("core_icloud_stop", undefined, options),
 	coreIcloudUpdateLocal: (input: IcloudLocalUpdateInput, options?: InvokeOptions) => __TAURI_INVOKE<IcloudStateDto>("core_icloud_update_local", { input }, options),
 	coreIcloudAcknowledge: (options?: InvokeOptions) => __TAURI_INVOKE<IcloudStateDto>("core_icloud_acknowledge", undefined, options),
+	coreProfilesScan: (options?: InvokeOptions) => __TAURI_INVOKE<OperationDto>("core_profiles_scan", undefined, options),
+	coreProfilesCleanCache: (input: ProfileCleanInput, options?: InvokeOptions) => __TAURI_INVOKE<OperationDto>("core_profiles_clean_cache", { input }, options),
+	coreProfilesArchiveOrphan: (name: string, options?: InvokeOptions) => __TAURI_INVOKE<OperationDto>("core_profiles_archive_orphan", { name }, options),
+	coreProfilesPurgeOrphan: (name: string, options?: InvokeOptions) => __TAURI_INVOKE<OperationDto>("core_profiles_purge_orphan", { name }, options),
+	coreProfilesRestoreArchive: (name: string, options?: InvokeOptions) => __TAURI_INVOKE<OperationDto>("core_profiles_restore_archive", { name }, options),
+	coreProfilesPurgeArchive: (name: string, options?: InvokeOptions) => __TAURI_INVOKE<OperationDto>("core_profiles_purge_archive", { name }, options),
+	coreSchedulerGetState: (options?: InvokeOptions) => __TAURI_INVOKE<CoreSchedulerStateDto>("core_scheduler_get_state", undefined, options),
+	coreSchedulerStart: (options?: InvokeOptions) => __TAURI_INVOKE<SchedulerActionResultDto>("core_scheduler_start", undefined, options),
+	coreSchedulerStop: (options?: InvokeOptions) => __TAURI_INVOKE<SchedulerActionResultDto>("core_scheduler_stop", undefined, options),
+	coreOperationsGet: (id: string, options?: InvokeOptions) => __TAURI_INVOKE<OperationDto>("core_operations_get", { id }, options),
+	coreOperationsListActive: (options?: InvokeOptions) => __TAURI_INVOKE<OperationDto[]>("core_operations_list_active", undefined, options),
+	coreOperationsList: (input: OperationListInput, options?: InvokeOptions) => __TAURI_INVOKE<OperationDto[]>("core_operations_list", { input }, options),
+	coreQueueGetSnapshot: (options?: InvokeOptions) => __TAURI_INVOKE<QueueSnapshotDto>("core_queue_get_snapshot", undefined, options),
+	coreSystemGetActivity: (options?: InvokeOptions) => __TAURI_INVOKE<ActivityDto>("core_system_get_activity", undefined, options),
 	getStartupInfo: (options?: InvokeOptions) => __TAURI_INVOKE<StartupInfo>("get_startup_info", undefined, options),
 	connectAgent: (start: boolean, options?: InvokeOptions) => __TAURI_INVOKE<ConnectionSnapshot>("connect_agent", { start }, options),
 	refreshBootstrap: (options?: InvokeOptions) => __TAURI_INVOKE<null>("refresh_bootstrap", undefined, options),
@@ -108,10 +122,8 @@ export const commands = {
 	useDataRoot: (path: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("use_data_root", { path }, options),
 	newCommandId: (options?: InvokeOptions) => __TAURI_INVOKE<string>("new_command_id", undefined, options),
 	checkUpdate: (options?: InvokeOptions) => __TAURI_INVOKE<UpdateStatus>("check_update", undefined, options),
+	/**  进程内自更新安装编排：预检 → 下载 → 提交排空与检查点 → 释放核心句柄 → 安装并重启。 */
 	installUpdate: (options?: InvokeOptions) => __TAURI_INVOKE<null>("install_update", undefined, options),
-	setSchedulerTrayState: (running: boolean, options?: InvokeOptions) => __TAURI_INVOKE<null>("set_scheduler_tray_state", { running }, options),
-	/**  兜底通道：P1 阶段尚未迁入 `keeper-core` 的其余方法显式报错，绝不偷起 Node Agent。 */
-	agentCall: (method: string, params: JsonValue | null, commandId: string | null, options?: InvokeOptions) => __TAURI_INVOKE<JsonValue>("agent_call", { method, params, commandId }, options),
 };
 
 /* Types */
@@ -245,6 +257,20 @@ export type AccountView = {
 	lastRunReason: string | null,
 };
 
+export type ActivityBlockerDto = {
+	kind: string,
+	resourceId: string,
+	detail: JsonValue,
+};
+
+export type ActivityDto = {
+	draining: boolean,
+	scheduler: CoreSchedulerStateDto,
+	openPages: { [key in string]: OpenPageEntryDto },
+	operations: OperationDto[],
+	blockers: ActivityBlockerDto[],
+};
+
 export type AddSubscriptionsInput = {
 	urls: string[],
 	names?: (string | null)[] | null,
@@ -342,6 +368,7 @@ export type ChromeProfileScanParamsInput = {
 
 export type CloseBehavior = "ask" | "minimizeToTray" | "exitAll";
 
+/**  核心连接状态快照（单进程模式下表示 `KeeperCore` 就绪/受阻状态）。 */
 export type ConnectionSnapshot = {
 	connected: boolean,
 	status: string,
@@ -779,6 +806,17 @@ export type OperationDto = {
 	finishedAt: string | null,
 	result: JsonValue | null,
 	error: ApiError | null,
+	effectiveSource?: string | null,
+};
+
+export type OperationListInput = {
+	limit?: number | null,
+	includeTerminal?: boolean | null,
+};
+
+export type ProfileCleanInput = {
+	scope?: string | null,
+	name?: string | null,
 };
 
 export type ProxyNodeDto = {
@@ -831,12 +869,43 @@ export type QuarantinedAccountDto = {
 	reason: string,
 };
 
+export type QueueBrowserRunsSummaryDto = {
+	active: number,
+	byPurpose: { [key in string]: number },
+};
+
+export type QueueSnapshotDto = {
+	queuedTotal: number,
+	waiting: QueueWaitingDto,
+	running: number,
+	closing: number,
+	workSlots: SlotUsageDto,
+	chromeSlots: SlotUsageDto,
+	bySource: { [key in string]: number },
+	byWorkKind: { [key in string]: number },
+	admissionPaused: boolean,
+	browserRuns: QueueBrowserRunsSummaryDto,
+};
+
+export type QueueWaitingDto = {
+	queued: number,
+	workSlot: number,
+	account: number,
+	chrome: number,
+};
+
 export type RefreshSubscriptionsInput = {
 	ids?: string[] | null,
 };
 
+export type RemoveAccountInput = {
+	id: string,
+	profileAction?: string | null,
+};
+
 export type RemoveAccountResult = {
 	ok: boolean,
+	profile?: JsonValue | null,
 };
 
 export type RemoveGroupResult = {
@@ -866,6 +935,14 @@ export type SchedulerAccountSummaryDto = {
 	busy: boolean,
 };
 
+export type SchedulerActionResultDto = {
+	running: boolean,
+	enabled: boolean,
+	accounts: { [key in string]: SchedulerAccountSummaryDto },
+	lastResults: { [key in string]: JsonValue },
+	message?: string | null,
+};
+
 export type SelectorCheckInput = {
 	id: string,
 	deep?: boolean | null,
@@ -877,6 +954,11 @@ export type SetNodeDirectOutboundInput = {
 	directOutbound: boolean,
 };
 
+export type SlotUsageDto = {
+	used: number,
+	limit: number,
+};
+
 export type StartupInfo = {
 	version: string,
 	dataDirectory: string,
@@ -886,6 +968,7 @@ export type StartupInfo = {
 	ipcKeyFile: string,
 	endpoint: string,
 	isDevelopment: boolean,
+	dataDirectoryFromEnv: boolean,
 	initialized: boolean,
 	bootstrapWarning: string | null,
 	coreError: ApiError | null,

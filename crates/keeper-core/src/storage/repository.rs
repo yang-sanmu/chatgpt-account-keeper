@@ -852,6 +852,36 @@ impl KeeperRepository {
         Ok(())
     }
 
+    pub fn list_all_account_ids(&self) -> Result<Vec<String>, CoreError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id FROM accounts ORDER BY sort_order ASC, id ASC")?;
+        let ids = stmt
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(ids)
+    }
+
+    pub fn list_enabled_account_ids(&self) -> Result<Vec<String>, CoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id FROM accounts WHERE enabled != 0 ORDER BY sort_order ASC, id ASC",
+        )?;
+        let ids = stmt
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(ids)
+    }
+
+    pub fn is_account_enabled(&self, id: &str) -> Result<bool, CoreError> {
+        let enabled: Option<i64> = self
+            .conn
+            .query_row("SELECT enabled FROM accounts WHERE id = ?1", [id], |row| {
+                row.get(0)
+            })
+            .optional()?;
+        Ok(enabled.is_some_and(|v| v != 0))
+    }
+
     // -------------------------------------------------------------------------
     // 4 类加密字段的数据库读写（用于互操作验收与凭证底座）
     // -------------------------------------------------------------------------
@@ -1437,7 +1467,7 @@ impl KeeperRepository {
         });
 
         let next_host = match &patch.imap_host {
-            None => current.imap_host,
+            None => current.imap_host.clone(),
             Some(None) => None,
             Some(Some(raw)) => {
                 let trimmed = raw.trim();
@@ -1468,7 +1498,7 @@ impl KeeperRepository {
         let next_tls = patch.imap_tls.unwrap_or(current.imap_tls != 0);
 
         let next_user = match &patch.imap_user {
-            None => current.imap_user,
+            None => current.imap_user.clone(),
             Some(None) => None,
             Some(Some(raw)) => {
                 let trimmed = raw.trim();
@@ -1484,8 +1514,25 @@ impl KeeperRepository {
             }
         };
 
+        let eq_opt_ci = |a: Option<&str>, b: Option<&str>| match (a, b) {
+            (Some(x), Some(y)) => x.eq_ignore_ascii_case(y),
+            (None, None) => true,
+            _ => false,
+        };
+        let endpoint_changed = !eq_opt_ci(current.imap_host.as_deref(), next_host.as_deref())
+            || u16::try_from(current.imap_port).unwrap_or(993) != next_port
+            || (current.imap_tls != 0) != next_tls
+            || !eq_opt_ci(current.imap_user.as_deref(), next_user.as_deref());
+
         let next_sealed_pw = match &patch.imap_password {
-            None => current.imap_sealed_password,
+            None => {
+                // [F8] 仅当主机、端口、TLS 与用户名均未变化时才复用已保存授权码，目标端变化要求重新输入。
+                if endpoint_changed {
+                    None
+                } else {
+                    current.imap_sealed_password
+                }
+            }
             Some(None) => None,
             Some(Some(pw)) if pw.is_empty() => None,
             Some(Some(pw)) => {
@@ -2440,6 +2487,49 @@ impl KeeperRepository {
         Ok(())
     }
 
+    pub fn set_scheduler_enabled(&self, enabled: bool) -> Result<(), CoreError> {
+        self.conn.execute(
+            "UPDATE app_settings SET scheduler_enabled = ?1 WHERE singleton_id = 1",
+            [i64::from(enabled)],
+        )?;
+        Ok(())
+    }
+
+    pub fn save_scheduler_account(
+        &self,
+        account_id: &str,
+        next_at: Option<&str>,
+        last_at: Option<&str>,
+        last_result_state: Option<&str>,
+        last_result_json: Option<&str>,
+    ) -> Result<(), CoreError> {
+        self.conn.execute(
+            "INSERT INTO scheduler_state(account_id, next_at, last_at, last_result_state, last_result_json)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(account_id) DO UPDATE SET
+               next_at = excluded.next_at,
+               last_at = excluded.last_at,
+               last_result_state = excluded.last_result_state,
+               last_result_json = excluded.last_result_json",
+            params![
+                account_id,
+                next_at,
+                last_at,
+                last_result_state,
+                last_result_json,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_scheduler_account(&self, account_id: &str) -> Result<(), CoreError> {
+        self.conn.execute(
+            "DELETE FROM scheduler_state WHERE account_id = ?1",
+            [account_id],
+        )?;
+        Ok(())
+    }
+
     pub fn update_scheduler_last_result(
         &self,
         account_id: &str,
@@ -2847,6 +2937,7 @@ fn operation_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<OperationDto>
         finished_at: row.get(10)?,
         result: result_json.and_then(|raw| serde_json::from_str(&raw).ok()),
         error: error_json.and_then(|raw| serde_json::from_str::<ApiError>(&raw).ok()),
+        effective_source: None,
     })
 }
 
@@ -3408,6 +3499,7 @@ mod tests {
             finished_at: None,
             result: None,
             error: None,
+            effective_source: None,
         };
         let done_op = OperationDto {
             id: "op-done".into(),

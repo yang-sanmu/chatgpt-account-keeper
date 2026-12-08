@@ -53,7 +53,6 @@ import {
   refreshBootstrap,
   resetKeyAndSecrets,
   saveSettings,
-  setSchedulerTrayState,
   showMainWindow,
   subscribeTauriEvents,
 } from "@/ipc/bridge";
@@ -75,6 +74,7 @@ import type {
   ExitProgress,
   Group,
   HistoryAccount,
+  IcloudState,
   IpcParams,
   Operation,
   OperationMethod,
@@ -83,9 +83,11 @@ import type {
   QueueSnapshot,
   SchedulerState,
   StartupInfo,
+  TemporaryWindowHomepagePreset,
+  TemporaryWindowResult,
+  TemporaryWindowTrashItem,
   UpdateStatus,
 } from "@/ipc/types";
-import type { IcloudState } from "@/ipc/generated";
 import {
   applyAccountChanged,
   applyAccountRemoved,
@@ -196,9 +198,9 @@ interface KeeperState {
   emailsRevealed: boolean;
 
   groups: Group[];
-  temporaryWindows: import("@/ipc/generated").TemporaryWindowResult[];
-  temporaryWindowsTrash: import("@/ipc/generated").TemporaryWindowTrashItem[];
-  temporaryWindowHomepagePresets: import("@/ipc/generated").TemporaryWindowHomepagePreset[];
+  temporaryWindows: TemporaryWindowResult[];
+  temporaryWindowsTrash: TemporaryWindowTrashItem[];
+  temporaryWindowHomepagePresets: TemporaryWindowHomepagePreset[];
   icloud: IcloudState | null;
   dismissedIcloudDeleteOpId: string | null;
   proxies: ProxyState;
@@ -896,8 +898,7 @@ export const useKeeperStore = create<KeeperStore>()((set, get) => {
             ...(scheduler.running ? { schedulerStartDialogOpen: false } : {}),
           };
         });
-        // 让托盘菜单与真实状态一致。
-        void setSchedulerTrayState(scheduler.running);
+        // 单进程模式下系统托盘菜单由 Rust 核心在 scheduler.changed 路径直接同步。
         break;
       }
 
@@ -1340,10 +1341,10 @@ export const useKeeperStore = create<KeeperStore>()((set, get) => {
           const connection = await connectAgent(true);
           set({ connection });
           if (!connection.connected) {
-            notify.error("重新连接 Agent 失败", connection.detail);
+            notify.error("初始化核心失败", connection.detail);
             return;
           }
-          notify.success("Agent 已重新连接并请求全量同步");
+          notify.success("核心已就绪并完成全量同步");
           return;
         }
         await refreshBootstrap();

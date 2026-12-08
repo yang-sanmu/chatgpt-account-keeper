@@ -71,7 +71,7 @@ const CORE_COMMAND_TO_METHOD: Record<
   },
   core_remove_account: {
     method: "accounts.remove",
-    toParams: (args) => ({ id: args?.id }),
+    toParams: (args) => (args?.input ?? { id: args?.id }) as Record<string, unknown>,
   },
   core_list_groups: { method: "groups.list", toParams: () => ({}) },
   core_create_group: {
@@ -351,6 +351,42 @@ const CORE_COMMAND_TO_METHOD: Record<
     toParams: (args) => (args?.input ?? {}) as Record<string, unknown>,
   },
   core_icloud_acknowledge: { method: "icloud.acknowledge", toParams: () => ({}) },
+  core_profiles_scan: { method: "profiles.scan", toParams: () => ({}) },
+  core_profiles_clean_cache: {
+    method: "profiles.cleanCache",
+    toParams: (args) => (args?.input ?? {}) as Record<string, unknown>,
+  },
+  core_profiles_archive_orphan: {
+    method: "profiles.archiveOrphan",
+    toParams: (args) => ({ name: args?.name }),
+  },
+  core_profiles_purge_orphan: {
+    method: "profiles.purgeOrphan",
+    toParams: (args) => ({ name: args?.name }),
+  },
+  core_profiles_restore_archive: {
+    method: "profiles.restoreArchive",
+    toParams: (args) => ({ name: args?.name }),
+  },
+  core_profiles_purge_archive: {
+    method: "profiles.purgeArchive",
+    toParams: (args) => ({ name: args?.name }),
+  },
+  core_scheduler_get_state: { method: "scheduler.getState", toParams: () => ({}) },
+  core_scheduler_start: { method: "scheduler.start", toParams: () => ({}) },
+  core_scheduler_stop: { method: "scheduler.stop", toParams: () => ({}) },
+  core_operations_get: {
+    method: "operations.get",
+    toParams: (args) => ({ id: args?.id }),
+  },
+  core_operations_list_active: { method: "operations.listActive", toParams: () => ({}) },
+  core_operations_list: {
+    method: "operations.list",
+    toParams: (args) => (args?.input ?? {}) as Record<string, unknown>,
+  },
+  core_queue_get_snapshot: { method: "queue.getSnapshot", toParams: () => ({}) },
+  core_system_get_activity: { method: "system.getActivity", toParams: () => ({}) },
+  core_bootstrap: { method: "system.bootstrap", toParams: () => ({}) },
 };
 
 export const DEFAULT_STARTUP_INFO = {
@@ -362,6 +398,7 @@ export const DEFAULT_STARTUP_INFO = {
   ipcKeyFile: "C:\\test\\config\\ipc.key",
   endpoint: "in-process://keeper-core",
   isDevelopment: true,
+  dataDirectoryFromEnv: false,
   initialized: true,
   bootstrapWarning: null,
   coreError: null,
@@ -378,13 +415,6 @@ export const DEFAULT_STARTUP_INFO = {
 
 async function invokeInHarness(command: string, args?: Record<string, unknown>): Promise<unknown> {
   calls.push({ command, args });
-
-  if (command === "agent_call") {
-    const method = String(args?.method ?? "");
-    const handler = methodHandlers.get(method);
-    if (handler) return handler((args?.params ?? {}) as Record<string, unknown>);
-    return null;
-  }
 
   const handler = commandHandlers.get(command);
   if (handler) return handler(command, args);
@@ -474,7 +504,6 @@ export const tauri: TauriHarness = {
 
   methodSequence() {
     return calls.flatMap((call) => {
-      if (call.command === "agent_call") return [String(call.args?.method ?? "")];
       const mapped = CORE_COMMAND_TO_METHOD[call.command];
       return mapped ? [mapped.method] : [];
     });

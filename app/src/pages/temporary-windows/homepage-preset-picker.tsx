@@ -4,7 +4,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { cn } from "@/lib/utils";
-import type { TemporaryWindowHomepagePreset } from "@/ipc/generated";
+import type { TemporaryWindowHomepagePreset } from "@/ipc/types";
 
 export interface BuiltinHomepagePreset {
   id: string;

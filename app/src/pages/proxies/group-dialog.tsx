@@ -53,17 +53,36 @@ export function GroupDialog({ state, onClose }: GroupDialogProps) {
     setSubmitting(true);
     try {
       const cid = await newCommandId();
-      const patch = {
-        name: name.trim(),
-        proxyId: proxyId === "none" ? null : proxyId,
-        timezone: timezone.trim() || null,
-        locale: locale.trim() || null,
-      };
+      const nextTimezone = timezone.trim() || null;
+      const nextLocale = locale.trim() || null;
 
       if (state.mode === "create") {
+        const patch = {
+          name: name.trim(),
+          proxyId: proxyId === "none" ? null : proxyId,
+          timezone: nextTimezone,
+          locale: nextLocale,
+        };
         await agentCall("groups.create", patch, cid);
         notify.success("分组已创建", patch.name);
       } else {
+        // 仅在用户实际改动时区/语言时才回传对应字段，避免编辑名称或节点时误把自动探测的
+        // 分组时区改写为手动固定值（tzManual=true）。
+        const patch: {
+          name: string;
+          proxyId: string | null;
+          timezone?: string | null;
+          locale?: string | null;
+        } = {
+          name: name.trim(),
+          proxyId: proxyId === "none" ? null : proxyId,
+        };
+        if (nextTimezone !== (state.group.timezone ?? null)) {
+          patch.timezone = nextTimezone;
+        }
+        if (nextLocale !== (state.group.locale ?? null)) {
+          patch.locale = nextLocale;
+        }
         await agentCall("groups.update", { id: state.group.id, patch }, cid);
         notify.success("分组已更新", patch.name);
       }

@@ -725,12 +725,37 @@ async fn focus_existing_session(
             true,
         ));
     };
-    if still_cancelled || manual.is_closed() || manual.activate(&target_id).await.is_err() {
+    if still_cancelled || manual.is_closed() {
         return Err(CoreError::new(
             codes::RESOURCE_BUSY,
             "Chrome 窗口正在关闭，请稍后重试",
             true,
         ));
+    }
+    if manual.activate(&target_id).await.is_err() {
+        // [F10] 初始标签页已关闭但同窗口仍有其他存活页面时，自动改选存活页面置前。
+        let mut candidates = manual.pages();
+        candidates.sort_by_key(|p| !is_chatgpt_url(&p.url));
+        let mut activated_target = None;
+        for page in candidates {
+            if page.target_id == target_id {
+                continue;
+            }
+            if manual.activate(&page.target_id).await.is_ok() {
+                activated_target = Some(page.target_id);
+                break;
+            }
+        }
+        let Some(next_target_id) = activated_target else {
+            return Err(CoreError::new(
+                codes::RESOURCE_BUSY,
+                "Chrome 窗口正在关闭，请稍后重试",
+                true,
+            ));
+        };
+        if let Ok(mut s) = session_arc.lock() {
+            s.primary_target_id = Some(next_target_id);
+        }
     }
     Ok(OpenPageResultDto {
         ok: true,

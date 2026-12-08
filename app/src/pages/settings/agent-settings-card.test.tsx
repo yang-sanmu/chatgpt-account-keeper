@@ -1,14 +1,31 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import Ajv2020 from "ajv/dist/2020";
-import methodSchema from "../../../../contracts/ipc-v1.methods.schema.json";
 import { makeBootstrap, tauri } from "@/test/harness";
 import { __resetKeeperStoreForTests, useKeeperStore } from "@/store/keeperStore";
 import { AgentSettingsCard } from "./agent-settings-card";
 
-const validateUpdate = new Ajv2020({ strict: true, allErrors: true })
-  .compile(methodSchema.$defs.settingsUpdateParams);
+const ALLOWED_PATCH_KEYS = new Set([
+  "intervalMinutes",
+  "jitterMinutes",
+  "headless",
+  "statusCheckMinutes",
+  "statusCheckOnStartup",
+  "statusCheckEnabled",
+  "promoCheckEnabled",
+  "scheduledPromoCheckEnabled",
+  "openPageTimeoutMinutes",
+  "profileAutoCleanEnabled",
+]);
+
+function assertValidSettingsUpdate(params: Record<string, unknown> | undefined): void {
+  expect(params).toBeDefined();
+  const patch = params?.patch as Record<string, unknown> | undefined;
+  expect(patch).toBeTypeOf("object");
+  for (const key of Object.keys(patch ?? {})) {
+    expect(ALLOWED_PATCH_KEYS.has(key), `unexpected settings patch key: ${key}`).toBe(true);
+  }
+}
 
 beforeEach(async () => {
   vi.clearAllMocks();
@@ -18,7 +35,7 @@ beforeEach(async () => {
 });
 
 describe("Agent 配置保存", () => {
-  it.each([false, true])("调度器状态为 %s 时，修改配置通过真实 IPC 参数契约", async (schedulerEnabled) => {
+  it.each([false, true])("调度器状态为 %s 时，修改配置只提交合法可写字段", async (schedulerEnabled) => {
     const user = userEvent.setup();
     const bootstrap = makeBootstrap();
     const settings = { ...(bootstrap.settings as Record<string, unknown>), schedulerEnabled };
@@ -26,7 +43,7 @@ describe("Agent 配置保存", () => {
     let savedParams: Record<string, unknown> | undefined;
     tauri.onMethod("settings.update", (params) => {
       savedParams = params;
-      if (!validateUpdate(params)) throw new Error(JSON.stringify(validateUpdate.errors));
+      assertValidSettingsUpdate(params);
       return { ...settings, ...(params.patch as object) };
     });
 
@@ -36,7 +53,7 @@ describe("Agent 配置保存", () => {
     await user.click(screen.getByRole("button", { name: "保存设置" }));
 
     await waitFor(() => expect(savedParams).toBeDefined());
-    expect(validateUpdate(savedParams), JSON.stringify(validateUpdate.errors)).toBe(true);
+    assertValidSettingsUpdate(savedParams);
     expect(savedParams?.patch).not.toHaveProperty("schedulerEnabled");
     expect(savedParams?.patch).toMatchObject({ intervalMinutes: 90, statusCheckEnabled: true });
     await waitFor(() => expect(screen.getByRole("button", { name: "保存设置" })).toBeDisabled());

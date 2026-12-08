@@ -1,11 +1,7 @@
-pub mod agent;
-pub mod commands;
 pub mod core_bridge;
 pub mod instance;
-pub mod ipc;
 pub mod paths;
 pub mod settings;
-pub mod state;
 pub mod tray;
 pub mod update;
 
@@ -82,6 +78,10 @@ pub fn run() {
                 app_version,
             ));
 
+            let tray_handles = tray::build(&handle)?;
+            core_state.set_tray_handles(Arc::clone(&tray_handles));
+            app.manage(Arc::clone(&tray_handles));
+
             // 已有数据库时启动期立即按 fail-closed 规则校验 ipc.key 并打开核心；
             // 若坏钥/缺钥则停写并保留 startup_error 给前端恢复界面，绝不静默重建。
             if core_state.paths.data_directory_initialized() {
@@ -91,9 +91,6 @@ pub fn run() {
             }
 
             app.manage(Arc::clone(&core_state));
-
-            let tray_handles = tray::build(&handle)?;
-            app.manage(Arc::clone(&tray_handles));
 
             // 同数据目录的第二实例激活信号。守卫所有权移入后台线程直至进程退出。
             {

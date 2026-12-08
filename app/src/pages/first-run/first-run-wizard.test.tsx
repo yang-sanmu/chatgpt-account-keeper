@@ -21,6 +21,21 @@ describe("P1 首次引导与坏钥恢复", () => {
     expect(screen.queryByText(/从旧版本导入/)).not.toBeInTheDocument();
   });
 
+  it("环境变量覆盖数据目录时展示明确提示并禁用选择目录入口", () => {
+    useKeeperStore.setState({
+      startupInfo: {
+        ...DEFAULT_STARTUP_INFO,
+        initialized: false,
+        dataDirectory: "D:\\override-data",
+        dataDirectoryFromEnv: true,
+      },
+    });
+    render(<FirstRunWizard />);
+    expect(screen.getByText("当前数据目录由环境变量覆盖")).toBeVisible();
+    expect(screen.getByText("D:\\override-data")).toBeVisible();
+    expect(screen.getByText(/已禁用界面目录切换/)).toBeVisible();
+  });
+
   it("启动检测到坏钥时阻断写入并需二次确认才重置主密钥", async () => {
     const user = userEvent.setup();
     let broken = true;

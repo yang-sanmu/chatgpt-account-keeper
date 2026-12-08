@@ -28,6 +28,7 @@ use crate::error::{codes, CoreError};
 use crate::events::CoreEvent;
 use crate::mail::{account_id_from_token, PromoCheckOutcome, SharedInboxRegistry};
 use crate::network::ProxyManager;
+use crate::runtime::queue::{QueueExecutionContext, QueueStage};
 use crate::storage::repository::KeeperRepository;
 use crate::storage::sealing::SealingBox;
 
@@ -158,6 +159,28 @@ pub async fn refresh_account_status(
     operation_id: Option<String>,
     cancel: &CancellationToken,
 ) -> Result<AccountStatusResultDto, CoreError> {
+    refresh_account_status_with_queue(
+        ctx,
+        account_id,
+        proxy_id_override,
+        false,
+        operation_id,
+        None,
+        cancel,
+    )
+    .await
+}
+
+/// 统一后台队列调用的单账号状态巡检入口（支持外部持锁、`auto_relogin` 与分阶段上报）。
+pub async fn refresh_account_status_with_queue(
+    ctx: &InspectAccountContext<'_>,
+    account_id: &str,
+    proxy_id_override: Option<&str>,
+    auto_relogin: bool,
+    operation_id: Option<String>,
+    queue_ctx: Option<&QueueExecutionContext>,
+    cancel: &CancellationToken,
+) -> Result<AccountStatusResultDto, CoreError> {
     let trimmed_override = proxy_id_override.map(str::trim).filter(|s| !s.is_empty());
 
     match trimmed_override {
@@ -168,8 +191,9 @@ pub async fn refresh_account_status(
                         ctx,
                         account_id,
                         Some(proxy_url),
-                        false,
+                        auto_relogin,
                         operation_id,
+                        queue_ctx,
                         cancel,
                     )
                 })
@@ -180,8 +204,9 @@ pub async fn refresh_account_status(
                 ctx,
                 account_id,
                 None,
-                false,
+                auto_relogin,
                 operation_id,
+                queue_ctx,
                 cancel,
             )
             .await
@@ -195,6 +220,7 @@ async fn refresh_account_status_with_proxy_url(
     override_proxy_url: Option<String>,
     auto_relogin: bool,
     operation_id: Option<String>,
+    queue_ctx: Option<&QueueExecutionContext>,
     cancel: &CancellationToken,
 ) -> Result<AccountStatusResultDto, CoreError> {
     // 先校验账号存在；若账号正被占锁（如打开网页），返回 skipped 而不是强行抢占用户窗口
@@ -220,17 +246,41 @@ async fn refresh_account_status_with_proxy_url(
         (settings.promo_check_enabled, account, creds, imap)
     };
 
-    let _lock_guard = match ctx.locks.try_acquire(account_id) {
-        Ok(g) => g,
-        Err(err) => {
-            return Ok(status_dto_from_account_view(
-                &current_view,
-                true,
-                Some("busy".into()),
-                Some(err.message),
-            ));
+    let _lock_guard = if queue_ctx.is_some() {
+        None
+    } else {
+        match ctx.locks.try_acquire(account_id) {
+            Ok(g) => Some(g),
+            Err(err) => {
+                return Ok(status_dto_from_account_view(
+                    &current_view,
+                    true,
+                    Some("busy".into()),
+                    Some(err.message),
+                ));
+            }
         }
     };
+
+    let pre_acquired_slot = if let Some(qctx) = queue_ctx {
+        qctx.set_stage(QueueStage::WaitingChrome, Some("等待 Chrome 槽".into()));
+        let slot = qctx
+            .slots
+            .acquire_chrome_slot(false, cancel, Some(account_id.to_string()))
+            .await?;
+        if cancel.is_cancelled() {
+            return Err(CoreError::new(codes::CANCELLED, "巡检已取消", false));
+        }
+        qctx.revalidate()?;
+        qctx.set_stage(QueueStage::Launching, Some("正在启动 Chrome".into()));
+        Some(slot)
+    } else {
+        None
+    };
+
+    let effective_source = queue_ctx
+        .map(|q| q.effective_source().as_str().to_string())
+        .unwrap_or_else(|| "manual".into());
 
     let (_, spec) = ctx
         .launcher
@@ -239,7 +289,7 @@ async fn refresh_account_status_with_proxy_url(
                 account_id,
                 headless: true,
                 purpose: "status-check",
-                effective_source: Some("manual".into()),
+                effective_source: Some(effective_source),
                 operation_id,
                 override_proxy_url,
                 proxy_bypass: Vec::new(),
@@ -250,7 +300,7 @@ async fn refresh_account_status_with_proxy_url(
 
     let handle = match ctx
         .launcher
-        .launch_automation_with_close_reason(spec, cancel)
+        .launch_automation_with_slot(spec, pre_acquired_slot, cancel)
         .await
     {
         Ok(h) => h,
@@ -264,6 +314,10 @@ async fn refresh_account_status_with_proxy_url(
         }
     };
     let run_id = handle.run_id.clone();
+    if let Some(qctx) = queue_ctx {
+        qctx.attach_browser_run(&run_id);
+        qctx.set_stage(QueueStage::Running, Some("正在检查登录状态".into()));
+    }
     let target_url = read_chatgpt_url(ctx.data_dir, ctx.resource_root);
 
     let inspect_result = async {
@@ -391,6 +445,9 @@ async fn refresh_account_status_with_proxy_url(
     }
     .await;
 
+    if let Some(qctx) = queue_ctx {
+        qctx.set_stage(QueueStage::Closing, Some("正在关闭 Chrome".into()));
+    }
     let close_tag = if cancel.is_cancelled() {
         "status-check-cancelled"
     } else {
@@ -606,6 +663,7 @@ where
             override_proxy_url.clone(),
             auto_relogin,
             operation_id.clone(),
+            None,
             cancel,
         )
         .await

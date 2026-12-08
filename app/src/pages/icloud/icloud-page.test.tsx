@@ -3,7 +3,7 @@ import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { tauri, makeBootstrap, makeOperation } from "@/test/harness";
 import { __resetKeeperStoreForTests, useKeeperStore } from "@/store/keeperStore";
-import type { IcloudState } from "@/ipc/generated";
+import type { IcloudState } from "@/ipc/types";
 import { notify } from "@/lib/notify";
 import { IcloudPage, parseDeleteInput } from "./icloud-page";
 

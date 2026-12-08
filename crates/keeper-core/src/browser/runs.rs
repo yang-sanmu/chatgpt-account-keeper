@@ -7,20 +7,23 @@
 //! 3. **未证归零即隔离**：无法证明进程树归零的 run 进入 `close_failed`、留在 `active`、隔离对应 `accountId`，
 //!    并按指数退避（15s → 60s）复查回收。
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tokio::sync::{broadcast, watch};
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::browser::executable::BrowserEngine;
+use crate::browser::locks::AccountLockRegistry;
 use crate::cdp::CdpClient;
 use crate::dto::{
     BrowserRunCloseResultDto, BrowserRunDto, BrowserRunListResultDto, QuarantinedAccountDto,
 };
 use crate::events::CoreEvent;
 use crate::process::ManagedProcess;
+use crate::runtime::slots::ChromeSlotGuard;
 use crate::storage::repository::now_iso;
 
 pub const CHROME_CLOSE_BUDGET: Duration = Duration::from_secs(5);
@@ -34,7 +37,6 @@ const RECENT_TTL: Duration = Duration::from_secs(30 * 60);
 const RECHECK_BASE: Duration = Duration::from_secs(15);
 const RECHECK_MAX: Duration = Duration::from_secs(60);
 
-#[derive(Debug, Clone)]
 pub struct RegisterRunInput {
     pub account_id: String,
     pub operation_id: Option<String>,
@@ -43,6 +45,7 @@ pub struct RegisterRunInput {
     pub profile_path: Option<String>,
     pub headless: bool,
     pub engine: BrowserEngine,
+    pub chrome_slot: Option<ChromeSlotGuard>,
 }
 
 struct ActiveRun {
@@ -51,6 +54,7 @@ struct ActiveRun {
     engine: BrowserEngine,
     process: Option<Arc<Mutex<Option<ManagedProcess>>>>,
     client: Option<CdpClient>,
+    _chrome_slot: Option<ChromeSlotGuard>,
     closing_rx: Option<watch::Receiver<bool>>,
     recheck_delay: Duration,
     recheck_scheduled: bool,
@@ -71,15 +75,32 @@ pub struct BrowserRunRegistry {
     state: Mutex<RegistryState>,
     events_tx: broadcast::Sender<CoreEvent>,
     close_budget_override: Option<Duration>,
+    locks: Option<Arc<AccountLockRegistry>>,
+    recheck_cancel: CancellationToken,
 }
 
 impl BrowserRunRegistry {
     pub fn new(events_tx: broadcast::Sender<CoreEvent>) -> Self {
-        Self::with_budget_override(events_tx, None)
+        Self::with_locks_and_budget(events_tx, None, None)
+    }
+
+    pub fn with_locks(
+        events_tx: broadcast::Sender<CoreEvent>,
+        locks: Arc<AccountLockRegistry>,
+    ) -> Self {
+        Self::with_locks_and_budget(events_tx, Some(locks), None)
     }
 
     pub fn with_budget_override(
         events_tx: broadcast::Sender<CoreEvent>,
+        close_budget_override: Option<Duration>,
+    ) -> Self {
+        Self::with_locks_and_budget(events_tx, None, close_budget_override)
+    }
+
+    pub fn with_locks_and_budget(
+        events_tx: broadcast::Sender<CoreEvent>,
+        locks: Option<Arc<AccountLockRegistry>>,
         close_budget_override: Option<Duration>,
     ) -> Self {
         Self {
@@ -90,7 +111,50 @@ impl BrowserRunRegistry {
             }),
             events_tx,
             close_budget_override,
+            locks,
+            recheck_cancel: CancellationToken::new(),
         }
+    }
+
+    pub fn cancel_all_rechecks(&self) {
+        self.recheck_cancel.cancel();
+    }
+
+    pub fn count_by_purpose(&self) -> BTreeMap<String, u32> {
+        let guard = self.lock_state();
+        let mut counts = BTreeMap::new();
+        for run in guard.active.values() {
+            *counts.entry(run.dto.purpose.clone()).or_insert(0) += 1;
+        }
+        counts
+    }
+
+    pub fn active_count(&self) -> usize {
+        self.lock_state().active.len()
+    }
+
+    /// 原子更新活动 `BrowserRun` 的 `effectiveSource` 与派生 `purpose`（队列提升时同步）。
+    pub fn update_effective_source(
+        &self,
+        browser_run_id: &str,
+        effective_source: &str,
+        purpose: Option<&str>,
+    ) {
+        let dto = {
+            let mut guard = self.lock_state();
+            let Some(run) = guard.active.get_mut(browser_run_id) else {
+                return;
+            };
+            if run.closing_rx.is_some() {
+                return;
+            }
+            run.dto.effective_source = Some(effective_source.to_string());
+            if let Some(p) = purpose {
+                run.dto.purpose = p.to_string();
+            }
+            run.dto.clone()
+        };
+        self.emit_run(&dto);
     }
 
     fn lock_state(&self) -> std::sync::MutexGuard<'_, RegistryState> {
@@ -138,6 +202,7 @@ impl BrowserRunRegistry {
                     engine: input.engine,
                     process: None,
                     client: None,
+                    _chrome_slot: input.chrome_slot,
                     closing_rx: None,
                     recheck_delay: RECHECK_BASE,
                     recheck_scheduled: false,
@@ -483,7 +548,7 @@ impl BrowserRunRegistry {
         browser_run_id: &str,
         close_error: Option<String>,
     ) -> Option<BrowserRunDto> {
-        let dto = {
+        let (dto, released_quarantine_account) = {
             let mut guard = self.lock_state();
             let mut run = guard.active.remove(browser_run_id)?;
             run.dto.state = "closed".into();
@@ -496,11 +561,17 @@ impl BrowserRunRegistry {
                 .active
                 .values()
                 .any(|r| r.dto.account_id == account_id && r.dto.state == "close_failed");
-            if !still_failed {
-                guard.quarantined.remove(&account_id);
-            }
-            dto
+            let released = if !still_failed && guard.quarantined.remove(&account_id).is_some() {
+                Some(account_id)
+            } else {
+                None
+            };
+            // run 在此处 drop，随之释放 _chrome_slot
+            (dto, released)
         };
+        if let (Some(ref locks), Some(ref aid)) = (&self.locks, &released_quarantine_account) {
+            locks.release_quarantine(aid);
+        }
         self.emit_run(&dto);
         Some(dto)
     }
@@ -510,7 +581,7 @@ impl BrowserRunRegistry {
         browser_run_id: &str,
         close_error: String,
     ) -> Option<BrowserRunDto> {
-        let (dto, should_schedule, delay) = {
+        let (dto, account_id, err_copy, should_schedule, delay) = {
             let mut guard = self.lock_state();
             let run = guard.active.get_mut(browser_run_id)?;
             run.closing_rx = None;
@@ -519,24 +590,36 @@ impl BrowserRunRegistry {
             run.dto.close_error = Some(close_error.clone());
             let account_id = run.dto.account_id.clone();
             let dto = run.dto.clone();
-            let should_schedule = !run.recheck_scheduled;
+            let should_schedule = !run.recheck_scheduled && !self.recheck_cancel.is_cancelled();
             let delay = run.recheck_delay;
             if should_schedule {
                 run.recheck_scheduled = true;
                 run.recheck_delay = (run.recheck_delay * 2).min(RECHECK_MAX);
             }
-            guard.quarantined.insert(account_id, close_error);
-            (dto, should_schedule, delay)
+            guard
+                .quarantined
+                .insert(account_id.clone(), close_error.clone());
+            (dto, account_id, close_error, should_schedule, delay)
         };
+        if let Some(ref locks) = self.locks {
+            locks.quarantine(&account_id, err_copy);
+        }
         self.emit_run(&dto);
 
         if should_schedule {
             let reg = Arc::clone(self);
             let run_id = browser_run_id.to_string();
+            let cancel = self.recheck_cancel.clone();
             if let Ok(handle) = tokio::runtime::Handle::try_current() {
                 handle.spawn(async move {
-                    tokio::time::sleep(delay).await;
-                    reg.recheck_failed(&run_id).await;
+                    tokio::select! {
+                        _ = tokio::time::sleep(delay) => {
+                            if !cancel.is_cancelled() {
+                                reg.recheck_failed(&run_id).await;
+                            }
+                        }
+                        _ = cancel.cancelled() => {}
+                    }
                 });
             }
         }

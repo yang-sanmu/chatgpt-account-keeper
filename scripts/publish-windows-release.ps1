@@ -234,24 +234,20 @@ function Get-RequiredAssetName {
     return @(
         "ChatGPT-Account-Keeper_${Version}_windows_x86_64-setup.exe",
         "ChatGPT-Account-Keeper_${Version}_windows_x86_64-setup.exe.sig",
-        "ChatGPT-Account-Keeper_${Version}_win-x64-agent.cdx.json",
 
         "ChatGPT-Account-Keeper_${Version}_darwin_aarch64.dmg",
         "ChatGPT-Account-Keeper_${Version}_darwin_aarch64.app.tar.gz",
         "ChatGPT-Account-Keeper_${Version}_darwin_aarch64.app.tar.gz.sig",
-        "ChatGPT-Account-Keeper_${Version}_osx-arm64-agent.cdx.json",
 
         "ChatGPT-Account-Keeper_${Version}_darwin_x86_64.dmg",
         "ChatGPT-Account-Keeper_${Version}_darwin_x86_64.app.tar.gz",
         "ChatGPT-Account-Keeper_${Version}_darwin_x86_64.app.tar.gz.sig",
-        "ChatGPT-Account-Keeper_${Version}_osx-x64-agent.cdx.json",
 
         "ChatGPT-Account-Keeper_${Version}_linux_x86_64.AppImage",
         "ChatGPT-Account-Keeper_${Version}_linux_x86_64.AppImage.sig",
         "ChatGPT-Account-Keeper_${Version}_linux_x86_64.AppImage.minisig",
         "ChatGPT-Account-Keeper_${Version}_linux_x86_64.deb",
         "ChatGPT-Account-Keeper_${Version}_linux_x86_64.rpm",
-        "ChatGPT-Account-Keeper_${Version}_linux-x64-agent.cdx.json",
         'SHA256SUMS.linux-x64.txt',
         'SHA256SUMS.linux-x64.txt.minisig',
         'minisign.pub',

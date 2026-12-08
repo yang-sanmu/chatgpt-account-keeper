@@ -1,4 +1,4 @@
-import type { NetworkConfigParams, NetworkConfigResult } from "@/ipc/generated";
+import type { NetworkConfigParams, NetworkConfigResult } from "@/ipc/types";
 import type { ProxyNode } from "@/ipc/types";
 
 const UDP_ONLY_PROXY_TYPES = new Set(["hysteria2", "tuic", "hysteria", "wireguard"]);

@@ -4,7 +4,7 @@ import userEvent from "@testing-library/user-event";
 import { tauri, makeBootstrap, makeOperation } from "@/test/harness";
 import { __resetKeeperStoreForTests, useKeeperStore } from "@/store/keeperStore";
 import { TemporaryWindowsPage } from "./temporary-windows-page";
-import type { TemporaryWindowResult, TemporaryWindowTrashItem } from "@/ipc/generated";
+import type { TemporaryWindowResult, TemporaryWindowTrashItem } from "@/ipc/types";
 
 const windowRecord: TemporaryWindowResult = { id: "tmp_a", name: "日本窗口", note: "购物测试", homepage: "https://example.com/",
   proxyId: "custom_jp", createdAt: "2026-10-19T00:00:00Z", updatedAt: "2026-10-19T00:00:00Z", timezone: "Asia/Tokyo",

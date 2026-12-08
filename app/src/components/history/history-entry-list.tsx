@@ -1,5 +1,5 @@
 import * as React from "react";
-import type { HistoryEntryResult } from "@/ipc/generated";
+import type { HistoryEntryResult } from "@/ipc/types";
 import { formatDate, formatDateTime } from "@/lib/format";
 import { describeEntryPreview, summarizeEntry } from "@/lib/history-summary";
 import { StatusDot } from "@/components/ui/status-dot";

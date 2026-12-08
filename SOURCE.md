@@ -2,13 +2,13 @@
 
 For each release, the complete project source is the repository tree at the matching `v<version>` tag. GitHub's automatically generated source archives and the explicit `chatgpt-account-keeper-<version>-source.zip` release asset contain that tree, including build scripts and workflow definitions.
 
-Windows build requirements and commands are documented in `README.md`. Exact JavaScript dependency versions are recorded in `package-lock.json` (Agent) and `app/package-lock.json` (Tauri client frontend), and every platform release includes an Agent SBOM. The chrome-launcher broker has no external `PackageReference`; its .NET SDK is pinned by `tools/chrome-launcher/global.json`. Rust dependencies are recorded in `app/src-tauri/Cargo.lock`; private runtime versions and hashes are recorded in `build/runtime-versions.json`.
+Build requirements and commands are documented in `README.md`. Exact Rust dependency versions for both `crates/keeper-core` and `app/src-tauri` are recorded in the repository root `Cargo.lock`. Exact frontend build dependency versions are recorded in `app/package-lock.json`. The pinned `mihomo` binary version and SHA-256 hashes are recorded in `build/runtime-versions.json`. Release packages do not bundle Node.js, `.NET`, Playwright, or Chromium.
 
-The management client is built with Rust + Tauri (`app/`). The Tauri client embeds its frontend assets in the executable and loads them over a custom protocol rather than an HTTP server, so it does not offer program functionality over a network within the meaning of AGPL section 13.
+The desktop application is a single-process Rust + Tauri 2 binary (`crates/keeper-core` + `app/`). The Tauri client embeds its frontend assets in the executable and loads them over a custom protocol rather than an HTTP server, so it does not offer program functionality over a network within the meaning of AGPL section 13.
 
-The release packages include an unmodified, platform-specific mihomo executable under GPL-3.0. Its corresponding source is published as `mihomo-v1.19.29-source.zip` beside the release and is also available from https://github.com/MetaCubeX/mihomo/tree/v1.19.29. The installed package includes the exact GPL license and runtime-version record under `licenses/`.
+The release packages include an unmodified, platform-specific `mihomo` executable under GPL-3.0. Its corresponding source is published as `mihomo-v1.19.29-source.zip` beside the release and is also available from https://github.com/MetaCubeX/mihomo/tree/v1.19.29. The installed package includes the exact GPL license and runtime-version record under `licenses/`.
 
-Node.js source for the bundled v24.11.1 runtime is available from https://github.com/nodejs/node/tree/v24.11.1 and https://nodejs.org/dist/v24.11.1/. Other dependency source locations and licenses are indexed in `THIRD_PARTY_NOTICES.md` and the release SBOM.
+Other dependency source locations and licenses are indexed in `THIRD_PARTY_NOTICES.md`, `Cargo.lock`, and `app/package-lock.json`.
 
 ## Release signing status
 

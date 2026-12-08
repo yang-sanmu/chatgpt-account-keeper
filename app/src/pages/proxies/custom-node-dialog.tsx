@@ -9,8 +9,8 @@ import { agentCall } from "@/ipc/bridge";
 import { useKeeperStore } from "@/store/keeperStore";
 import { notify } from "@/lib/notify";
 import { cn } from "@/lib/utils";
-import type { CustomProxyDetails } from "@/ipc/generated";
-import { parseCustomProxyInput } from "../../../../src/customProxyInput.js";
+import type { CustomProxyDetails } from "@/ipc/types";
+import { parseCustomProxyInput } from "@/lib/custom-proxy-input";
 import {
   effectiveSystemProxyServer,
   isUdpOnlyNode,

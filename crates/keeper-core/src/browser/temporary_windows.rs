@@ -193,6 +193,10 @@ impl TemporaryWindowManager {
         Ok(())
     }
 
+    pub fn set_draining(&self, draining: bool) {
+        self.stopping.store(draining, Ordering::SeqCst);
+    }
+
     fn read_proxy_nodes(&self) -> Result<Vec<StoredProxyNode>, CoreError> {
         let repo = self
             .repo

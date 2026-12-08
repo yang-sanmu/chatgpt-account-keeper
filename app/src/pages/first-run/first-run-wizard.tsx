@@ -11,6 +11,8 @@ import { notify } from "@/lib/notify";
 type WizardStep = "menu" | "data-root-check" | "restart-required";
 
 export function FirstRunWizard() {
+  const startupInfo = useKeeperStore((s) => s.startupInfo);
+  const dataDirectoryFromEnv = Boolean(startupInfo?.dataDirectoryFromEnv);
   const [step, setStep] = useState<WizardStep>("menu");
   const [loading, setLoading] = useState(false);
   const [dataRootCheck, setDataRootCheck] = useState<DataRootCheck | null>(null);
@@ -35,7 +37,7 @@ export function FirstRunWizard() {
 
   // 路径 B：选择已有或自定义数据目录
   const handlePickDataRoot = async () => {
-    if (loading) return;
+    if (loading || dataDirectoryFromEnv) return;
     try {
       const selected = await open({ directory: true });
       if (!selected || typeof selected !== "string") return;
@@ -73,6 +75,22 @@ export function FirstRunWizard() {
               <p className="text-secondary text-base">请选择数据初始化方式</p>
             </div>
 
+            {dataDirectoryFromEnv && (
+              <div className="p-4 bg-warn-soft border border-warn/40 rounded-lg text-sm space-y-1">
+                <div className="flex items-center gap-2 font-medium text-warn">
+                  <AlertCircle className="size-4 shrink-0" />
+                  <span>当前数据目录由环境变量覆盖</span>
+                </div>
+                <p className="text-secondary">
+                  检测到环境变量 <span className="font-mono text-xs">GPTACCOUNTKEEPER_DESKTOP_DATA_ROOT</span> 已设置为：
+                </p>
+                <p className="font-mono text-xs break-all text-primary">{startupInfo?.dataDirectory}</p>
+                <p className="text-xs text-muted">
+                  在此生效期间无法通过界面切换数据目录；如需切换，请修改或移除该环境变量后重启应用。
+                </p>
+              </div>
+            )}
+
             <Card
               className="hover:border-accent cursor-pointer transition-colors"
               onClick={handleCreateNew}
@@ -84,14 +102,23 @@ export function FirstRunWizard() {
                   </div>
                   <div>
                     <CardTitle className="text-lg">新建空库</CardTitle>
-                    <CardDescription>在默认位置初始化一个新的空数据目录，适合全新开始。</CardDescription>
+                    <CardDescription>
+                      {dataDirectoryFromEnv
+                        ? "在环境变量指定的数据目录中初始化一个新的空库。"
+                        : "在默认位置初始化一个新的空数据目录，适合全新开始。"}
+                    </CardDescription>
                   </div>
                 </div>
               </CardHeader>
             </Card>
 
             <Card
-              className="hover:border-accent cursor-pointer transition-colors"
+              className={
+                dataDirectoryFromEnv
+                  ? "opacity-55 cursor-not-allowed"
+                  : "hover:border-accent cursor-pointer transition-colors"
+              }
+              aria-disabled={dataDirectoryFromEnv || undefined}
               onClick={handlePickDataRoot}
             >
               <CardHeader>
@@ -101,7 +128,11 @@ export function FirstRunWizard() {
                   </div>
                   <div>
                     <CardTitle className="text-lg">选择已有数据目录</CardTitle>
-                    <CardDescription>选择已包含 keeper.db 的数据目录，或指定自定义的本地磁盘目录。</CardDescription>
+                    <CardDescription>
+                      {dataDirectoryFromEnv
+                        ? "环境变量 GPTACCOUNTKEEPER_DESKTOP_DATA_ROOT 生效中，已禁用界面目录切换。"
+                        : "选择已包含 keeper.db 的数据目录，或指定自定义的本地磁盘目录。"}
+                    </CardDescription>
                   </div>
                 </div>
               </CardHeader>

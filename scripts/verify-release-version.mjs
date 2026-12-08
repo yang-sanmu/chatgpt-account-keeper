@@ -19,12 +19,15 @@ export function verifyReleaseVersion(expectedVersion, root = repositoryRoot) {
   );
   const cargoToml = fs.readFileSync(path.join(appRoot, "src-tauri", "Cargo.toml"), "utf8");
   const cargoVersion = readCargoPackageVersion(cargoToml);
+  const coreCargoToml = fs.readFileSync(path.join(root, "crates", "keeper-core", "Cargo.toml"), "utf8");
+  const coreCargoVersion = readCargoPackageVersion(coreCargoToml);
   const versions = {
     "app/package.json": packageJson.version,
     "app/package-lock.json": packageLock.version,
     "app/package-lock root": packageLock.packages?.[""]?.version,
     "app/src-tauri/tauri.conf.json": tauriConfig.version,
     "app/src-tauri/Cargo.toml": cargoVersion,
+    "crates/keeper-core/Cargo.toml": coreCargoVersion,
   };
   const mismatches = Object.entries(versions).filter(([, version]) => version !== expectedVersion);
   if (mismatches.length > 0) {

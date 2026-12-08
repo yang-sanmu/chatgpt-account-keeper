@@ -13,14 +13,9 @@ const repositoryRoot = path.resolve(scriptDirectory, "..");
 const manifestPath = path.join(repositoryRoot, "build", "runtime-versions.json");
 
 export function resolveRuntimeDownloads(manifest, rid) {
-  const node = manifest.node?.runtimes?.[rid];
   const mihomo = manifest.mihomo?.runtimes?.[rid];
-  if (!node || !mihomo) throw new Error(`runtime-versions.json does not support ${rid}`);
+  if (!mihomo) throw new Error(`runtime-versions.json does not support ${rid}`);
   return {
-    node: {
-      ...node,
-      url: `https://nodejs.org/dist/v${manifest.node.version}/${node.archive}`,
-    },
     mihomo: {
       ...mihomo,
       url: `https://github.com/MetaCubeX/mihomo/releases/download/v${manifest.mihomo.version}/${mihomo.archive}`,
@@ -48,33 +43,13 @@ export async function downloadReleaseRuntime({ rid, outputDirectory, fetchImpl =
   const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
   const downloads = resolveRuntimeDownloads(manifest, rid);
   const windows = rid === "win-x64";
-  const executableName = windows ? "node.exe" : "node";
   const mihomoName = windows ? "mihomo.exe" : "mihomo";
   const downloadRoot = path.join(outputRoot, "downloads");
   const extractRoot = path.join(outputRoot, "extract");
-  const nodeOutput = path.join(outputRoot, "node");
   const mihomoOutput = path.join(outputRoot, "mihomo");
-  for (const directory of [downloadRoot, extractRoot, nodeOutput, mihomoOutput]) {
+  for (const directory of [downloadRoot, extractRoot, mihomoOutput]) {
     fs.mkdirSync(directory, { recursive: true });
   }
-
-  const nodeArchive = await fetchBuffer(downloads.node.url, fetchImpl);
-  verifySha256(nodeArchive, downloads.node.sha256, downloads.node.archive);
-  const nodeArchivePath = path.join(downloadRoot, downloads.node.archive);
-  fs.writeFileSync(nodeArchivePath, nodeArchive);
-  const nodeExtract = path.join(extractRoot, "node");
-  fs.mkdirSync(nodeExtract, { recursive: true });
-  extractWithTar(nodeArchivePath, nodeExtract);
-  const extractedNode = findFile(nodeExtract, executableName);
-  const nodeDistributionRoot = windows
-    ? path.dirname(extractedNode)
-    : path.dirname(path.dirname(extractedNode));
-  const extractedNodeLicense = path.join(nodeDistributionRoot, "LICENSE");
-  if (!fs.existsSync(extractedNodeLicense)) {
-    throw new Error(`Node.js distribution is missing its LICENSE: ${extractedNodeLicense}`);
-  }
-  copyExecutable(extractedNode, path.join(nodeOutput, executableName), !windows);
-  fs.copyFileSync(extractedNodeLicense, path.join(nodeOutput, "LICENSE"));
 
   const mihomoArchive = await fetchBuffer(downloads.mihomo.url, fetchImpl);
   verifySha256(mihomoArchive, downloads.mihomo.sha256, downloads.mihomo.archive);
@@ -97,8 +72,6 @@ export async function downloadReleaseRuntime({ rid, outputDirectory, fetchImpl =
   );
 
   return {
-    nodeExecutable: path.join(nodeOutput, executableName),
-    nodeLicense: path.join(nodeOutput, "LICENSE"),
     mihomoExecutable: path.join(mihomoOutput, mihomoName),
     mihomoLicense: path.join(mihomoOutput, "LICENSE"),
   };

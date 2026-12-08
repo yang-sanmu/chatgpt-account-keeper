@@ -53,7 +53,7 @@ import type {
   TemporaryWindowResult,
   TemporaryWindowSaveParams,
   TemporaryWindowTrashItem,
-} from "@/ipc/generated";
+} from "@/ipc/types";
 import { formatDateTime } from "@/lib/format";
 import { notify } from "@/lib/notify";
 import { cn } from "@/lib/utils";

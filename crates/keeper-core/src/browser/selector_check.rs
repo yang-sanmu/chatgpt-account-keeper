@@ -24,6 +24,7 @@ use crate::browser::page_scripts::load_raw_selectors_json;
 use crate::cdp::{CdpClient, WaitUntil};
 use crate::error::{codes, CoreError};
 use crate::events::CoreEvent;
+use crate::runtime::queue::{QueueExecutionContext, QueueStage};
 
 const PROBE_TEXT: &str = "hello";
 const COMPOSER_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -612,6 +613,18 @@ pub async fn check_selectors_for_account(
     operation_id: Option<String>,
     cancel: &CancellationToken,
 ) -> Result<SelectorCheckReport, CoreError> {
+    check_selectors_for_account_with_queue(ctx, account_id, deep, operation_id, None, cancel).await
+}
+
+/// 统一后台队列调用的选择器自检入口（`queue_ctx` 存在时复用外部已持有的账号锁并按阶段上报）。
+pub async fn check_selectors_for_account_with_queue(
+    ctx: &RunAccountContext<'_>,
+    account_id: &str,
+    deep: bool,
+    operation_id: Option<String>,
+    queue_ctx: Option<&QueueExecutionContext>,
+    cancel: &CancellationToken,
+) -> Result<SelectorCheckReport, CoreError> {
     if let Some(raw) = load_raw_selectors_json(ctx.data_dir, ctx.resource_root) {
         let config_errors = validate_selector_config(&raw);
         if !config_errors.is_empty() {
@@ -630,7 +643,32 @@ pub async fn check_selectors_for_account(
         repo.get_settings()?
     };
 
-    let _lock_guard = ctx.locks.try_acquire(account_id)?;
+    let _lock_guard = if queue_ctx.is_some() {
+        None
+    } else {
+        Some(ctx.locks.try_acquire(account_id)?)
+    };
+
+    let pre_acquired_slot = if let Some(qctx) = queue_ctx {
+        qctx.set_stage(QueueStage::WaitingChrome, Some("等待 Chrome 槽".into()));
+        let slot = qctx
+            .slots
+            .acquire_chrome_slot(false, cancel, Some(account_id.to_string()))
+            .await?;
+        if cancel.is_cancelled() {
+            return Err(CoreError::new(codes::CANCELLED, "选择器自检已取消", false));
+        }
+        qctx.revalidate()?;
+        qctx.set_stage(QueueStage::Launching, Some("正在启动 Chrome".into()));
+        Some(slot)
+    } else {
+        None
+    };
+
+    let effective_source = queue_ctx
+        .map(|q| q.effective_source().as_str().to_string())
+        .unwrap_or_else(|| "manual".into());
+
     let (_, spec) = ctx
         .launcher
         .prepare_account_spec(
@@ -638,7 +676,7 @@ pub async fn check_selectors_for_account(
                 account_id,
                 headless: settings.headless,
                 purpose: "selector-check",
-                effective_source: Some("manual".into()),
+                effective_source: Some(effective_source),
                 operation_id,
                 override_proxy_url: None,
                 proxy_bypass: Vec::new(),
@@ -647,7 +685,15 @@ pub async fn check_selectors_for_account(
         )
         .await?;
 
-    let handle = ctx.launcher.launch_automation(spec, cancel).await?;
+    let handle = ctx
+        .launcher
+        .launch_automation_with_slot(spec, pre_acquired_slot, cancel)
+        .await
+        .map_err(|(err, _)| err)?;
+    if let Some(qctx) = queue_ctx {
+        qctx.attach_browser_run(&handle.run_id);
+        qctx.set_stage(QueueStage::Running, Some("正在执行选择器自检".into()));
+    }
     let selectors = SelectorsConfig::load(ctx.data_dir, ctx.resource_root);
 
     let report_res = async {
@@ -694,6 +740,9 @@ pub async fn check_selectors_for_account(
     }
     .await;
 
+    if let Some(qctx) = queue_ctx {
+        qctx.set_stage(QueueStage::Closing, Some("正在关闭 Chrome".into()));
+    }
     let close_reason = if cancel.is_cancelled() {
         "selector-check-cancelled"
     } else {

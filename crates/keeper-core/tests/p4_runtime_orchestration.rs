@@ -685,3 +685,160 @@ async fn p4_r1_inspect_accounts_uses_queue_waits_for_lock_and_propagates_auto_re
 
     core.drain_and_shutdown(false, "test").await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn p4_f21_scheduler_start_runs_already_overdue_account_and_reschedules() {
+    use std::sync::Arc;
+
+    let env = IsolatedCoreEnv::new("keeper-p4-f21");
+    let core = Arc::new(KeeperCore::open(&env.paths, Some("0.3.0-test".into())).unwrap());
+    let acc = core
+        .create_account(&CreateAccountInput {
+            note: Some("overdue-start-acc".into()),
+            enabled: Some(true),
+            ..Default::default()
+        })
+        .unwrap();
+
+    // 1. 无 Tokio 运行时上下文时 start() 必须拒绝发布假运行态，且不得把数据库 enabled 写成 true
+    let core_for_sync = Arc::clone(&core);
+    std::thread::spawn(move || {
+        assert!(tokio::runtime::Handle::try_current().is_err());
+        let res = core_for_sync.scheduler_start();
+        assert!(!res.running);
+        assert!(!res.enabled);
+    })
+    .join()
+    .unwrap();
+    assert!(!core.scheduler_state().enabled);
+
+    let (ran_tx, mut ran_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    core.queue().register_handler(
+        keeper_core::runtime::WorkKind::AccountRun,
+        Arc::new(move |qctx| {
+            let ran_tx = ran_tx.clone();
+            Box::pin(async move {
+                let _ = ran_tx.send(qctx.account_id);
+                Ok(keeper_core::runtime::QueueHandlerOutcome {
+                    ok: true,
+                    state: Some("succeeded".into()),
+                    message: Some("ok".into()),
+                    result: None,
+                    history_attempted: true,
+                })
+            })
+        }),
+    );
+    core.queue().start_event_listeners();
+
+    // 2. 连续多轮在时钟已装入“立即可触发”到期账号时启动调度器，验证绝不因旧代次被误取消而丢排期
+    for round in 0..5 {
+        let overdue_ts = now_epoch_ms() - 60_000;
+        core.scheduler().note_scheduled(&acc.id, Some(overdue_ts));
+        core.scheduler().clock().schedule(&acc.id, overdue_ts);
+
+        let started = core.scheduler_start();
+        assert!(started.running, "第 {round} 轮启动后 running 必须为 true");
+
+        let fired_id = tokio::time::timeout(Duration::from_secs(2), ran_rx.recv())
+            .await
+            .unwrap_or_else(|_| panic!("第 {round} 轮已到期账号未能触发执行（疑似启动代次竞态）"))
+            .unwrap();
+        assert_eq!(fired_id, acc.id);
+
+        // 等待结算完成并确认账号重新获得未来内存排期
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let next_due = loop {
+            if let Some(ts) = core.scheduler().clock().due_at(&acc.id) {
+                if ts > now_epoch_ms() {
+                    break ts;
+                }
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "第 {round} 轮已到期账号执行结束后缺失下一次内存排期"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        assert!(next_due > now_epoch_ms());
+
+        let stopped = core.scheduler_stop();
+        assert!(!stopped.running);
+    }
+
+    core.drain_and_shutdown(false, "test").await.unwrap();
+}
+
+#[tokio::test]
+async fn p4_f22_try_spawn_tracked_blocks_update_and_rejects_after_commit() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    let env = IsolatedCoreEnv::new("keeper-p4-f22");
+    let core = Arc::new(KeeperCore::open(&env.paths, Some("0.3.0-test".into())).unwrap());
+
+    // 1. 活跃的 try_spawn_tracked(blocks_update = true) 同时计入 active_task_count 与 blockers
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let gate_bg = Arc::clone(&gate);
+    let op = core
+        .operations()
+        .try_spawn_tracked(
+            "proxy-import",
+            OperationDeclareOptions {
+                stage: Some("running".into()),
+                progress: Some(0.0),
+                blocks_update: true,
+                ..Default::default()
+            },
+            move |_h| async move {
+                gate_bg.notified().await;
+                Ok(TrackedOutcome::succeeded(None))
+            },
+        )
+        .unwrap();
+    assert_eq!(core.operations().active_task_count(), 1);
+
+    let preflight = core.prepare_update(false, Some("test")).await.unwrap();
+    assert!(!preflight.ready);
+    assert!(preflight
+        .blockers
+        .iter()
+        .any(|b| b.kind == "operation" && b.resource_id == op.id));
+
+    gate.notify_one();
+    let done = core.operations().wait_for_terminal(&op.id).await.unwrap();
+    assert_eq!(done.state, "succeeded");
+    assert!(
+        core.operations()
+            .wait_active_tasks(Duration::from_secs(2))
+            .await
+    );
+
+    // 2. 提交进入 draining 后，新的 try_spawn_tracked 原子返回 AGENT_DRAINING 且不执行闭包
+    let committed = core.prepare_update(true, Some("update")).await.unwrap();
+    assert!(committed.committed);
+
+    let executed = Arc::new(AtomicBool::new(false));
+    let executed_bg = Arc::clone(&executed);
+    let rejected_spawn = core
+        .operations()
+        .try_spawn_tracked(
+            "proxy-import",
+            OperationDeclareOptions {
+                blocks_update: true,
+                ..Default::default()
+            },
+            move |_h| async move {
+                executed_bg.store(true, Ordering::SeqCst);
+                Ok(TrackedOutcome::succeeded(None))
+            },
+        )
+        .unwrap_err();
+    assert_eq!(
+        rejected_spawn.code,
+        keeper_core::error::codes::AGENT_DRAINING
+    );
+    assert!(!executed.load(Ordering::SeqCst));
+
+    core.drain_and_shutdown(true, "update").await.unwrap();
+}

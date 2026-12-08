@@ -2477,6 +2477,7 @@ impl KeeperCore {
 
         self.slots.pause_admission();
         self.queue.stop_admission();
+        self.operations.stop_admission();
         self.status_monitor.stop();
         self.scheduler.drain(true);
         self.profile_maintenance.pause();
@@ -2552,6 +2553,7 @@ impl KeeperCore {
             self.icloud.set_draining(false);
             self.temporary_windows.set_draining(false);
             self.profile_maintenance.resume();
+            self.operations.resume_admission();
             self.queue.resume_admission();
             self.slots.resume_admission();
             self.status_monitor.restart();
@@ -2594,6 +2596,7 @@ impl KeeperCore {
         // 1. 停止所有定时器与队列准入
         self.slots.pause_admission();
         self.queue.stop_admission();
+        self.operations.stop_admission();
         self.queue.stop_listeners();
         self.status_monitor.stop();
         self.scheduler.drain(preserve_scheduler);
@@ -2673,6 +2676,7 @@ impl KeeperCore {
         self.shutdown_cancel.cancel();
         self.slots.pause_admission();
         self.queue.stop_admission();
+        self.operations.stop_admission();
         self.queue.stop_listeners();
         self.status_monitor.stop();
         self.scheduler.drain(false);

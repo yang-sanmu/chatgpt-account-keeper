@@ -125,7 +125,7 @@ export function OverviewPage() {
           <div className="flex flex-wrap items-center gap-4 text-xs">
             <div className="flex items-center gap-2">
               <Server className="size-4 text-muted" />
-              <span className="text-secondary">后台服务:</span>
+              <span className="text-secondary">本地核心:</span>
               <Badge variant={connection.connected ? "ok" : "warn"} className="text-2xs">
                 {connection.connected ? "已连接" : "未连接"}
               </Badge>

@@ -318,7 +318,7 @@ export type KeeperStore = KeeperState & KeeperActions;
 const INITIAL_STATE: KeeperState = {
   startupInfo: null,
   initializing: true,
-  connection: { connected: false, status: "正在初始化", detail: "准备连接后台服务" },
+  connection: { connected: false, status: "正在初始化", detail: "准备初始化本地核心" },
   draining: false,
 
   accounts: {},

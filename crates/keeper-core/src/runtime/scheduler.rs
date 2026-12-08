@@ -309,6 +309,7 @@ pub struct SchedulerService {
     queue: Arc<BackgroundQueue>,
     clock: Arc<ScheduleClock>,
     inner: Mutex<SchedulerInner>,
+    lifecycle_mu: Mutex<()>,
 }
 
 impl SchedulerService {
@@ -329,6 +330,7 @@ impl SchedulerService {
                 busy_accounts: HashSet::new(),
                 last_results: BTreeMap::new(),
             }),
+            lifecycle_mu: Mutex::new(()),
         });
 
         let weak = Arc::downgrade(&service);
@@ -343,6 +345,12 @@ impl SchedulerService {
 
     fn lock_inner(&self) -> std::sync::MutexGuard<'_, SchedulerInner> {
         self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn lock_lifecycle(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.lifecycle_mu
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
@@ -609,6 +617,7 @@ impl SchedulerService {
     }
 
     pub fn start(&self) -> SchedulerActionResultDto {
+        let _lifecycle = self.lock_lifecycle();
         if self.is_running() {
             let state = self.status();
             return SchedulerActionResultDto {
@@ -620,7 +629,19 @@ impl SchedulerService {
             };
         }
 
-        // 确保所有启用账号均已装载到时钟
+        // 先校验异步运行时上下文：无 Tokio 运行时不改动时钟、运行态、数据库或队列代次。
+        if tokio::runtime::Handle::try_current().is_err() {
+            let state = self.status();
+            return SchedulerActionResultDto {
+                running: false,
+                enabled: state.enabled,
+                accounts: state.accounts,
+                last_results: state.last_results,
+                message: Some("调度时钟启动失败：未处于异步运行时上下文".into()),
+            };
+        }
+
+        // 确保所有启用账号均已装载到时钟（此时时钟尚未启动，不会提前派发到期任务）
         let persisted = self.status();
         let enabled_ids = self
             .repo
@@ -649,7 +670,25 @@ impl SchedulerService {
             self.note_scheduled(&account_id, Some(next_at));
         }
 
+        // [F21] 先就绪本轮运行态、持久化开关与队列调度代次，最后再启动时钟派发，
+        // 避免启动瞬间已到期账号带着旧代次或 running=false 入队而被误取消并丢失下一次内存排期。
+        let prev_enabled = persisted.enabled;
+        {
+            self.lock_inner().running = true;
+        }
+        if let Ok(repo) = self.repo.lock() {
+            let _ = repo.set_scheduler_enabled(true);
+        }
+        self.queue.bump_scheduler_epoch();
+
         if !self.clock.start() {
+            {
+                self.lock_inner().running = false;
+            }
+            if let Ok(repo) = self.repo.lock() {
+                let _ = repo.set_scheduler_enabled(prev_enabled);
+            }
+            self.queue.bump_scheduler_epoch();
             let state = self.status();
             return SchedulerActionResultDto {
                 running: false,
@@ -659,13 +698,6 @@ impl SchedulerService {
                 message: Some("调度时钟启动失败：未处于异步运行时上下文".into()),
             };
         }
-        {
-            self.lock_inner().running = true;
-        }
-        if let Ok(repo) = self.repo.lock() {
-            let _ = repo.set_scheduler_enabled(true);
-        }
-        self.queue.bump_scheduler_epoch();
         self.emit_scheduler_changed();
 
         let state = self.status();
@@ -678,7 +710,7 @@ impl SchedulerService {
         }
     }
 
-    pub fn stop(&self) -> SchedulerActionResultDto {
+    fn stop_locked(&self) -> SchedulerActionResultDto {
         let was_running = {
             let mut inner = self.lock_inner();
             let prev = inner.running;
@@ -707,8 +739,14 @@ impl SchedulerService {
         }
     }
 
+    pub fn stop(&self) -> SchedulerActionResultDto {
+        let _lifecycle = self.lock_lifecycle();
+        self.stop_locked()
+    }
+
     /// 停机 / 更新期排空调度器：`preserve_enabled = true` 时保留数据库里的启用标志供更新重启后自动恢复。
     pub fn drain(&self, preserve_enabled: bool) {
+        let _lifecycle = self.lock_lifecycle();
         let should_restore = preserve_enabled
             && self
                 .repo
@@ -716,7 +754,7 @@ impl SchedulerService {
                 .ok()
                 .and_then(|r| r.read_scheduler_summary().ok())
                 .is_some_and(|s| s.enabled);
-        let _ = self.stop();
+        let _ = self.stop_locked();
         if should_restore {
             if let Ok(repo) = self.repo.lock() {
                 let _ = repo.set_scheduler_enabled(true);

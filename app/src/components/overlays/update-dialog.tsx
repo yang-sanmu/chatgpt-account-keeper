@@ -20,7 +20,7 @@ import { ScrollArea } from "@/components/ui/scroll-area";
 const STAGE_LABELS: Record<string, string> = {
   preflight: "检查安装条件",
   downloading: "下载更新包",
-  draining: "安全排空后台服务",
+  draining: "安全排空本地核心",
   stoppingAgent: "等待释放数据库句柄",
   installing: "安装并重启",
 };
@@ -109,7 +109,7 @@ export function UpdateDialog() {
               {/* 不可取消的阶段要提前说明，否则用户会一直找取消按钮。 */}
               {status?.canCancel === false && (
                 <p className="text-xs text-muted">
-                  此阶段无法取消：后台服务已进入拒绝写入状态，必须走完才能恢复。
+                  此阶段无法取消：本地核心已进入拒绝写入状态，必须走完才能恢复。
                 </p>
               )}
             </div>

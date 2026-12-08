@@ -14,7 +14,7 @@ import { formatDuration } from "@/lib/format";
 
 /// 退出各阶段的说明。让用户知道等的是什么，而不是只看到一个转圈。
 const STAGE_LABELS: Record<string, string> = {
-  connecting: "连接后台服务",
+  connecting: "准备本地核心",
   draining: "收尾正在运行的任务",
   waiting: "等待 Chrome 与数据库释放句柄",
   forcing: "强制回收进程树",
@@ -45,7 +45,7 @@ export function ExitProgressDialog() {
             {done ? "已安全退出" : "正在退出"}
           </AlertDialogTitle>
           <AlertDialogDescription>
-            正在让后台服务完成任务收尾与数据库检查点。等它自己走完最安全。
+            正在等待本地核心完成任务收尾与数据库检查点。等它自己走完最安全。
           </AlertDialogDescription>
         </AlertDialogHeader>
 

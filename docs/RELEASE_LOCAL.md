@@ -5,9 +5,8 @@
 
 ## 准备
 
-- Node.js：版本见 .node-version
+- Node.js：仅用于构建前端 Vite 资产与运行发布校验脚本，版本见 `.node-version`（不随包分发）
 - Rust stable 与 MSVC C++ 工具链
-- .NET SDK：只用于 tools/chrome-launcher，版本见 desktop/global.json
 - Git
 - 已生成的生产 Tauri updater 私钥
 
@@ -19,28 +18,27 @@ $env:TAURI_SIGNING_PRIVATE_KEY = 'D:\offline-backup\gpt-account-keeper-updater.k
 $env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD = '<password>'
 ~~~
 
-tauri.conf.json 中还必须已经内联对应公钥。脚本会拒绝 M5 占位符。
+`app/src-tauri/tauri.conf.json` 中还必须已经内联对应公钥。脚本会拒绝 M5 占位符。
 
 ## 构建
 
-五处 Tauri 版本一致后运行：
+六处版本（`app/package.json`、`app/package-lock.json` 两处、`app/src-tauri/tauri.conf.json`、`app/src-tauri/Cargo.toml`、`crates/keeper-core/Cargo.toml`）一致后运行：
 
 ~~~powershell
-.\scripts\build-local-release.ps1 -Version 0.2.4
+.\scripts\build-local-release.ps1 -Version 0.3.0
 ~~~
 
 脚本执行：
 
-1. 检查工作树与 Tauri 五处版本。
-2. 安装 Agent/前端依赖并构建 Windows chrome-launcher。
-3. 默认运行 Node、React 和 Rust fmt/clippy/test 门禁。
-4. 下载固定版本 Node/mihomo 并校验 SHA-256。
-5. 生成 release-resources、Agent SBOM 和 SHA256SUMS。
-6. 拒绝浏览器、旧管理页、调试符号与旧 Avalonia Desktop 混入资源。
-7. 用私有 Node 对 staged Agent 做 IPC/SQLite 烟测。
-8. 使用 Tauri 生成 NSIS 与 updater .sig，再按稳定文件名收集。
+1. 检查工作树与六处版本一致性。
+2. 安装 `app/` 前端依赖（`npm ci --prefix app --ignore-scripts`）。
+3. 默认运行前端 `typecheck` / `vitest` / `vite build` 与 Rust `fmt` / `clippy` / `cargo test --workspace` 门禁。
+4. 下载固定版本 `mihomo` 并校验 SHA-256。
+5. 生成单进程 `release-resources`（`mihomo`、`config/selectors.json`、`licenses/` 与 `SHA256SUMS`）。
+6. 运行 `verify-package.mjs` 强制按 RID 白名单校验资源，拒绝 Node、Chromium/Chrome、`.NET`、`public/index.html` 与调试符号混入。
+7. 使用 Tauri 生成 NSIS 与 updater `.sig`，再按稳定文件名收集。
 
-输出目录为 artifacts\local-tauri-win-x64-<版本>。
+输出目录为 `artifacts\local-tauri-win-x64-<版本>`。
 
 常用开关：
 

@@ -71,7 +71,7 @@ export function CloseConfirmDialog() {
             <span className="flex flex-col gap-0.5">
               <span className="text-base font-medium text-primary">退出全部</span>
               <span className="text-xs text-secondary">
-                停止调度、关闭所有 Chrome 窗口并结束后台服务。
+                停止调度、关闭所有受管 Chrome 窗口与代理内核并退出应用。
               </span>
             </span>
           </button>

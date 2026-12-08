@@ -697,6 +697,50 @@ fn spawn_proxy_reconcile(
     });
 }
 
+fn spawn_proxy_operation_inner<T, F, Fut, OnDone>(
+    core: &Arc<KeeperCore>,
+    kind: &str,
+    resource_id: Option<String>,
+    work: F,
+    on_done: OnDone,
+) -> Result<OperationDto, ApiError>
+where
+    T: serde::Serialize + Send + 'static,
+    F: FnOnce() -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = Result<T, keeper_core::error::CoreError>> + Send + 'static,
+    OnDone: FnOnce(&Arc<KeeperCore>, bool, Option<&str>) + Send + 'static,
+{
+    let bg_core = Arc::clone(core);
+    let res_id_bg = resource_id.clone();
+    core.operations()
+        .try_spawn_tracked(
+            kind,
+            OperationDeclareOptions {
+                resource_id,
+                stage: Some("running".into()),
+                progress: Some(0.0),
+                blocks_update: true,
+                ..Default::default()
+            },
+            move |_handle| async move {
+                // [F22] 已纳入 OperationRegistry 活跃任务与 blocks_update，
+                // 启动前再复核一次 draining，杜绝更新提交后写库。
+                bg_core.ensure_not_draining()?;
+                let outcome = work().await;
+                let succeeded = outcome.is_ok();
+                if succeeded {
+                    bg_core.queue().bump_config_epoch();
+                }
+                on_done(&bg_core, succeeded, res_id_bg.as_deref());
+                match outcome {
+                    Ok(value) => Ok(TrackedOutcome::succeeded(to_json_value(&value))),
+                    Err(err) => Err(err),
+                }
+            },
+        )
+        .map_err(ApiError::from)
+}
+
 async fn run_proxy_operation<T, F, Fut>(
     app: &AppHandle,
     state: &Arc<CoreState>,
@@ -706,90 +750,52 @@ async fn run_proxy_operation<T, F, Fut>(
     work: F,
 ) -> Result<OperationDto, ApiError>
 where
-    T: serde::Serialize,
-    F: FnOnce() -> Fut,
-    Fut: std::future::Future<Output = Result<T, keeper_core::error::CoreError>>,
+    T: serde::Serialize + Send + 'static,
+    F: FnOnce() -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = Result<T, keeper_core::error::CoreError>> + Send + 'static,
 {
-    core.ensure_not_draining().map_err(ApiError::from)?;
     state.ensure_event_forwarder(app, core);
-    let op = core.operations().declare(
+    let bg_app = app.clone();
+    let bg_state = Arc::clone(state);
+    let kind_owned = kind.to_string();
+    let op = spawn_proxy_operation_inner(
+        core,
         kind,
-        OperationDeclareOptions {
-            resource_id: resource_id.clone(),
-            stage: Some("running".into()),
-            progress: Some(0.0),
-            blocks_update: false,
-            ..Default::default()
-        },
-    );
-    let _ = core.operations().update(
-        &op.id,
-        OperationUpdate {
-            state: Some("running".into()),
-            ..Default::default()
-        },
-    );
-
-    let final_op = match work().await {
-        Ok(value) => core
-            .operations()
-            .update(
-                &op.id,
-                OperationUpdate {
-                    state: Some("succeeded".into()),
-                    stage: Some(None),
-                    progress: Some(Some(1.0)),
-                    result: Some(to_json_value(&value)),
-                    blocks_update: Some(false),
-                    ..Default::default()
-                },
-            )
-            .unwrap_or(op),
-        Err(err) => {
-            let api_err = ApiError::from(err);
-            core.operations()
-                .update(
-                    &op.id,
-                    OperationUpdate {
-                        state: Some("failed".into()),
-                        stage: Some(None),
-                        message: Some(Some(api_err.message.clone())),
-                        error: Some(Some(api_err)),
-                        blocks_update: Some(false),
-                        ..Default::default()
-                    },
-                )
-                .unwrap_or(op)
-        }
-    };
-
-    if let Ok(proxy_state) = core.proxies().get_state() {
-        state.emit_event(app, core, "proxyState.changed", &proxy_state);
-    }
-    if final_op.state == "succeeded" {
-        core.queue().bump_config_epoch();
-        match kind {
-            "proxy-import"
-            | "proxy-subscription-edit"
-            | "proxy-refresh"
-            | "proxy-subscription-remove" => {
-                emit_proxy_reference_accounts(app, state, core, None);
-                core.temporary_windows().emit_changed();
-                core.temporary_windows().emit_trash_changed();
+        resource_id,
+        work,
+        move |bg_core, succeeded, res_id| {
+            if let Ok(proxy_state) = bg_core.proxies().get_state() {
+                bg_state.emit_event(&bg_app, bg_core, "proxyState.changed", &proxy_state);
             }
-            "proxy-custom-save"
-            | "proxy-custom-rename"
-            | "proxy-node-rename"
-            | "proxy-custom-remove"
-            | "proxy-node-toggle" => {
-                emit_proxy_reference_accounts(app, state, core, final_op.resource_id.as_deref());
-                core.temporary_windows().emit_changed();
-                core.temporary_windows().emit_trash_changed();
+            if succeeded {
+                match kind_owned.as_str() {
+                    "proxy-import"
+                    | "proxy-subscription-edit"
+                    | "proxy-refresh"
+                    | "proxy-subscription-remove" => {
+                        emit_proxy_reference_accounts(&bg_app, &bg_state, bg_core, None);
+                        bg_core.temporary_windows().emit_changed();
+                        bg_core.temporary_windows().emit_trash_changed();
+                    }
+                    "proxy-custom-save"
+                    | "proxy-custom-rename"
+                    | "proxy-node-rename"
+                    | "proxy-custom-remove"
+                    | "proxy-node-toggle" => {
+                        emit_proxy_reference_accounts(&bg_app, &bg_state, bg_core, res_id);
+                        bg_core.temporary_windows().emit_changed();
+                        bg_core.temporary_windows().emit_trash_changed();
+                    }
+                    _ => {}
+                }
             }
-            _ => {}
-        }
-    }
-    Ok(final_op)
+        },
+    )?;
+    Ok(core
+        .operations()
+        .wait_for_terminal(&op.id)
+        .await
+        .unwrap_or(op))
 }
 
 fn emit_proxy_reference_accounts(
@@ -882,9 +888,15 @@ pub async fn core_proxies_import_subscription(
     url: String,
 ) -> Result<OperationDto, ApiError> {
     let core = state.require_core()?;
-    run_proxy_operation(&app, &state, &core, "proxy-import", None, || {
-        core.proxies().import_subscription(&url)
-    })
+    let core_bg = Arc::clone(&core);
+    run_proxy_operation(
+        &app,
+        &state,
+        &core,
+        "proxy-import",
+        None,
+        move || async move { core_bg.proxies().import_subscription(&url).await },
+    )
     .await
 }
 
@@ -896,9 +908,20 @@ pub async fn core_proxies_add_subscriptions(
     input: AddSubscriptionsInput,
 ) -> Result<OperationDto, ApiError> {
     let core = state.require_core()?;
-    run_proxy_operation(&app, &state, &core, "proxy-import", None, || {
-        core.proxies().add_subscriptions(input.urls, input.names)
-    })
+    let core_bg = Arc::clone(&core);
+    run_proxy_operation(
+        &app,
+        &state,
+        &core,
+        "proxy-import",
+        None,
+        move || async move {
+            core_bg
+                .proxies()
+                .add_subscriptions(input.urls, input.names)
+                .await
+        },
+    )
     .await
 }
 
@@ -910,6 +933,7 @@ pub async fn core_proxies_update_subscription(
     input: UpdateSubscriptionInput,
 ) -> Result<OperationDto, ApiError> {
     let core = state.require_core()?;
+    let core_bg = Arc::clone(&core);
     let id = input.id.clone();
     run_proxy_operation(
         &app,
@@ -917,9 +941,11 @@ pub async fn core_proxies_update_subscription(
         &core,
         "proxy-subscription-edit",
         Some(id.clone()),
-        || {
-            core.proxies()
+        move || async move {
+            core_bg
+                .proxies()
                 .update_subscription(&id, input.name, input.url)
+                .await
         },
     )
     .await
@@ -933,10 +959,16 @@ pub async fn core_proxies_refresh_subscriptions(
     input: RefreshSubscriptionsInput,
 ) -> Result<OperationDto, ApiError> {
     let core = state.require_core()?;
+    let core_bg = Arc::clone(&core);
     let res_id = input.ids.as_ref().and_then(|v| v.first().cloned());
-    run_proxy_operation(&app, &state, &core, "proxy-refresh", res_id, || {
-        core.proxies().refresh_subscriptions(input.ids)
-    })
+    run_proxy_operation(
+        &app,
+        &state,
+        &core,
+        "proxy-refresh",
+        res_id,
+        move || async move { core_bg.proxies().refresh_subscriptions(input.ids).await },
+    )
     .await
 }
 
@@ -948,13 +980,15 @@ pub async fn core_proxies_remove_subscription(
     id: String,
 ) -> Result<OperationDto, ApiError> {
     let core = state.require_core()?;
+    let core_bg = Arc::clone(&core);
+    let id_res = id.clone();
     run_proxy_operation(
         &app,
         &state,
         &core,
         "proxy-subscription-remove",
-        Some(id.clone()),
-        || core.proxies().remove_subscription(&id),
+        Some(id_res),
+        move || async move { core_bg.proxies().remove_subscription(&id).await },
     )
     .await
 }
@@ -966,9 +1000,15 @@ pub async fn core_proxies_refresh_subscription(
     state: State<'_, Arc<CoreState>>,
 ) -> Result<OperationDto, ApiError> {
     let core = state.require_core()?;
-    run_proxy_operation(&app, &state, &core, "proxy-refresh", None, || {
-        core.proxies().refresh_subscription()
-    })
+    let core_bg = Arc::clone(&core);
+    run_proxy_operation(
+        &app,
+        &state,
+        &core,
+        "proxy-refresh",
+        None,
+        move || async move { core_bg.proxies().refresh_subscription().await },
+    )
     .await
 }
 
@@ -980,10 +1020,20 @@ pub async fn core_proxies_import_custom(
     input: ImportCustomProxyInput,
 ) -> Result<OperationDto, ApiError> {
     let core = state.require_core()?;
-    run_proxy_operation(&app, &state, &core, "proxy-custom-import", None, || {
-        core.proxies()
-            .import_custom(&input.input, input.protocol.as_deref())
-    })
+    let core_bg = Arc::clone(&core);
+    run_proxy_operation(
+        &app,
+        &state,
+        &core,
+        "proxy-custom-import",
+        None,
+        move || async move {
+            core_bg
+                .proxies()
+                .import_custom(&input.input, input.protocol.as_deref())
+                .await
+        },
+    )
     .await
 }
 
@@ -1029,11 +1079,19 @@ pub async fn core_proxies_save_custom(
     params: CustomProxyDetailsDto,
 ) -> Result<OperationDto, ApiError> {
     let core = state.require_core()?;
+    let core_bg = Arc::clone(&core);
     let res_id = params.id.clone();
-    run_proxy_operation(&app, &state, &core, "proxy-custom-save", res_id, || async {
-        let ok = core.proxies().save_custom(params).await?;
-        Ok(serde_json::json!({ "ok": ok }))
-    })
+    run_proxy_operation(
+        &app,
+        &state,
+        &core,
+        "proxy-custom-save",
+        res_id,
+        move || async move {
+            let ok = core_bg.proxies().save_custom(params).await?;
+            Ok(serde_json::json!({ "ok": ok }))
+        },
+    )
     .await
 }
 
@@ -1045,10 +1103,16 @@ pub async fn core_proxies_save_custom_config(
     input: SaveCustomConfigInput,
 ) -> Result<OperationDto, ApiError> {
     let core = state.require_core()?;
+    let core_bg = Arc::clone(&core);
     let res_id = input.id.clone();
-    run_proxy_operation(&app, &state, &core, "proxy-custom-save", res_id, || {
-        core.proxies().save_custom_config(input)
-    })
+    run_proxy_operation(
+        &app,
+        &state,
+        &core,
+        "proxy-custom-save",
+        res_id,
+        move || async move { core_bg.proxies().save_custom_config(input).await },
+    )
     .await
 }
 
@@ -1061,14 +1125,16 @@ pub async fn core_proxies_rename_custom(
     name: String,
 ) -> Result<OperationDto, ApiError> {
     let core = state.require_core()?;
+    let core_bg = Arc::clone(&core);
+    let id_res = id.clone();
     run_proxy_operation(
         &app,
         &state,
         &core,
         "proxy-custom-rename",
-        Some(id.clone()),
-        || async {
-            let ok = core.proxies().rename_custom(&id, &name)?;
+        Some(id_res),
+        move || async move {
+            let ok = core_bg.proxies().rename_custom(&id, &name)?;
             Ok(serde_json::json!({ "ok": ok }))
         },
     )
@@ -1084,13 +1150,15 @@ pub async fn core_proxies_rename_node(
     name: Option<String>,
 ) -> Result<OperationDto, ApiError> {
     let core = state.require_core()?;
+    let core_bg = Arc::clone(&core);
+    let id_res = id.clone();
     run_proxy_operation(
         &app,
         &state,
         &core,
         "proxy-node-rename",
-        Some(id.clone()),
-        || async { core.proxies().rename_node(&id, name.as_deref()) },
+        Some(id_res),
+        move || async move { core_bg.proxies().rename_node(&id, name.as_deref()) },
     )
     .await
 }
@@ -1103,14 +1171,16 @@ pub async fn core_proxies_remove_custom(
     id: String,
 ) -> Result<OperationDto, ApiError> {
     let core = state.require_core()?;
+    let core_bg = Arc::clone(&core);
+    let id_res = id.clone();
     run_proxy_operation(
         &app,
         &state,
         &core,
         "proxy-custom-remove",
-        Some(id.clone()),
-        || async {
-            let ok = core.proxies().remove_custom(&id)?;
+        Some(id_res),
+        move || async move {
+            let ok = core_bg.proxies().remove_custom(&id)?;
             Ok(serde_json::json!({ "ok": ok }))
         },
     )
@@ -1125,10 +1195,20 @@ pub async fn core_proxies_set_runtime_directory(
     directory: Option<String>,
 ) -> Result<OperationDto, ApiError> {
     let core = state.require_core()?;
-    run_proxy_operation(&app, &state, &core, "proxy-runtime-dir", None, || {
-        core.proxies()
-            .set_clash_verge_directory(directory.as_deref())
-    })
+    let core_bg = Arc::clone(&core);
+    run_proxy_operation(
+        &app,
+        &state,
+        &core,
+        "proxy-runtime-dir",
+        None,
+        move || async move {
+            core_bg
+                .proxies()
+                .set_clash_verge_directory(directory.as_deref())
+                .await
+        },
+    )
     .await
 }
 
@@ -1141,13 +1221,15 @@ pub async fn core_proxies_set_node_enabled(
     enabled: bool,
 ) -> Result<OperationDto, ApiError> {
     let core = state.require_core()?;
+    let core_bg = Arc::clone(&core);
+    let id_res = id.clone();
     run_proxy_operation(
         &app,
         &state,
         &core,
         "proxy-node-toggle",
-        Some(id.clone()),
-        || core.proxies().set_node_enabled(&id, enabled),
+        Some(id_res),
+        move || async move { core_bg.proxies().set_node_enabled(&id, enabled).await },
     )
     .await
 }
@@ -1160,20 +1242,24 @@ pub async fn core_proxies_set_node_direct_outbound(
     input: SetNodeDirectOutboundInput,
 ) -> Result<OperationDto, ApiError> {
     let core = state.require_core()?;
+    let core_bg = Arc::clone(&core);
     let mut ids = input.ids.unwrap_or_default();
     if let Some(single) = input.id {
         ids.push(single);
     }
     let res_id = (ids.len() == 1).then(|| ids[0].clone());
+    let direct_outbound = input.direct_outbound;
     run_proxy_operation(
         &app,
         &state,
         &core,
         "proxy-node-direct-outbound",
         res_id,
-        || {
-            core.proxies()
-                .set_node_direct_outbound(ids, input.direct_outbound)
+        move || async move {
+            core_bg
+                .proxies()
+                .set_node_direct_outbound(ids, direct_outbound)
+                .await
         },
     )
     .await
@@ -1187,15 +1273,19 @@ pub async fn core_proxies_test_node(
     id: String,
 ) -> Result<OperationDto, ApiError> {
     let core = state.require_core()?;
+    let core_bg = Arc::clone(&core);
+    let state_bg = Arc::clone(&state);
+    let app_bg = app.clone();
+    let id_res = id.clone();
     run_proxy_operation(
         &app,
         &state,
         &core,
         "proxy-test",
-        Some(id.clone()),
-        || async {
-            let measured = core.proxies().test_node(&id).await?;
-            state.emit_event(&app, &core, "proxyNode.tested", &measured);
+        Some(id_res),
+        move || async move {
+            let measured = core_bg.proxies().test_node(&id).await?;
+            state_bg.emit_event(&app_bg, &core_bg, "proxyNode.tested", &measured);
             Ok(measured)
         },
     )
@@ -1210,53 +1300,56 @@ pub async fn core_proxies_test_all(
     input: TestAllNodesInput,
 ) -> Result<OperationDto, ApiError> {
     let core = state.require_core()?;
-    core.ensure_not_draining().map_err(ApiError::from)?;
     state.ensure_event_forwarder(&app, &core);
 
     let bg_state = Arc::clone(&state);
     let bg_core = Arc::clone(&core);
-    let op = core.operations().spawn_tracked(
-        "proxy-test-all",
-        OperationDeclareOptions {
-            stage: Some("testing".into()),
-            message: Some("正在测速".into()),
-            progress: Some(0.0),
-            blocks_update: false,
-            ..Default::default()
-        },
-        move |handle| async move {
-            let app_for_progress = app.clone();
-            let state_for_progress = Arc::clone(&bg_state);
-            let core_for_progress = Arc::clone(&bg_core);
-            let h_prog = handle.clone();
-            let summary = bg_core
-                .proxies()
-                .test_all_nodes(input, move |progress| {
-                    state_for_progress.emit_event(
-                        &app_for_progress,
-                        &core_for_progress,
-                        "proxyNode.tested",
-                        &progress.result,
-                    );
-                    h_prog.set_progress(
-                        Some("testing".into()),
-                        Some(format!(
-                            "已测试 {}/{}：{}",
-                            progress.done, progress.total, progress.node_name
-                        )),
-                        Some(f64::from(progress.done) / f64::from(progress.total.max(1))),
-                    );
-                })
-                .await?;
-            if let Ok(proxy_state) = bg_core.proxies().get_state() {
-                bg_state.emit_event(&app, &bg_core, "proxyState.changed", &proxy_state);
-            }
-            Ok(TrackedOutcome::succeeded_with_message(
-                to_json_value(&summary),
-                format!("已完成 {} 个节点测速", summary.total),
-            ))
-        },
-    );
+    let op = core
+        .operations()
+        .try_spawn_tracked(
+            "proxy-test-all",
+            OperationDeclareOptions {
+                stage: Some("testing".into()),
+                message: Some("正在测速".into()),
+                progress: Some(0.0),
+                blocks_update: false,
+                ..Default::default()
+            },
+            move |handle| async move {
+                bg_core.ensure_not_draining()?;
+                let app_for_progress = app.clone();
+                let state_for_progress = Arc::clone(&bg_state);
+                let core_for_progress = Arc::clone(&bg_core);
+                let h_prog = handle.clone();
+                let summary = bg_core
+                    .proxies()
+                    .test_all_nodes(input, move |progress| {
+                        state_for_progress.emit_event(
+                            &app_for_progress,
+                            &core_for_progress,
+                            "proxyNode.tested",
+                            &progress.result,
+                        );
+                        h_prog.set_progress(
+                            Some("testing".into()),
+                            Some(format!(
+                                "已测试 {}/{}：{}",
+                                progress.done, progress.total, progress.node_name
+                            )),
+                            Some(f64::from(progress.done) / f64::from(progress.total.max(1))),
+                        );
+                    })
+                    .await?;
+                if let Ok(proxy_state) = bg_core.proxies().get_state() {
+                    bg_state.emit_event(&app, &bg_core, "proxyState.changed", &proxy_state);
+                }
+                Ok(TrackedOutcome::succeeded_with_message(
+                    to_json_value(&summary),
+                    format!("已完成 {} 个节点测速", summary.total),
+                ))
+            },
+        )
+        .map_err(ApiError::from)?;
     Ok(op)
 }
 
@@ -3760,6 +3853,91 @@ mod tests {
         drop(reopened);
         state.shutdown();
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn f22_proxy_operation_blocks_update_and_rejects_after_commit() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let root = std::env::temp_dir().join(format!(
+            "keeper-bridge-f22-proxy-op-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let paths = AppPaths::from_roots(
+            root.join("config"),
+            root.join("data"),
+            root.join("cache"),
+            root.join("state"),
+            true,
+            None,
+        );
+        let state = CoreState::new(paths.clone(), DesktopSettings::default(), "0.2.21".into());
+        let core = state.try_open_core().unwrap();
+
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let gate_bg = Arc::clone(&gate);
+        let on_done_called = Arc::new(AtomicBool::new(false));
+        let on_done_flag = Arc::clone(&on_done_called);
+
+        let op = spawn_proxy_operation_inner(
+            &core,
+            "proxy-import",
+            None,
+            move || async move {
+                gate_bg.notified().await;
+                Ok(serde_json::json!({ "added": 1 }))
+            },
+            move |_, succeeded, _| {
+                if succeeded {
+                    on_done_flag.store(true, Ordering::SeqCst);
+                }
+            },
+        )
+        .unwrap();
+
+        assert_eq!(core.operations().active_task_count(), 1);
+        let preflight = core.prepare_update(false, Some("test")).await.unwrap();
+        assert!(!preflight.ready, "在途代理写操作必须阻断更新预检");
+        assert!(preflight
+            .blockers
+            .iter()
+            .any(|b| b.kind == "operation" && b.resource_id == op.id));
+
+        gate.notify_one();
+        let terminal = core.operations().wait_for_terminal(&op.id).await.unwrap();
+        assert_eq!(terminal.state, "succeeded");
+        assert!(!terminal.blocks_update);
+        assert!(on_done_called.load(Ordering::SeqCst));
+        assert!(
+            core.operations()
+                .wait_active_tasks(Duration::from_secs(2))
+                .await
+        );
+
+        let committed = core.prepare_update(true, Some("update")).await.unwrap();
+        assert!(committed.committed);
+
+        // 更新提交后新的代理写操作必须立即被拒且绝不执行写逻辑
+        let work_ran = Arc::new(AtomicBool::new(false));
+        let work_ran_bg = Arc::clone(&work_ran);
+        let rejected = spawn_proxy_operation_inner(
+            &core,
+            "proxy-import",
+            None,
+            move || async move {
+                work_ran_bg.store(true, Ordering::SeqCst);
+                Ok(serde_json::json!({ "added": 1 }))
+            },
+            |_, _, _| {},
+        )
+        .unwrap_err();
+        assert_eq!(rejected.code, codes::AGENT_DRAINING);
+        assert!(!work_ran.load(Ordering::SeqCst));
+
+        core.drain_and_shutdown(true, "update").await.unwrap();
+        drop(core);
+        state.shutdown();
         let _ = std::fs::remove_dir_all(&root);
     }
 }

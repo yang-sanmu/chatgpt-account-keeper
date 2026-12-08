@@ -136,6 +136,7 @@ struct RegistryInner {
     operations: HashMap<String, OperationDto>,
     finished_at_mono: HashMap<String, Instant>,
     waiters: HashMap<String, Vec<oneshot::Sender<OperationDto>>>,
+    draining: bool,
     sealed: bool,
     persist_failures: usize,
     seal_violations: usize,
@@ -161,6 +162,7 @@ impl OperationRegistry {
                 operations: HashMap::new(),
                 finished_at_mono: HashMap::new(),
                 waiters: HashMap::new(),
+                draining: false,
                 sealed: false,
                 persist_failures: 0,
                 seal_violations: 0,
@@ -202,6 +204,14 @@ impl OperationRegistry {
 
     pub fn is_sealed(&self) -> bool {
         self.lock_inner().sealed
+    }
+
+    pub fn stop_admission(&self) {
+        self.lock_inner().draining = true;
+    }
+
+    pub fn resume_admission(&self) {
+        self.lock_inner().draining = false;
     }
 
     pub fn seal_violations(&self) -> usize {
@@ -290,6 +300,58 @@ impl OperationRegistry {
         op
     }
 
+    /// 原子准入校验 + 声明一条运行中 Operation 并在 `JoinError` 监督器保护下拉起后台 `tokio::spawn` 任务。
+    ///
+    /// 与 [`OperationRegistry::stop_admission`] 共用 `inner` 互斥锁：
+    /// - 若已进入排空或封口，立即返回 `AGENT_DRAINING`，不写数据库、不拉起任务；
+    /// - 否则在释放锁前即完成 `Operation` 登记与 `ActiveTaskGuard` 计数加一，确保 `wait_active_tasks` 与 `blockers` 必能观测到该任务。
+    pub fn try_spawn_tracked<F, Fut>(
+        self: &Arc<Self>,
+        kind: &str,
+        options: OperationDeclareOptions,
+        work: F,
+    ) -> Result<OperationDto, CoreError>
+    where
+        F: FnOnce(OperationHandle) -> Fut + Send + 'static,
+        Fut: Future<Output = Result<TrackedOutcome, CoreError>> + Send + 'static,
+    {
+        let now = now_iso();
+        let op = OperationDto {
+            id: options
+                .id
+                .unwrap_or_else(|| format!("op_{}", Uuid::new_v4().simple())),
+            kind: kind.to_string(),
+            resource_id: options.resource_id,
+            state: "running".into(),
+            stage: options.stage,
+            message: options.message,
+            progress: options.progress,
+            blocks_update: options.blocks_update,
+            started_at: now.clone(),
+            updated_at: now,
+            finished_at: None,
+            result: None,
+            error: None,
+            effective_source: options.effective_source,
+        };
+        let task_guard = {
+            let mut inner = self.lock_inner();
+            if inner.draining || inner.sealed {
+                return Err(CoreError::new(
+                    codes::AGENT_DRAINING,
+                    "核心正在排空准备更新或退出，暂时拒绝写入",
+                    false,
+                ));
+            }
+            inner.operations.insert(op.id.clone(), op.clone());
+            ActiveTaskGuard::acquire(&self.active_tasks_tx)
+        };
+        self.persist_operation(&op);
+        self.emit(&op);
+        self.spawn_supervisor(op.id.clone(), task_guard, work);
+        Ok(op)
+    }
+
     /// 声明一条运行中 Operation 并在 `JoinError` 监督器保护下拉起后台 `tokio::spawn` 任务。
     ///
     /// 若任务内部发生 panic 或被异常中止，`JoinHandle` 返回 `Err(JoinError)`，监督器会捕获并自动收口
@@ -314,10 +376,21 @@ impl OperationRegistry {
         ) {
             op = running;
         }
-        let op_id = op.id.clone();
-        let reg = Arc::clone(self);
         let task_guard = ActiveTaskGuard::acquire(&self.active_tasks_tx);
+        self.spawn_supervisor(op.id.clone(), task_guard, work);
+        op
+    }
 
+    fn spawn_supervisor<F, Fut>(
+        self: &Arc<Self>,
+        op_id: String,
+        task_guard: ActiveTaskGuard,
+        work: F,
+    ) where
+        F: FnOnce(OperationHandle) -> Fut + Send + 'static,
+        Fut: Future<Output = Result<TrackedOutcome, CoreError>> + Send + 'static,
+    {
+        let reg = Arc::clone(self);
         tokio::spawn(async move {
             let _guard = task_guard;
             let handle_ctx = OperationHandle {
@@ -388,8 +461,6 @@ impl OperationRegistry {
                 }
             }
         });
-
-        op
     }
 
     pub fn update(&self, id: &str, patch: OperationUpdate) -> Option<OperationDto> {

@@ -41,7 +41,7 @@ export const ERROR_MESSAGES: Record<string, string> = {
   ALREADY_OPEN: "网页或会话已在运行中",
   LOGIN_FORCE_CONFLICT: "登录状态冲突，请使用强制重登",
   CHROME_NOT_FOUND: "未检测到本机 Google Chrome 浏览器",
-  AGENT_DRAINING: "后台服务正在排空准备更新，暂时拒绝写入",
+  AGENT_DRAINING: "本地核心正在排空准备更新，暂时拒绝写入",
   PROTOCOL_MISMATCH: "IPC 协议版本不匹配",
   FRAME_TOO_LARGE: "传输数据超出上限",
   INTERNAL: "内部服务异常",

@@ -451,15 +451,17 @@
      - `process_containment_windows::hard_killing_host_reclaims_grandchildren_and_mihomo_standin` 通过：`TerminateProcess` 强杀宿主进程后，全部受管子/孙进程与 `mihomo` 替身均自动退出，零残留。
 - **ADR-006（P4 双边复审收网口径）与后续非阻断优化工单 `[F14]`–`[F23]`**：
   - **`[F14]`**（原 `[R1-16]` / `[R1-6]` 后半）：普通有序退出维持 WAL `checkpoint_truncate` 关闭数据库（与 0.2.21 `main.js` 一致）；如需退出前额外备份 DB 可作为后续独立增强。
-  - **`[F15]`**（原 `[R1-17]`）：少量界面提示文案中仍沿用旧“后端服务”措辞，可按需微调为单进程表述。
-  - **`[F16]`**（原 `[R1-18]`）：`docs/RELEASE_LOCAL.md` 中的本地发布操作文档可按需同步单进程资源与脚本命令。
+  - **`[F15]` 已核销**（原 `[R1-17]`）：8 处残留“后台服务”前端提示文案已统一更新为“本地核心”单进程表述。
+  - **`[F16]` 已核销**（原 `[R1-18]`）：`docs/RELEASE_LOCAL.md` 已同步为单进程 Rust/Tauri、`mihomo` 与 `verify-package.mjs` 检查流程（移除旧 `.NET`/`Node` Agent 步骤）。
   - **`[F17]`**（原 `[R1-19]`）：`app/src/store/keeperStore.ts` 中少量为旧测试桩兼容保留的冗余字段/注释可按需精简。
-  - **`[F18]`**（原 `[R1-20]`）：路线图状态更新与 `[F1]`–`[F13]` 台账核销（已于本次收网归档闭环）。
+  - **`[F18]` 已核销**（原 `[R1-20]`）：路线图状态更新与 `[F1]`–`[F13]` 台账核销（已于本次收网归档闭环）。
   - **`[F19]`**（原 `[R1-13]`）：逾期恢复维持 0.2.21 行为（每账号最多补跑一次、FIFO 入队由槽位与启动间隔消化，补跑完成后下一周期使用 `interval ± jitter`）；若后续需要额外启动期交错抖动可单独规划。
   - **`[F20]`**（原 `[R1-14]`）：定时 `StatusMonitor` 巡检维持 0.2.21 行为（仅用户在“一键巡检”明确勾选自动重登时经队列透传 `auto_relogin=true`）；后台定时自动重登作为独立产品需求留待后续评估。
-  - **`[F21]`**（R2 补充）：`SchedulerService::start`（`crates/keeper-core/src/runtime/scheduler.rs:652`）先派发时钟再更新队列调度代次，启动瞬间已到期账号可能因旧代次被取消而缺下一次内存排期；后续调整为先就绪本轮状态与代次再启动时钟派发。
-  - **`[F22]`**（R2 补充）：`app/src-tauri/src/core_bridge.rs:715` 中手工 `declare` 的在途代理写操作（`run_proxy_operation`）未纳入 `operations.wait_active_tasks` / `blockers`，更新提交前已发出的慢响应订阅导入可在提交后写库；后续改经 `spawn_tracked` 或计入排空收敛条件。
-  - **`[F23]`**（R2 补充）：`.github/workflows/ci.yml` 中 `linux-x64` 矩阵第二条命令 `cargo test -p keeper-core --features specta --lib` 也包含启动 Chrome 的登录测试，后续在该命令前补加 `xvfb-run -a`。
+  - **`[F21]` 已核销**（R2 补充）：`SchedulerService::start`（`crates/keeper-core/src/runtime/scheduler.rs`）已改为先校验 Tokio 运行时上下文并加 `lifecycle_mu` 序列化、先就绪 `running` / 持久化开关与 `queue.bump_scheduler_epoch()` 再调用 `clock.start()`，回归测试 `p4_f21_scheduler_start_runs_already_overdue_account_and_reschedules` 多轮验证通过。
+  - **`[F22]` 已核销**（R2 补充）：`OperationRegistry` 新增与 `stop_admission()` 共锁的原子 `try_spawn_tracked`，`app/src-tauri/src/core_bridge.rs` 的 `run_proxy_operation`（`spawn_proxy_operation_inner`）与 `core_proxies_test_all` 均纳入 `operations.wait_active_tasks` 与 `blocks_update`（代理写操作），回归测试 `p4_f22_try_spawn_tracked_blocks_update_and_rejects_after_commit` 与 `f22_proxy_operation_blocks_update_and_rejects_after_commit` 通过。
+  - **`[F23]` 已核销**（R2 补充）：`.github/workflows/ci.yml` 中 `linux-x64` 第二条 `cargo test -p keeper-core --features specta --lib` 已补齐 `xvfb-run -a`。
+  - **`[F24]` 已核销**：`docs/RELEASE_LOCAL.md` 已将旧“五处 Tauri 版本”修正为与 `verify-release-version.mjs` 对齐的六处版本（含 `crates/keeper-core/Cargo.toml`）。
+  - **`[F25]`**：其余历史 `operations.spawn_tracked` 调用点（Profile 维护、账号查询、`spawn_tracked_json` 等）仍采用“外部 `ensure_not_draining()` + 非原子 `spawn_tracked`”，均已受 `wait_active_tasks` / `blocks_update` 保护，后续按需统一迁至 `try_spawn_tracked`。
 
 <!-- 后续阶段按如下格式追加：
 ### P0 交接（YYYY-MM-DD）

@@ -87,7 +87,7 @@ jobs:
         if: matrix.rid == 'linux-x64'
         run: |
           xvfb-run -a cargo test --workspace
-          cargo test -p keeper-core --features specta --lib
+          xvfb-run -a cargo test -p keeper-core --features specta --lib
 
       - name: Rust workspace tests
         if: matrix.rid != 'linux-x64'

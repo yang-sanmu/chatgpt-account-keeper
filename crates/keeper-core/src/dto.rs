@@ -411,7 +411,7 @@ pub struct CoreBootstrapDto {
     pub temporary_window_homepage_presets: Vec<TemporaryWindowHomepagePresetDto>,
     #[serde(skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "specta", specta(optional))]
-    pub icloud: Option<IcloudStateDto>,
+    pub icloud: Option<IcloudOverviewDto>,
     pub groups: Vec<GroupDto>,
     pub proxies: CoreProxyStateDto,
     pub conversations: BTreeMap<String, ConversationSetDto>,
@@ -1347,18 +1347,123 @@ pub struct IcloudStateDto {
     pub history: Vec<IcloudHistoryEntryDto>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+pub struct IcloudAccountStateDto {
+    pub account_id: String,
+    pub display_name: String,
+    pub sort_order: i32,
+    pub profile_rel: String,
+    pub config: IcloudConfigDto,
+    pub status: String,
+    pub busy: bool,
+    pub browser_open: bool,
+    pub bound: bool,
+    pub next_run_at: Option<String>,
+    pub cooldown_until: Option<String>,
+    pub last_sync_at: Option<String>,
+    pub last_message: String,
+    pub pending_email: Option<String>,
+    pub emails: Vec<IcloudEmailDto>,
+    pub history: Vec<IcloudHistoryEntryDto>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+pub struct IcloudOverviewDto {
+    pub accounts: Vec<IcloudAccountStateDto>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+pub struct IcloudAccountCreateInput {
+    pub display_name: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+pub struct IcloudAccountRenameInput {
+    pub account_id: String,
+    pub display_name: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+pub struct IcloudAccountRemoveInput {
+    pub account_id: String,
+    #[serde(default)]
+    #[cfg_attr(feature = "specta", specta(optional))]
+    pub purge_profile: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+pub struct IcloudAccountTargetInput {
+    pub account_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+pub struct IcloudSaveConfigInput {
+    pub account_id: String,
+    pub config: JsonValue,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 #[cfg_attr(feature = "specta", derive(specta::Type))]
 pub struct IcloudDeleteInput {
     pub emails: Vec<String>,
+    #[serde(default)]
+    #[cfg_attr(feature = "specta", specta(optional))]
+    pub sync_unmatched: Option<bool>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+pub struct IcloudPlanDeleteInput {
+    pub emails: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+pub struct IcloudPlanDeleteGroupDto {
+    pub account_id: String,
+    pub display_name: String,
+    pub emails: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+pub struct IcloudPlanDeletePreviewDto {
+    pub total: u32,
+    pub groups: Vec<IcloudPlanDeleteGroupDto>,
+    pub unmatched: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+pub struct IcloudUpdateLocalItem {
+    pub account_id: String,
+    pub id: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 #[cfg_attr(feature = "specta", derive(specta::Type))]
 pub struct IcloudLocalUpdateInput {
-    pub ids: Vec<String>,
+    pub items: Vec<IcloudUpdateLocalItem>,
     #[serde(default)]
     #[cfg_attr(feature = "specta", specta(optional))]
     pub usage: Option<String>,

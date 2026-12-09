@@ -143,7 +143,7 @@ pub struct PendingDeleteIntent {
     pub email: String,
 }
 
-/// 持久化在 SQLite `icloud_state(id=1).data_json` 的完整结构（与旧 Node 版本完全兼容）。
+/// 持久化在 SQLite `icloud_accounts.data_json`（及兼容旧版 `icloud_state(id=1).data_json`）的完整结构。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct IcloudStoredData {
@@ -359,6 +359,18 @@ pub fn validate_icloud_config(
         note,
         network_mode,
     })
+}
+
+/// 校验并归一化 iCloud 账号显示名称（非空、去首尾空白、最多 100 字符）。
+pub fn validate_icloud_display_name(raw: &str) -> Result<String, CoreError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(CoreError::validation("iCloud 账号名称不能为空"));
+    }
+    if trimmed.chars().count() > 100 {
+        return Err(CoreError::validation("iCloud 账号名称不能超过 100 个字符"));
+    }
+    Ok(trimmed.to_string())
 }
 
 /// 整批校验待删除邮箱列表（1..=1000 个合法邮箱，按小写去重并保持顺序）。

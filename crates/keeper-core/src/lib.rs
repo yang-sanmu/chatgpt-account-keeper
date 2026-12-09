@@ -25,7 +25,7 @@ use browser::{
     read_account_status_dto, refresh_account_status, refresh_account_status_with_queue,
     relogin_single_account_with_queue, run_account_once, run_account_once_with_options,
     status_refresh_failure, validate_fixed_environment, AccountLockRegistry, BrowserLauncher,
-    BrowserRunRegistry, IcloudEndpointConfig, IcloudManager, IcloudManagerOptions,
+    BrowserRunRegistry, IcloudEndpointConfig, IcloudMultiManager, IcloudMultiManagerOptions,
     InspectAccountContext, LoginManager, LoginOptions, OpenPageManager, RunAccountContext,
     RunAccountOptions, SelectorCheckReport, StartedLoginTask, TemporaryWindowManager, SESSION_OK,
 };
@@ -95,7 +95,7 @@ pub struct KeeperCore {
     browser_launcher: Arc<BrowserLauncher>,
     open_pages: Arc<OpenPageManager>,
     login: Arc<LoginManager>,
-    icloud: Arc<IcloudManager>,
+    icloud: Arc<IcloudMultiManager>,
     temporary_windows: Arc<TemporaryWindowManager>,
     operations: Arc<OperationRegistry>,
     queue: Arc<BackgroundQueue>,
@@ -231,7 +231,7 @@ impl KeeperCore {
             paths.data_directory.clone(),
             resolved_resource_root.clone(),
         ));
-        let icloud = IcloudManager::new(IcloudManagerOptions {
+        let icloud = IcloudMultiManager::new(IcloudMultiManagerOptions {
             repo: Arc::clone(&repo),
             browser_runs: Arc::clone(&browser_runs),
             launcher: Arc::clone(&browser_launcher),
@@ -240,6 +240,7 @@ impl KeeperCore {
             endpoints: IcloudEndpointConfig::default(),
             clock: None,
             browser_factory: None,
+            max_background_concurrency: None,
         });
         let temporary_windows = Arc::new(TemporaryWindowManager::new(
             Arc::clone(&repo),
@@ -757,7 +758,7 @@ impl KeeperCore {
         &self.login
     }
 
-    pub fn icloud(&self) -> &Arc<IcloudManager> {
+    pub fn icloud(&self) -> &Arc<IcloudMultiManager> {
         &self.icloud
     }
 
@@ -814,7 +815,7 @@ impl KeeperCore {
         let temporary_windows = self.temporary_windows.list()?;
         let temporary_windows_trash = self.temporary_windows.list_trash()?;
         let temporary_window_homepage_presets = self.temporary_windows.list_homepage_presets()?;
-        let icloud = Some(self.icloud.state());
+        let icloud = Some(self.icloud.overview());
         let scheduler = self.scheduler.status();
         let (operations, active_operations) = self.operations.list_bootstrap();
 
@@ -2355,16 +2356,33 @@ impl KeeperCore {
         let quarantined_ids: HashSet<String> =
             quarantined.iter().map(|q| q.account_id.clone()).collect();
         let scheduler = self.scheduler.status();
-        let icloud_state = self.icloud.state();
+        let icloud_overview = self.icloud.overview();
         let temp_windows = self.temporary_windows.list().unwrap_or_default();
 
         let mut blockers = Vec::new();
-        if icloud_state.busy || icloud_state.browser_open {
+        let mut has_icloud_blocker = false;
+        for acc in icloud_overview.accounts {
+            if acc.busy || acc.browser_open {
+                has_icloud_blocker = true;
+                blockers.push(ActivityBlockerDto {
+                    kind: "icloud".into(),
+                    resource_id: acc.account_id,
+                    detail: serde_json::from_value(json!({
+                        "name": format!("iCloud 隐私邮箱（{}）", acc.display_name),
+                        "displayName": acc.display_name,
+                    }))
+                    .unwrap_or(JsonValue::Null),
+                });
+            }
+        }
+        if !has_icloud_blocker && self.icloud.is_delete_active() {
             blockers.push(ActivityBlockerDto {
                 kind: "icloud".into(),
-                resource_id: "icloud_primary".into(),
-                detail: serde_json::from_value(json!({ "name": "iCloud 隐私邮箱" }))
-                    .unwrap_or(JsonValue::Null),
+                resource_id: "icloud_batch_delete".into(),
+                detail: serde_json::from_value(json!({
+                    "name": "iCloud 隐私邮箱批量删除",
+                }))
+                .unwrap_or(JsonValue::Null),
             });
         }
         for win in temp_windows {
@@ -2682,6 +2700,7 @@ impl KeeperCore {
         self.scheduler.drain(false);
         self.profile_maintenance.stop();
         self.browser_runs.cancel_all_rechecks();
+        self.icloud.cancel_all_sync();
         self.login.cancel_all();
         if let Ok(mut guard) = self.account_query_cancel.lock() {
             if let Some(cancel) = guard.take() {

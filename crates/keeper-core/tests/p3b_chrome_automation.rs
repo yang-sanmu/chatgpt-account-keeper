@@ -11,8 +11,9 @@ use std::time::{Duration, Instant};
 use keeper_core::browser::{
     auto_relogin_on_session, auto_relogin_on_session_with_hook, extract_next_question,
     find_chrome_executable, probe_selectors, send_prompt, AutoReloginConfig, BrowserEngine,
-    BrowserLauncher, BrowserRunRegistry, IcloudEndpointConfig, IcloudManager, IcloudManagerOptions,
-    LaunchProxyOptions, LaunchSpec, SelectorsConfig, SendPromptOptions,
+    BrowserLauncher, BrowserRunRegistry, IcloudAccountWorker, IcloudAccountWorkerOptions,
+    IcloudEndpointConfig, LaunchProxyOptions, LaunchSpec, SelectorsConfig, SendPromptOptions,
+    ICLOUD_PROFILE_REL, ICLOUD_RESOURCE_ID,
 };
 use keeper_core::cdp::{CdpClient, HeadlessIdentityCache, WaitUntil};
 use keeper_core::mail::SharedInboxRegistry;
@@ -267,14 +268,15 @@ const api = {api_json};
                         g.reserve_posts += 1;
                         g.last_reserve_body = Some(parsed.clone());
 
-                        // 在 reserve 到达服务端时检查 SQLite icloud_state 是否已落盘 durable intent！
+                        // 在 reserve 到达服务端时检查 SQLite icloud_accounts 是否已落盘 durable intent！
                         let stored_raw = g
                             .repo_for_intent_check
                             .lock()
                             .unwrap()
-                            .load_icloud_state_json()
+                            .get_icloud_account(ICLOUD_RESOURCE_ID)
                             .ok()
-                            .flatten();
+                            .flatten()
+                            .map(|row| row.data_json);
                         if let Some(raw) = stored_raw {
                             if let Ok(v) = serde_json::from_str::<Value>(&raw) {
                                 if v.pointer("/pendingCreate/email").and_then(Value::as_str)
@@ -616,13 +618,21 @@ async fn real_chrome_dual_origin_oopif_icloud_full_lifecycle_reconcile_cooldown_
         profile_dir_override: Some(root.join("icloud-profile")),
     };
 
-    let mgr = IcloudManager::new(IcloudManagerOptions {
+    let mgr = IcloudAccountWorker::new(IcloudAccountWorkerOptions {
+        account_id: ICLOUD_RESOURCE_ID.into(),
+        display_name: "默认 iCloud".into(),
+        sort_order: 0,
+        profile_rel: ICLOUD_PROFILE_REL.into(),
+        created_at: 0,
+        initial_data: None,
         repo: Arc::clone(&repo),
         browser_runs: Arc::clone(&runs),
         launcher: Arc::clone(&launcher),
         events_tx,
         data_dir: root.clone(),
         endpoints,
+        background_semaphore: None,
+        on_changed: None,
         clock: None,
         browser_factory: None,
     });
@@ -1312,7 +1322,13 @@ async fn real_chrome_same_origin_icloud_hme_and_502_intent_retention() {
         }
     });
 
-    let mgr = IcloudManager::new(IcloudManagerOptions {
+    let mgr = IcloudAccountWorker::new(IcloudAccountWorkerOptions {
+        account_id: ICLOUD_RESOURCE_ID.into(),
+        display_name: "默认 iCloud".into(),
+        sort_order: 0,
+        profile_rel: ICLOUD_PROFILE_REL.into(),
+        created_at: 0,
+        initial_data: None,
         repo: Arc::clone(&repo),
         browser_runs: Arc::clone(&runs),
         launcher: Arc::clone(&launcher),
@@ -1323,6 +1339,8 @@ async fn real_chrome_same_origin_icloud_hme_and_502_intent_retention() {
             allow_loopback_hme: true,
             profile_dir_override: Some(root.join("icloud-so-profile")),
         },
+        background_semaphore: None,
+        on_changed: None,
         clock: None,
         browser_factory: None,
     });
@@ -2779,7 +2797,13 @@ sendBtn.onclick = async () => {{
         }
     });
 
-    let ic_mgr = IcloudManager::new(IcloudManagerOptions {
+    let ic_mgr = IcloudAccountWorker::new(IcloudAccountWorkerOptions {
+        account_id: ICLOUD_RESOURCE_ID.into(),
+        display_name: "默认 iCloud".into(),
+        sort_order: 0,
+        profile_rel: ICLOUD_PROFILE_REL.into(),
+        created_at: 0,
+        initial_data: None,
         repo: Arc::clone(&repo),
         browser_runs: Arc::clone(&runs),
         launcher: Arc::clone(&launcher),
@@ -2790,6 +2814,8 @@ sendBtn.onclick = async () => {{
             allow_loopback_hme: true,
             profile_dir_override: Some(root.join("icloud-r2-profile")),
         },
+        background_semaphore: None,
+        on_changed: None,
         clock: None,
         browser_factory: None,
     });
@@ -5103,7 +5129,13 @@ async fn real_chrome_round10_legacy_next_question_generate_429_and_relogin_tab_c
         }
     });
 
-    let ic_mgr = IcloudManager::new(IcloudManagerOptions {
+    let ic_mgr = IcloudAccountWorker::new(IcloudAccountWorkerOptions {
+        account_id: ICLOUD_RESOURCE_ID.into(),
+        display_name: "默认 iCloud".into(),
+        sort_order: 0,
+        profile_rel: ICLOUD_PROFILE_REL.into(),
+        created_at: 0,
+        initial_data: None,
         repo: Arc::clone(&repo),
         browser_runs: Arc::clone(&runs),
         launcher: Arc::clone(&launcher),
@@ -5114,6 +5146,8 @@ async fn real_chrome_round10_legacy_next_question_generate_429_and_relogin_tab_c
             allow_loopback_hme: true,
             profile_dir_override: Some(root.join("icloud-r10-profile")),
         },
+        background_semaphore: None,
+        on_changed: None,
         clock: None,
         browser_factory: None,
     });

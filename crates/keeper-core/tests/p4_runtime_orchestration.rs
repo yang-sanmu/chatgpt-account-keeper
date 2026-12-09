@@ -516,7 +516,10 @@ async fn p4_r1_prepare_update_validates_backup_rolls_back_and_blocks_submanager_
         keeper_core::error::codes::AGENT_DRAINING
     );
     assert_eq!(
-        core.icloud().acknowledge().unwrap_err().code,
+        core.icloud()
+            .acknowledge(keeper_core::browser::ICLOUD_RESOURCE_ID)
+            .unwrap_err()
+            .code,
         keeper_core::error::codes::AGENT_DRAINING
     );
     assert_eq!(
@@ -839,6 +842,72 @@ async fn p4_f22_try_spawn_tracked_blocks_update_and_rejects_after_commit() {
         keeper_core::error::codes::AGENT_DRAINING
     );
     assert!(!executed.load(Ordering::SeqCst));
+
+    core.drain_and_shutdown(true, "update").await.unwrap();
+}
+
+#[tokio::test]
+async fn p4_multi_icloud_bootstrap_activity_blockers_and_draining_broadcast() {
+    use keeper_core::browser::{BrowserEngine, RegisterRunInput};
+
+    let env = IsolatedCoreEnv::new("keeper-p4-multi-icloud");
+    let core = KeeperCore::open(&env.paths, Some("0.3.0-test".into())).unwrap();
+
+    // 1. 添加两个 iCloud 账号并在 bootstrap 中返回聚合 IcloudOverviewDto
+    let a1 = core.icloud().add_account("国区主力").unwrap();
+    let a2 = core.icloud().add_account("美区备用").unwrap();
+    let boot = core.bootstrap().unwrap();
+    let overview = boot.icloud.expect("bootstrap 必须包含 icloud 总览");
+    assert_eq!(overview.accounts.len(), 2);
+    assert_eq!(overview.accounts[0].account_id, a1.account_id);
+    assert_eq!(overview.accounts[0].display_name, "国区主力");
+    assert_eq!(overview.accounts[1].account_id, a2.account_id);
+    assert_eq!(overview.accounts[1].display_name, "美区备用");
+
+    // 2. 为第二个账号登记运行中的 BrowserRun -> get_activity 必须精确上报该账号为 blocker
+    let run = core.browser_runs().register(RegisterRunInput {
+        account_id: a2.account_id.clone(),
+        operation_id: None,
+        purpose: "icloud".into(),
+        effective_source: Some("manual".into()),
+        profile_path: Some(
+            env.paths
+                .data_directory
+                .join(&a2.profile_rel)
+                .to_string_lossy()
+                .to_string(),
+        ),
+        headless: false,
+        engine: BrowserEngine::Chrome,
+        chrome_slot: None,
+    });
+    let activity = core.get_activity().unwrap();
+    assert!(activity
+        .blockers
+        .iter()
+        .any(|b| b.kind == "icloud" && b.resource_id == a2.account_id));
+    assert!(!activity
+        .blockers
+        .iter()
+        .any(|b| b.kind == "icloud" && b.resource_id == a1.account_id));
+    core.browser_runs()
+        .forget_unstarted(&run.browser_run_id, "test-cleanup");
+
+    // 3. prepare_update(true) 排空广播到所有 iCloud Worker，全部账号拒绝写入
+    let committed = core.prepare_update(true, Some("update")).await.unwrap();
+    assert!(committed.committed);
+    assert_eq!(
+        core.icloud().acknowledge(&a1.account_id).unwrap_err().code,
+        keeper_core::error::codes::AGENT_DRAINING
+    );
+    assert_eq!(
+        core.icloud().acknowledge(&a2.account_id).unwrap_err().code,
+        keeper_core::error::codes::AGENT_DRAINING
+    );
+    assert_eq!(
+        core.icloud().add_account("排空期新增").unwrap_err().code,
+        keeper_core::error::codes::AGENT_DRAINING
+    );
 
     core.drain_and_shutdown(true, "update").await.unwrap();
 }

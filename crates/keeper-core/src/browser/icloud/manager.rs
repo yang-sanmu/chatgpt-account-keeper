@@ -1,41 +1,49 @@
-//! iCloud 隐私邮箱持久化状态机管理器（严格对齐 `src/icloud/manager.js`）。
+//! iCloud 隐私邮箱多账号持久化状态机：`IcloudAccountWorker`（单账号独立状态机）与 `IcloudMultiManager`（多账号总控）。
 //!
 //! 硬验收线：
-//! - 提交前先落盘 `pendingCreate` / `pendingDelete` durable intent 至 SQLite `icloud_state`；
+//! - 单账号完全隔离：`account_id` / `profile_rel` / `SHA-256(cn/global:dsid)` 强校验、独立配置与独立排期；
+//! - 后台自动调度轮次共享并发信号量（默认 permits = 2），手动 `open` 登录不受限制；
+//! - 提交前先落盘 `pendingCreate` / `pendingDelete` durable intent 至 SQLite `icloud_accounts`；
 //! - 丢回包/连接中断绝不重发创建或删除，仅走列表同步核对并收敛；
 //! - `-41015` / `429` 自动进入冷却，手动 `runNow` 0 成功时完整保留原冷却与排期；
-//! - Apple 账号 `SHA-256(cn/global:dsid)` 强校验防混用；
-//! - 批量删除整批校验（去重、上限 1000）、支持取消与 `Operation` 实时进度上报。
+//! - 跨账号批量删除支持 `planDelete` 归属预览、未命中缓存自动同步已绑定空闲账号再匹配、单账号单次浏览器生命周期内批量删除、中途取消保留 `remainingEmails`。
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
+use futures_util::future::join_all;
 use serde_json::{json, Value};
-use tokio::sync::{broadcast, Notify};
-use tokio::task::AbortHandle;
+use tokio::sync::{broadcast, Notify, Semaphore};
 use tokio_util::sync::CancellationToken;
 
 use crate::browser::icloud::browser::{
+    resolve_icloud_profile_dir, validate_icloud_profile_rel, validate_icloud_resource_id,
     CdpIcloudBrowser, IcloudBrowserDriver, IcloudBrowserHooks, IcloudEndpointConfig,
-    IcloudListSnapshot, ICLOUD_RESOURCE_ID,
+    IcloudListSnapshot, ICLOUD_PROFILE_ROOT, ICLOUD_RESOURCE_PREFIX,
 };
 use crate::browser::icloud::model::{
     iso_to_ms, merge_icloud_emails_with_created, ms_to_iso, next_allowed_create, now_ms,
-    validate_delete_emails, validate_icloud_config, IcloudError, IcloudStoredConfig,
-    IcloudStoredData, PendingCreateIntent, PendingDeleteIntent, HOUR_MS,
+    validate_delete_emails, validate_icloud_config, validate_icloud_display_name, IcloudError,
+    IcloudStoredConfig, IcloudStoredData, PendingCreateIntent, PendingDeleteIntent, HOUR_MS,
 };
 use crate::browser::launcher::BrowserLauncher;
 use crate::browser::runs::BrowserRunRegistry;
-use crate::dto::{IcloudHistoryEntryDto, IcloudLocalUpdateInput, IcloudStateDto};
+use crate::dto::{
+    IcloudAccountStateDto, IcloudHistoryEntryDto, IcloudLocalUpdateInput, IcloudOverviewDto,
+    IcloudPlanDeleteGroupDto, IcloudPlanDeletePreviewDto,
+};
 use crate::error::{codes, CoreError};
 use crate::events::CoreEvent;
-use crate::storage::repository::KeeperRepository;
+use crate::storage::repository::{IcloudAccountRow, KeeperRepository};
 
 /// 自动申请单轮内允许连续出现“提交后经同步仍未在云端出现”的最大次数（超过后温和结束本轮，不中断调度）。
 const MAX_CONSECUTIVE_UNCONFIRMED_CREATES: usize = 2;
+
+/// 后台自动调度轮次默认最大并发浏览器数（手动 `open` 登录不受此限制）。
+pub const DEFAULT_BACKGROUND_CONCURRENCY: usize = 2;
 
 #[derive(Debug, Clone)]
 pub struct IcloudDeleteProgress {
@@ -47,69 +55,137 @@ pub struct IcloudDeleteProgress {
     pub blocks_update: Option<bool>,
 }
 
-type BrowserFactoryFn =
+pub type BrowserFactoryFn =
     Arc<dyn Fn(IcloudBrowserHooks) -> Arc<dyn IcloudBrowserDriver> + Send + Sync>;
-type ClockFn = Arc<dyn Fn() -> i64 + Send + Sync>;
-type DeleteProgressFn = Arc<dyn Fn(IcloudDeleteProgress) + Send + Sync>;
+pub type AccountBrowserFactoryFn =
+    Arc<dyn Fn(&str, &str, IcloudBrowserHooks) -> Arc<dyn IcloudBrowserDriver> + Send + Sync>;
+pub type ClockFn = Arc<dyn Fn() -> i64 + Send + Sync>;
+pub type DeleteProgressFn = Arc<dyn Fn(IcloudDeleteProgress) + Send + Sync>;
+type ChangedCallbackFn = Arc<dyn Fn() + Send + Sync>;
 
-pub struct IcloudManagerOptions {
+pub struct IcloudAccountWorkerOptions {
+    pub account_id: String,
+    pub display_name: String,
+    pub sort_order: i64,
+    pub profile_rel: String,
+    pub created_at: i64,
+    pub initial_data: Option<IcloudStoredData>,
     pub repo: Arc<Mutex<KeeperRepository>>,
     pub browser_runs: Arc<BrowserRunRegistry>,
     pub launcher: Arc<BrowserLauncher>,
     pub events_tx: broadcast::Sender<CoreEvent>,
     pub data_dir: PathBuf,
     pub endpoints: IcloudEndpointConfig,
+    pub background_semaphore: Option<Arc<Semaphore>>,
+    pub on_changed: Option<ChangedCallbackFn>,
     pub clock: Option<ClockFn>,
     pub browser_factory: Option<BrowserFactoryFn>,
 }
 
+struct WorkerDeleteBatchContext {
+    global_total: usize,
+    global_offset: usize,
+    global_count_before: usize,
+    global_skipped_before: usize,
+    remaining_after_this_account: Vec<String>,
+    cancel_flag: Arc<AtomicBool>,
+    on_progress: Option<DeleteProgressFn>,
+    emit_terminal_progress: bool,
+}
+
+struct WorkerDeleteBatchOutcome {
+    count: usize,
+    skipped: usize,
+    processed: usize,
+    cancelled: bool,
+    remaining_emails: Vec<String>,
+}
+
 struct ActiveDeleteSession {
+    cancel_flag: Arc<AtomicBool>,
     cancel_requested: bool,
     total: usize,
     processed: usize,
+    count: usize,
+    skipped: usize,
+    current_email: Option<String>,
+    remaining_emails: Vec<String>,
     on_progress: Option<DeleteProgressFn>,
 }
 
-struct ManagerState {
+struct LocalEmailRollback {
+    id: String,
+    usage: String,
+    local_note: String,
+}
+
+struct WorkerState {
+    display_name: String,
+    sort_order: i64,
     data: IcloudStoredData,
     active_delete: Option<ActiveDeleteSession>,
 }
 
-pub struct IcloudManager {
+/// 单个 iCloud 账号的独立持久化状态机与定时调度器。
+pub struct IcloudAccountWorker {
+    account_id: String,
+    profile_rel: String,
+    created_at: i64,
     repo: Arc<Mutex<KeeperRepository>>,
     browser_runs: Arc<BrowserRunRegistry>,
     events_tx: broadcast::Sender<CoreEvent>,
+    on_changed: Option<ChangedCallbackFn>,
+    background_semaphore: Arc<Semaphore>,
     clock: ClockFn,
     browser_factory: BrowserFactoryFn,
-    state: Arc<Mutex<ManagerState>>,
+    state: Arc<Mutex<WorkerState>>,
     busy: Arc<AtomicBool>,
     sync_in_progress: Arc<AtomicBool>,
     stopping: Arc<AtomicBool>,
+    manual_open: Arc<AtomicBool>,
     cancel: CancellationToken,
     manual: tokio::sync::Mutex<Option<Arc<dyn IcloudBrowserDriver>>>,
     worker: tokio::sync::Mutex<Option<Arc<dyn IcloudBrowserDriver>>>,
     schedule_notify: Arc<Notify>,
-    scheduler_abort: Mutex<Option<AbortHandle>>,
+    scheduler_running: Arc<AtomicBool>,
 }
 
-impl IcloudManager {
-    pub fn new(options: IcloudManagerOptions) -> Arc<Self> {
+impl IcloudAccountWorker {
+    pub fn new(options: IcloudAccountWorkerOptions) -> Arc<Self> {
+        let account_id = validate_icloud_resource_id(&options.account_id)
+            .unwrap_or_else(|_| options.account_id.clone());
+        let profile_rel = validate_icloud_profile_rel(&options.profile_rel)
+            .unwrap_or_else(|_| options.profile_rel.clone());
+        let display_name = validate_icloud_display_name(&options.display_name)
+            .unwrap_or_else(|_| "iCloud 账号".into());
+        let sort_order = options.sort_order;
+        let created_at = options.created_at;
+
         let clock: ClockFn = options.clock.unwrap_or_else(|| Arc::new(now_ms));
+        let background_semaphore = options
+            .background_semaphore
+            .unwrap_or_else(|| Arc::new(Semaphore::new(DEFAULT_BACKGROUND_CONCURRENCY)));
         let launcher_for_factory = Arc::clone(&options.launcher);
         let data_dir_for_factory = options.data_dir.clone();
         let endpoints_for_factory = options.endpoints.clone();
+        let account_id_for_factory = account_id.clone();
+        let profile_rel_for_factory = profile_rel.clone();
         let browser_factory: BrowserFactoryFn = options.browser_factory.unwrap_or_else(|| {
             Arc::new(move |hooks| {
-                Arc::new(CdpIcloudBrowser::new(
+                Arc::new(CdpIcloudBrowser::new_for_account(
                     Arc::clone(&launcher_for_factory),
                     data_dir_for_factory.clone(),
+                    account_id_for_factory.clone(),
+                    profile_rel_for_factory.clone(),
                     endpoints_for_factory.clone(),
                     hooks,
                 ))
             })
         });
 
-        let mut data = load_stored_data(&options.repo);
+        let mut data = options
+            .initial_data
+            .unwrap_or_else(|| load_account_stored_data(&options.repo, &account_id));
         let cfg = data.parsed_config();
         data.set_config(&cfg);
         let now = (clock)();
@@ -162,46 +238,143 @@ impl IcloudManager {
             );
         }
 
-        let _ = save_stored_data(&options.repo, &data);
+        let _ = ensure_account_row_persisted(
+            &options.repo,
+            &account_id,
+            &display_name,
+            sort_order,
+            &profile_rel,
+            created_at,
+            now,
+            &data,
+        );
 
         Arc::new(Self {
+            account_id,
+            profile_rel,
+            created_at,
             repo: options.repo,
             browser_runs: options.browser_runs,
             events_tx: options.events_tx,
+            on_changed: options.on_changed,
+            background_semaphore,
             clock,
             browser_factory,
-            state: Arc::new(Mutex::new(ManagerState {
+            state: Arc::new(Mutex::new(WorkerState {
+                display_name,
+                sort_order,
                 data,
                 active_delete: None,
             })),
             busy: Arc::new(AtomicBool::new(false)),
             sync_in_progress: Arc::new(AtomicBool::new(false)),
             stopping: Arc::new(AtomicBool::new(false)),
+            manual_open: Arc::new(AtomicBool::new(false)),
             cancel: CancellationToken::new(),
             manual: tokio::sync::Mutex::new(None),
             worker: tokio::sync::Mutex::new(None),
             schedule_notify: Arc::new(Notify::new()),
-            scheduler_abort: Mutex::new(None),
+            scheduler_running: Arc::new(AtomicBool::new(false)),
         })
     }
 
-    /// 启动后台自动排期与待核对重试协程（在 Tokio runtime 中调用）。
+    pub fn account_id(&self) -> &str {
+        &self.account_id
+    }
+
+    pub fn profile_rel(&self) -> &str {
+        &self.profile_rel
+    }
+
+    pub fn created_at(&self) -> i64 {
+        self.created_at
+    }
+
+    pub fn display_name(&self) -> String {
+        self.state.lock().unwrap().display_name.clone()
+    }
+
+    pub fn sort_order(&self) -> i64 {
+        self.state.lock().unwrap().sort_order
+    }
+
+    fn rename_and_persist(&self, display_name: String) -> Result<bool, CoreError> {
+        let now = self.now();
+        let mut guard = self.state.lock().unwrap();
+        let updated = {
+            let repo = self
+                .repo
+                .lock()
+                .map_err(|_| CoreError::internal("存储锁已损坏，无法重命名 iCloud 账号"))?;
+            repo.update_icloud_account_meta(&self.account_id, &display_name, None, now)?
+        };
+        if updated {
+            guard.display_name = display_name;
+        }
+        Ok(updated)
+    }
+
+    pub fn is_busy(&self) -> bool {
+        self.busy.load(Ordering::SeqCst)
+    }
+
+    pub fn is_browser_open(&self) -> bool {
+        self.manual_open.load(Ordering::SeqCst)
+            || self
+                .browser_runs
+                .list()
+                .active
+                .iter()
+                .any(|r| r.account_id == self.account_id)
+    }
+
+    pub fn is_bound(&self) -> bool {
+        self.state.lock().unwrap().data.account_key.is_some()
+    }
+
+    pub fn is_needs_login_state(&self) -> bool {
+        let guard = self.state.lock().unwrap();
+        is_needs_login(&guard.data)
+    }
+
+    /// 启动当前账号独立的后台自动排期与待核对重试协程（在 Tokio runtime 中调用）。
     pub fn start_scheduler(self: &Arc<Self>) {
+        if self.cancel.is_cancelled() {
+            return;
+        }
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
             return;
         };
-        let mut slot = match self.scheduler_abort.lock() {
-            Ok(g) => g,
-            Err(_) => return,
-        };
-        if slot.is_some() {
+        if self
+            .scheduler_running
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
             return;
         }
         let mgr = Arc::clone(self);
-        let task = handle.spawn(async move {
+        handle.spawn(async move {
+            struct SchedulerRunningGuard(Arc<AtomicBool>);
+            impl Drop for SchedulerRunningGuard {
+                fn drop(&mut self) {
+                    self.0.store(false, Ordering::SeqCst);
+                }
+            }
+            let _running_guard = SchedulerRunningGuard(Arc::clone(&mgr.scheduler_running));
+
             loop {
-                if mgr.stopping.load(Ordering::SeqCst) || mgr.cancel.is_cancelled() {
+                let notified = mgr.schedule_notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+
+                if mgr.cancel.is_cancelled() {
                     break;
+                }
+                if mgr.stopping.load(Ordering::SeqCst) {
+                    tokio::select! {
+                        _ = &mut notified => continue,
+                        _ = mgr.cancel.cancelled() => break,
+                    }
                 }
                 let next_wait = {
                     let st = match mgr.state.lock() {
@@ -225,39 +398,36 @@ impl IcloudManager {
                     Some(delay) => {
                         tokio::select! {
                             _ = tokio::time::sleep(delay) => {
-                                if !mgr.stopping.load(Ordering::SeqCst) {
+                                if !mgr.stopping.load(Ordering::SeqCst) && !mgr.cancel.is_cancelled() {
                                     mgr.tick().await;
                                 }
                             }
-                            _ = mgr.schedule_notify.notified() => {}
+                            _ = &mut notified => {}
                             _ = mgr.cancel.cancelled() => break,
                         }
                     }
                     None => {
                         tokio::select! {
-                            _ = mgr.schedule_notify.notified() => {}
+                            _ = &mut notified => {}
                             _ = mgr.cancel.cancelled() => break,
                         }
                     }
                 }
             }
         });
-        *slot = Some(task.abort_handle());
     }
 
-    /// 更新排空期暂停/恢复 iCloud 写入与后台自动排期（不改写配置中的 `enabled`）。
+    /// 更新排空期暂停/恢复 iCloud 写入与后台自动排期（不改写配置中的 `enabled`，且不粗暴中止在途浏览器任务）。
     pub fn set_draining(self: &Arc<Self>, draining: bool) {
+        self.set_draining_with_restart(draining, true);
+    }
+
+    fn set_draining_with_restart(self: &Arc<Self>, draining: bool, restart_scheduler: bool) {
         self.stopping.store(draining, Ordering::SeqCst);
-        if draining {
-            self.schedule_notify.notify_waiters();
-            if let Ok(mut slot) = self.scheduler_abort.lock() {
-                if let Some(handle) = slot.take() {
-                    handle.abort();
-                }
-            }
-        } else {
+        if !draining && restart_scheduler {
             self.start_scheduler();
         }
+        self.schedule_notify.notify_waiters();
     }
 
     pub fn now(&self) -> i64 {
@@ -265,25 +435,12 @@ impl IcloudManager {
     }
 
     pub fn is_active(&self) -> bool {
-        self.busy.load(Ordering::SeqCst)
-            || self.manual.try_lock().is_ok_and(|g| g.is_some())
-            || self
-                .browser_runs
-                .list()
-                .active
-                .iter()
-                .any(|r| r.account_id == ICLOUD_RESOURCE_ID)
+        self.is_busy() || self.is_browser_open()
     }
 
-    pub fn state(&self) -> IcloudStateDto {
+    pub fn state(&self) -> IcloudAccountStateDto {
         let now = self.now();
-        let browser_open = self.manual.try_lock().is_ok_and(|g| g.is_some())
-            || self
-                .browser_runs
-                .list()
-                .active
-                .iter()
-                .any(|r| r.account_id == ICLOUD_RESOURCE_ID);
+        let browser_open = self.is_browser_open();
         let guard = self.state.lock().unwrap();
         let d = &guard.data;
         let cfg = d.parsed_config();
@@ -293,7 +450,14 @@ impl IcloudManager {
         } else {
             None
         };
-        IcloudStateDto {
+        let sort_order = guard
+            .sort_order
+            .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+        IcloudAccountStateDto {
+            account_id: self.account_id.clone(),
+            display_name: guard.display_name.clone(),
+            sort_order,
+            profile_rel: self.profile_rel.clone(),
             config: cfg.to_dto(),
             status: d.status.clone(),
             busy: self.busy.load(Ordering::SeqCst),
@@ -315,8 +479,14 @@ impl IcloudManager {
     }
 
     fn emit_changed(&self) {
-        let dto = self.state();
-        if let Ok(payload) = serde_json::to_value(&dto) {
+        if let Some(ref cb) = self.on_changed {
+            cb();
+            return;
+        }
+        let overview = IcloudOverviewDto {
+            accounts: vec![self.state()],
+        };
+        if let Ok(payload) = serde_json::to_value(&overview) {
             let _ = self
                 .events_tx
                 .send(CoreEvent::new("icloud.changed", payload));
@@ -324,35 +494,33 @@ impl IcloudManager {
     }
 
     fn persist_and_emit(&self) {
-        let data_clone = {
+        {
             let guard = self.state.lock().unwrap();
-            guard.data.clone()
-        };
-        let _ = save_stored_data(&self.repo, &data_clone);
+            let _ =
+                save_account_stored_data(&self.repo, &self.account_id, &guard.data, self.now());
+        }
         self.emit_changed();
         self.schedule_notify.notify_one();
     }
 
+    #[cfg(test)]
     fn try_persist_and_emit(&self) -> Result<(), IcloudError> {
-        let data_clone = {
+        {
             let guard = self.state.lock().unwrap();
-            guard.data.clone()
-        };
-        save_stored_data(&self.repo, &data_clone)?;
+            save_account_stored_data(&self.repo, &self.account_id, &guard.data, self.now())?;
+        }
         self.emit_changed();
         self.schedule_notify.notify_one();
         Ok(())
     }
 
     fn save_only(&self) {
-        let data_clone = {
-            let guard = self.state.lock().unwrap();
-            guard.data.clone()
-        };
-        let _ = save_stored_data(&self.repo, &data_clone);
+        let guard = self.state.lock().unwrap();
+        let _ = save_account_stored_data(&self.repo, &self.account_id, &guard.data, self.now());
     }
 
-    pub fn save_config(&self, raw_input: &Value) -> Result<IcloudStateDto, CoreError> {
+    /// 静默获取账号级互斥锁（不推送中间态 `busy: true` 事件），用于同步短写操作避免与异步浏览器操作或移除竞态。
+    fn try_acquire_busy_silent(&self) -> Result<ExclusiveGuard, CoreError> {
         if self.stopping.load(Ordering::SeqCst) {
             return Err(CoreError::new(
                 codes::AGENT_DRAINING,
@@ -360,16 +528,58 @@ impl IcloudManager {
                 false,
             ));
         }
-        if self.busy.load(Ordering::SeqCst) {
+        if self
+            .busy
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
             return Err(busy_error());
         }
+        Ok(ExclusiveGuard {
+            busy: Arc::clone(&self.busy),
+        })
+    }
+
+    fn try_lock_for_removal(&self) -> Result<ExclusiveGuard, CoreError> {
+        if self
+            .busy
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return Err(CoreError::new(
+                codes::RESOURCE_BUSY,
+                "该 iCloud 账号正在运行操作，请等待结束或停止后再移除",
+                true,
+            ));
+        }
+        let guard = ExclusiveGuard {
+            busy: Arc::clone(&self.busy),
+        };
+        if self.is_browser_open() || self.browser_runs.is_quarantined(&self.account_id).is_some() {
+            return Err(CoreError::new(
+                codes::RESOURCE_BUSY,
+                "该 iCloud 账号的浏览器仍在运行或待回收，请先关闭浏览器后再移除",
+                true,
+            ));
+        }
+        Ok(guard)
+    }
+
+    fn stop_permanently(&self) {
+        self.stopping.store(true, Ordering::SeqCst);
+        self.cancel.cancel();
+        self.schedule_notify.notify_waiters();
+    }
+
+    pub fn save_config(&self, raw_input: &Value) -> Result<IcloudAccountStateDto, CoreError> {
+        let _busy_guard = self.try_acquire_busy_silent()?;
         let now = self.now();
-        let prev_data = {
+        {
             let mut guard = self.state.lock().unwrap();
             let prev_snapshot = guard.data.clone();
             let prev_cfg = guard.data.parsed_config();
             let next_cfg = validate_icloud_config(raw_input, Some(&prev_cfg))?;
-            if next_cfg.network_mode != prev_cfg.network_mode && self.is_active() {
+            if next_cfg.network_mode != prev_cfg.network_mode && self.is_browser_open() {
                 return Err(CoreError::validation(
                     "请先关闭 iCloud 浏览器，再修改网络模式",
                 ));
@@ -417,19 +627,23 @@ impl IcloudManager {
                     },
                 );
             }
-            prev_snapshot
-        };
-        if let Err(err) = self.try_persist_and_emit() {
-            self.state.lock().unwrap().data = prev_data;
-            return Err(err.into());
+            if let Err(err) =
+                save_account_stored_data(&self.repo, &self.account_id, &guard.data, now)
+            {
+                guard.data = prev_snapshot;
+                return Err(err.into());
+            }
         }
+        drop(_busy_guard);
+        self.emit_changed();
+        self.schedule_notify.notify_one();
         Ok(self.state())
     }
 
-    pub fn stop(&self) -> Result<IcloudStateDto, CoreError> {
+    pub fn stop(&self) -> Result<IcloudAccountStateDto, CoreError> {
         let now = self.now();
         let is_busy = self.busy.load(Ordering::SeqCst);
-        {
+        let save_res = {
             let mut guard = self.state.lock().unwrap();
             let mut cfg = guard.data.parsed_config();
             cfg.enabled = false;
@@ -446,25 +660,30 @@ impl IcloudManager {
                     "已停止自动申请"
                 },
             );
-        }
-        // 即使落盘失败，当前进程也保持停止并通知调度器取消排期，同时向调用方传播存储错误
-        self.schedule_notify.notify_one();
-        self.try_persist_and_emit().map_err(CoreError::from)?;
+            save_account_stored_data(&self.repo, &self.account_id, &guard.data, now)
+        };
+        // 即使落盘失败，当前进程也保持停止并唤醒调度器/信号量等待者，同时向调用方传播存储错误
+        self.schedule_notify.notify_waiters();
+        save_res.map_err(CoreError::from)?;
+        self.emit_changed();
         Ok(self.state())
     }
 
-    pub fn cancel_delete(&self) -> Result<IcloudStateDto, CoreError> {
+    pub fn cancel_delete(&self) -> Result<IcloudAccountStateDto, CoreError> {
         let mut progress_cb: Option<(DeleteProgressFn, IcloudDeleteProgress)> = None;
         let mut changed = false;
         {
             let mut guard = self.state.lock().unwrap();
-            let ManagerState {
+            let display_name = guard.display_name.clone();
+            let WorkerState {
                 data,
                 active_delete,
+                ..
             } = &mut *guard;
             if let Some(ref mut del) = active_delete {
                 if !del.cancel_requested {
                     del.cancel_requested = true;
+                    del.cancel_flag.store(true, Ordering::SeqCst);
                     changed = true;
                     let msg = format!(
                         "正在停止批量删除（已处理 {} / {}），等待当前邮箱完成…",
@@ -486,6 +705,12 @@ impl IcloudManager {
                                 result: json!({
                                     "total": del.total,
                                     "processed": del.processed,
+                                    "count": del.count,
+                                    "skipped": del.skipped,
+                                    "currentAccountId": self.account_id,
+                                    "currentAccountName": display_name,
+                                    "currentEmail": del.current_email,
+                                    "remainingEmails": del.remaining_emails,
                                 }),
                                 blocks_update: None,
                             },
@@ -503,10 +728,27 @@ impl IcloudManager {
         Ok(self.state())
     }
 
-    pub fn update_local(
+    fn verify_local_ids_exist(&self, ids: &[String]) -> Result<(), CoreError> {
+        let selected: HashSet<&str> = ids.iter().map(String::as_str).collect();
+        let guard = self.state.lock().unwrap();
+        let matched = guard
+            .data
+            .emails
+            .iter()
+            .filter(|r| selected.contains(r.id.as_str()))
+            .count();
+        if matched != selected.len() {
+            return Err(CoreError::validation("所选邮箱已变化，请刷新列表"));
+        }
+        Ok(())
+    }
+
+    fn apply_local_ids_without_emit(
         &self,
-        input: &IcloudLocalUpdateInput,
-    ) -> Result<IcloudStateDto, CoreError> {
+        ids: &[String],
+        usage: Option<&str>,
+        local_note: Option<&str>,
+    ) -> Result<Vec<LocalEmailRollback>, CoreError> {
         if self.stopping.load(Ordering::SeqCst) {
             return Err(CoreError::new(
                 codes::AGENT_DRAINING,
@@ -514,71 +756,82 @@ impl IcloudManager {
                 false,
             ));
         }
-        if input.ids.is_empty() || input.ids.len() > 10_000 {
-            return Err(CoreError::validation("无效的邮箱属性更新"));
+        let selected: HashSet<&str> = ids.iter().map(String::as_str).collect();
+        let mut guard = self.state.lock().unwrap();
+        let matched = guard
+            .data
+            .emails
+            .iter()
+            .filter(|r| selected.contains(r.id.as_str()))
+            .count();
+        if matched != selected.len() {
+            return Err(CoreError::validation("所选邮箱已变化，请刷新列表"));
         }
-        let selected: HashSet<&str> = input.ids.iter().map(String::as_str).collect();
-        if selected.len() != input.ids.len() {
-            return Err(CoreError::validation("无效的邮箱属性更新"));
-        }
-        if let Some(ref usage) = input.usage {
-            if !matches!(usage.as_str(), "unknown" | "unused" | "used") {
-                return Err(CoreError::validation("无效的邮箱属性更新"));
-            }
-        }
-        if let Some(ref note) = input.local_note {
-            if note.chars().count() > 2000 {
-                return Err(CoreError::validation("无效的邮箱属性更新"));
-            }
-        }
-        if input.usage.is_none() && input.local_note.is_none() {
-            return Err(CoreError::validation("无效的邮箱属性更新"));
-        }
-
-        let prev_data = {
-            let mut guard = self.state.lock().unwrap();
-            let prev_snapshot = guard.data.clone();
-            let matched = guard
-                .data
-                .emails
-                .iter()
-                .filter(|r| selected.contains(r.id.as_str()))
-                .count();
-            if matched != selected.len() {
-                return Err(CoreError::validation("所选邮箱已变化，请刷新列表"));
-            }
-            for row in &mut guard.data.emails {
-                if selected.contains(row.id.as_str()) {
-                    if let Some(ref u) = input.usage {
-                        row.usage = u.clone();
-                    }
-                    if let Some(ref n) = input.local_note {
-                        row.local_note = n.clone();
-                    }
+        let mut prev_fields = Vec::with_capacity(selected.len());
+        for row in &mut guard.data.emails {
+            if selected.contains(row.id.as_str()) {
+                prev_fields.push(LocalEmailRollback {
+                    id: row.id.clone(),
+                    usage: row.usage.clone(),
+                    local_note: row.local_note.clone(),
+                });
+                if let Some(u) = usage {
+                    row.usage = u.to_string();
+                }
+                if let Some(n) = local_note {
+                    row.local_note = n.to_string();
                 }
             }
-            prev_snapshot
-        };
-        if let Err(err) = self.try_persist_and_emit() {
-            self.state.lock().unwrap().data = prev_data;
+        }
+        if let Err(err) =
+            save_account_stored_data(&self.repo, &self.account_id, &guard.data, self.now())
+        {
+            Self::restore_local_fields_locked(&mut guard.data, &prev_fields);
             return Err(err.into());
         }
+        Ok(prev_fields)
+    }
+
+    fn restore_local_fields_locked(data: &mut IcloudStoredData, rollbacks: &[LocalEmailRollback]) {
+        let by_id: HashMap<&str, &LocalEmailRollback> =
+            rollbacks.iter().map(|r| (r.id.as_str(), r)).collect();
+        for row in &mut data.emails {
+            if let Some(prev) = by_id.get(row.id.as_str()) {
+                row.usage = prev.usage.clone();
+                row.local_note = prev.local_note.clone();
+            }
+        }
+    }
+
+    fn rollback_local_ids(&self, rollbacks: &[LocalEmailRollback]) {
+        let mut guard = self.state.lock().unwrap();
+        Self::restore_local_fields_locked(&mut guard.data, rollbacks);
+        let _ = save_account_stored_data(&self.repo, &self.account_id, &guard.data, self.now());
+    }
+
+    pub fn update_local_ids(
+        &self,
+        ids: &[String],
+        usage: Option<&str>,
+        local_note: Option<&str>,
+    ) -> Result<IcloudAccountStateDto, CoreError> {
+        if ids.is_empty() || ids.len() > 10_000 {
+            return Err(CoreError::validation("无效的邮箱属性更新"));
+        }
+        let selected: HashSet<&str> = ids.iter().map(String::as_str).collect();
+        if selected.len() != ids.len() {
+            return Err(CoreError::validation("无效的邮箱属性更新"));
+        }
+        validate_local_update_patch(usage, local_note)?;
+        let _ = self.apply_local_ids_without_emit(ids, usage, local_note)?;
+        self.emit_changed();
         Ok(self.state())
     }
 
-    pub fn acknowledge(&self) -> Result<IcloudStateDto, CoreError> {
-        if self.stopping.load(Ordering::SeqCst) {
-            return Err(CoreError::new(
-                codes::AGENT_DRAINING,
-                "核心正在排空准备更新或退出，暂时拒绝写入",
-                false,
-            ));
-        }
-        if self.busy.load(Ordering::SeqCst) {
-            return Err(busy_error());
-        }
+    pub fn acknowledge(&self) -> Result<IcloudAccountStateDto, CoreError> {
+        let _busy_guard = self.try_acquire_busy_silent()?;
         let now = self.now();
-        let prev_data = {
+        {
             let mut guard = self.state.lock().unwrap();
             let prev_snapshot = guard.data.clone();
             if guard.data.pending_delete.is_some() {
@@ -605,12 +858,16 @@ impl IcloudManager {
                 "已手动确认待核对结果，自动申请保持关闭"
             };
             record_history(&mut guard.data, now, "reconcile", "ok", msg);
-            prev_snapshot
-        };
-        if let Err(err) = self.try_persist_and_emit() {
-            self.state.lock().unwrap().data = prev_data;
-            return Err(err.into());
+            if let Err(err) =
+                save_account_stored_data(&self.repo, &self.account_id, &guard.data, now)
+            {
+                guard.data = prev_snapshot;
+                return Err(err.into());
+            }
         }
+        drop(_busy_guard);
+        self.emit_changed();
+        self.schedule_notify.notify_one();
         Ok(self.state())
     }
 
@@ -736,19 +993,22 @@ impl IcloudManager {
         }
         let now = self.now();
         let is_busy = self.busy.load(Ordering::SeqCst);
-        let prev_data = {
+        {
             let mut guard = self.state.lock().unwrap();
             let prev_snapshot = guard.data.clone();
             if let Err(err) = Self::apply_list_to_data(&mut guard.data, list, now, is_busy) {
                 guard.data = prev_snapshot;
                 return Err(err);
             }
-            prev_snapshot
-        };
-        if let Err(err) = self.try_persist_and_emit() {
-            self.state.lock().unwrap().data = prev_data;
-            return Err(err);
+            if let Err(err) =
+                save_account_stored_data(&self.repo, &self.account_id, &guard.data, now)
+            {
+                guard.data = prev_snapshot;
+                return Err(err);
+            }
         }
+        self.emit_changed();
+        self.schedule_notify.notify_one();
         Ok(())
     }
 
@@ -952,7 +1212,7 @@ impl IcloudManager {
             .list()
             .active
             .iter()
-            .any(|r| r.account_id == ICLOUD_RESOURCE_ID)
+            .any(|r| r.account_id == self.account_id)
         {
             return Err(IcloudError::new(
                 "close",
@@ -962,6 +1222,9 @@ impl IcloudManager {
 
         let mgr_for_list = Arc::clone(self);
         let mgr_for_close = Arc::clone(self);
+        let target_browser: Arc<Mutex<Option<Weak<dyn IcloudBrowserDriver>>>> =
+            Arc::new(Mutex::new(None));
+        let target_for_close = Arc::clone(&target_browser);
         let hooks = IcloudBrowserHooks {
             on_list: Arc::new(move |list| {
                 let res = mgr_for_list.accept_list(&list);
@@ -977,26 +1240,43 @@ impl IcloudManager {
             }),
             on_closed: Arc::new(move || {
                 let mgr = Arc::clone(&mgr_for_close);
+                let target_slot = Arc::clone(&target_for_close);
                 tokio::spawn(async move {
                     if mgr.stopping.load(Ordering::SeqCst) {
                         return;
                     }
-                    // 等待正在执行的短任务结束，再释放手动窗口句柄
+                    // 等待正在执行的短任务结束，再释放对应的手动窗口句柄
                     while mgr.busy.load(Ordering::SeqCst) && !mgr.stopping.load(Ordering::SeqCst) {
                         tokio::time::sleep(Duration::from_millis(100)).await;
                     }
                     if mgr.stopping.load(Ordering::SeqCst) {
                         return;
                     }
-                    let has_manual = mgr.manual.lock().await.is_some();
-                    if has_manual {
-                        let _ = mgr.close().await;
+                    let closed_target = target_slot
+                        .lock()
+                        .ok()
+                        .and_then(|g| g.clone())
+                        .and_then(|w| w.upgrade());
+                    let Some(closed_target) = closed_target else {
+                        return;
+                    };
+                    let is_same_manual = mgr
+                        .manual
+                        .lock()
+                        .await
+                        .as_ref()
+                        .is_some_and(|cur| Arc::ptr_eq(cur, &closed_target));
+                    if is_same_manual {
+                        let _ = mgr.close_if_manual_matches(&closed_target).await;
                     }
                 });
             }),
         };
 
         let browser = (self.browser_factory)(hooks);
+        if let Ok(mut slot) = target_browser.lock() {
+            *slot = Some(Arc::downgrade(&browser));
+        }
         {
             *self.worker.lock().await = Some(Arc::clone(&browser));
         }
@@ -1020,6 +1300,7 @@ impl IcloudManager {
             let mut m = self.manual.lock().await;
             if m.as_ref().is_some_and(|b| Arc::ptr_eq(b, browser)) {
                 *m = None;
+                self.manual_open.store(false, Ordering::SeqCst);
             }
         }
         {
@@ -1043,6 +1324,7 @@ impl IcloudManager {
         Ok((browser, true))
     }
 
+    /// 手动打开登录浏览器（不受后台并发信号量限制）。
     pub async fn open(self: &Arc<Self>, operation_id: Option<String>) -> Result<Value, CoreError> {
         let _guard = self.begin_exclusive("open")?;
         let res: Result<Value, IcloudError> = async {
@@ -1052,6 +1334,7 @@ impl IcloudManager {
             let cfg = self.state.lock().unwrap().data.parsed_config();
             let browser = self.new_browser(cfg, true, operation_id).await?;
             *self.manual.lock().await = Some(Arc::clone(&browser));
+            self.manual_open.store(true, Ordering::SeqCst);
             *self.worker.lock().await = None;
             if let Err(err) = browser.open_login().await {
                 let _ = self.close_browser(&browser).await;
@@ -1076,6 +1359,33 @@ impl IcloudManager {
         self.finish_exclusive("open", res)
     }
 
+    async fn close_if_manual_matches(
+        self: &Arc<Self>,
+        target: &Arc<dyn IcloudBrowserDriver>,
+    ) -> Result<(), CoreError> {
+        let _guard = self.begin_exclusive("close")?;
+        let matches = self
+            .manual
+            .lock()
+            .await
+            .as_ref()
+            .is_some_and(|cur| Arc::ptr_eq(cur, target));
+        let res = if matches {
+            self.close_browser(target).await.map(|_| json!({ "ok": true }))
+        } else {
+            Ok(json!({ "ok": true }))
+        };
+        drop(_guard);
+        if matches {
+            self.finish_exclusive("close", res).map(|_| ())
+        } else {
+            if !self.stopping.load(Ordering::SeqCst) {
+                self.emit_changed();
+            }
+            Ok(())
+        }
+    }
+
     pub async fn close(self: &Arc<Self>) -> Result<Value, CoreError> {
         let _guard = self.begin_exclusive("close")?;
         let res: Result<Value, IcloudError> = async {
@@ -1095,7 +1405,7 @@ impl IcloudManager {
                     .list()
                     .active
                     .into_iter()
-                    .find(|r| r.account_id == ICLOUD_RESOURCE_ID);
+                    .find(|r| r.account_id == self.account_id);
                 if let Some(run) = active_run {
                     let closed = self
                         .browser_runs
@@ -1133,7 +1443,7 @@ impl IcloudManager {
                 let list = browser.sync().await?;
                 drop(_sync_flag);
                 let now = self.now();
-                let prev_data = {
+                {
                     let mut st = self.state.lock().unwrap();
                     let prev_snapshot = st.data.clone();
                     if let Err(err) = Self::apply_list_to_data(&mut st.data, &list, now, true) {
@@ -1174,12 +1484,13 @@ impl IcloudManager {
                         let msg = format!("已同步 {} 个 iCloud 邮箱", list.emails.len());
                         record_history(d, now, "sync", "ok", &msg);
                     }
-                    prev_snapshot
-                };
-                // 将本次列表、意图变更、核对历史与排期一次性落盘；失败时回滚保留待核对状态并向上传播错误
-                if let Err(err) = self.try_persist_and_emit() {
-                    self.state.lock().unwrap().data = prev_data;
-                    return Err(err);
+                    // 在同一状态锁内完成落盘与失败回滚，消除并发状态覆写与半提交可见窗口
+                    if let Err(err) =
+                        save_account_stored_data(&self.repo, &self.account_id, &st.data, now)
+                    {
+                        st.data = prev_snapshot;
+                        return Err(err);
+                    }
                 }
                 Ok(json!({ "ok": true }))
             }
@@ -1206,6 +1517,13 @@ impl IcloudManager {
         self: &Arc<Self>,
         operation_id: Option<String>,
     ) -> Result<Value, CoreError> {
+        if self.stopping.load(Ordering::SeqCst) {
+            return Err(CoreError::new(
+                codes::AGENT_DRAINING,
+                "核心正在排空准备更新或退出，暂时拒绝写入",
+                false,
+            ));
+        }
         if self.busy.load(Ordering::SeqCst) {
             return Err(busy_error());
         }
@@ -1226,7 +1544,7 @@ impl IcloudManager {
                 ));
             }
         }
-        if self.manual.lock().await.is_some() {
+        if self.manual_open.load(Ordering::SeqCst) {
             return Err(CoreError::validation(
                 "请先关闭手动 iCloud 浏览器，再立即执行自动申请",
             ));
@@ -1241,10 +1559,68 @@ impl IcloudManager {
         self.create_inner(operation_id, false, false).await
     }
 
+    /// 后台自动调度单轮触发：执行前先申请共享并发信号量，保护同时运行的后台浏览器数量。
     pub async fn tick(self: &Arc<Self>) {
-        if self.stopping.load(Ordering::SeqCst) {
+        if self.stopping.load(Ordering::SeqCst) || self.cancel.is_cancelled() {
             return;
         }
+        let now = self.now();
+        let should_precheck = {
+            let mut st = self.state.lock().unwrap();
+            let cfg = st.data.parsed_config();
+            if !can_auto_schedule(&st.data, &cfg) && !can_auto_reconcile(&st.data, &cfg) {
+                false
+            } else {
+                clear_expired_cooldown(&mut st.data, now);
+                true
+            }
+        };
+        if !should_precheck {
+            return;
+        }
+        if self.is_active() {
+            {
+                let mut st = self.state.lock().unwrap();
+                st.data.next_run_at =
+                    Some(st.data.cooldown_until.unwrap_or(0).max(self.now() + 60_000));
+            }
+            self.persist_and_emit();
+            return;
+        }
+
+        // 后台自动轮次执行前申请共享信号量；等待前先 enable 通知句柄避免丢唤醒，支持排空/停用/取消立即退出且不占用本账号 busy 锁
+        let _permit = loop {
+            let notified = self.schedule_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
+            if self.stopping.load(Ordering::SeqCst) || self.cancel.is_cancelled() {
+                return;
+            }
+            let still_eligible = {
+                let st = self.state.lock().unwrap();
+                let cfg = st.data.parsed_config();
+                can_auto_schedule(&st.data, &cfg) || can_auto_reconcile(&st.data, &cfg)
+            };
+            if !still_eligible {
+                return;
+            }
+            tokio::select! {
+                res = Arc::clone(&self.background_semaphore).acquire_owned() => {
+                    match res {
+                        Ok(permit) => break permit,
+                        Err(_) => return,
+                    }
+                }
+                _ = &mut notified => {}
+                _ = self.cancel.cancelled() => return,
+            }
+        };
+        if self.stopping.load(Ordering::SeqCst) || self.cancel.is_cancelled() {
+            return;
+        }
+
+        // 拿到许可后重新校验状态，防止等待期间账号已停用、打开手动窗口或被移除
         let now = self.now();
         let (should_run, has_pending, next_run_at) = {
             let mut st = self.state.lock().unwrap();
@@ -1447,34 +1823,34 @@ impl IcloudManager {
                         let mgr_for_cb = Arc::clone(self);
                         let before_submit: Box<dyn FnOnce(String) -> Result<(), IcloudError> + Send> =
                             Box::new(move |candidate: String| {
-                                if mgr_for_cb.stopping.load(Ordering::SeqCst)
-                                    || (automatic
-                                        && !mgr_for_cb
-                                            .state
-                                            .lock()
-                                            .unwrap()
-                                            .data
-                                            .parsed_config()
-                                            .enabled)
-                                {
+                                if mgr_for_cb.stopping.load(Ordering::SeqCst) {
                                     return Err(IcloudError::new("cancelled", "自动申请已停止"));
                                 }
-                                let prev_pending = {
+                                let intent_now = mgr_for_cb.now();
+                                {
                                     let mut st = mgr_for_cb.state.lock().unwrap();
+                                    if automatic && !st.data.parsed_config().enabled {
+                                        return Err(IcloudError::new("cancelled", "自动申请已停止"));
+                                    }
                                     let prev = st.data.pending_create.clone();
                                     st.data.pending_create = Some(PendingCreateIntent {
                                         email: candidate.clone(),
-                                        at: mgr_for_cb.now(),
+                                        at: intent_now,
                                         confirmed: false,
                                     });
-                                    prev
-                                };
-                                if let Err(err) = mgr_for_cb.try_persist_and_emit() {
-                                    let mut st = mgr_for_cb.state.lock().unwrap();
-                                    st.data.pending_create = prev_pending;
-                                    return Err(err);
+                                    if let Err(err) = save_account_stored_data(
+                                        &mgr_for_cb.repo,
+                                        &mgr_for_cb.account_id,
+                                        &st.data,
+                                        intent_now,
+                                    ) {
+                                        st.data.pending_create = prev;
+                                        return Err(err);
+                                    }
                                 }
                                 *cand_for_cb.lock().unwrap() = Some(candidate);
+                                mgr_for_cb.emit_changed();
+                                mgr_for_cb.schedule_notify.notify_one();
                                 Ok(())
                             });
 
@@ -1602,7 +1978,7 @@ impl IcloudManager {
 
                             // 列表同步本身成功且已提交地址仍未出现在云端列表：
                             // 1) 自动申请轮次（方案 A）：移入非阻塞 recent_submitted 待观察列表，不锁 uncertain，
-                            //    连续未确认达到上限（2 次）或本轮累计上限（3 次）时温和结束本轮，保持正常调度；
+                            //    连续未确认达到上限（2 次）时温和结束本轮，保持正常调度；
                             // 2) 手动单次申请：若 reserve 已明确成功（无 creation_error）同样移入待观察并报错提示，不锁死调度；
                             //    若为 502/断流等未确认错误则保留 durable intent 供后续仅核对收敛。
                             if sync_succeeded {
@@ -1918,23 +2294,76 @@ impl IcloudManager {
         }
     }
 
+    /// 单账号批量删除入口（独立调用时自动校验并上报终态进度）。
     pub async fn delete(
         self: &Arc<Self>,
         emails: &[String],
         operation_id: Option<String>,
         on_progress: Option<DeleteProgressFn>,
     ) -> Result<Value, CoreError> {
-        // 整批前置校验，非法输入绝不启动浏览器
         let addresses = validate_delete_emails(emails)?;
+        let total = addresses.len();
+        let outcome = self
+            .delete_batch_for_multi(
+                &addresses,
+                operation_id,
+                WorkerDeleteBatchContext {
+                    global_total: total,
+                    global_offset: 0,
+                    global_count_before: 0,
+                    global_skipped_before: 0,
+                    remaining_after_this_account: Vec::new(),
+                    cancel_flag: Arc::new(AtomicBool::new(false)),
+                    on_progress,
+                    emit_terminal_progress: true,
+                },
+            )
+            .await?;
+
+        if outcome.cancelled {
+            Ok(json!({
+                "ok": false,
+                "cancelled": true,
+                "count": outcome.count,
+                "skipped": outcome.skipped,
+                "total": total,
+                "processed": outcome.processed,
+                "remainingEmails": outcome.remaining_emails,
+            }))
+        } else {
+            Ok(json!({
+                "ok": true,
+                "count": outcome.count,
+                "skipped": outcome.skipped,
+            }))
+        }
+    }
+
+    async fn delete_batch_for_multi(
+        self: &Arc<Self>,
+        addresses: &[String],
+        operation_id: Option<String>,
+        ctx: WorkerDeleteBatchContext,
+    ) -> Result<WorkerDeleteBatchOutcome, CoreError> {
         let _guard = self.begin_exclusive("delete")?;
+        let display_name = self.display_name();
+        let account_id = self.account_id.clone();
 
         let emit_progress = |patch: IcloudDeleteProgress| {
-            if let Some(ref cb) = on_progress {
+            if let Some(ref cb) = ctx.on_progress {
                 cb(patch);
             }
         };
+        let build_remaining = |local_idx: usize| -> Vec<String> {
+            let mut rem = Vec::with_capacity(
+                addresses.len().saturating_sub(local_idx) + ctx.remaining_after_this_account.len(),
+            );
+            rem.extend(addresses[local_idx..].iter().cloned());
+            rem.extend(ctx.remaining_after_this_account.iter().cloned());
+            rem
+        };
 
-        let res: Result<Value, IcloudError> = async {
+        let res: Result<WorkerDeleteBatchOutcome, IcloudError> = async {
             {
                 let mut st = self.state.lock().unwrap();
                 if has_pending_reconcile(&st.data) {
@@ -1944,78 +2373,131 @@ impl IcloudManager {
                     ));
                 }
                 st.active_delete = Some(ActiveDeleteSession {
-                    cancel_requested: false,
-                    total: addresses.len(),
-                    processed: 0,
-                    on_progress: on_progress.clone(),
+                    cancel_flag: Arc::clone(&ctx.cancel_flag),
+                    cancel_requested: ctx.cancel_flag.load(Ordering::SeqCst),
+                    total: ctx.global_total,
+                    processed: ctx.global_offset,
+                    count: ctx.global_count_before,
+                    skipped: ctx.global_skipped_before,
+                    current_email: None,
+                    remaining_emails: build_remaining(0),
+                    on_progress: ctx.on_progress.clone(),
                 });
             }
 
-            emit_progress(IcloudDeleteProgress {
-                state: None,
-                stage: "syncing".into(),
-                progress: 0.0,
-                message: format!("正在同步列表，准备删除 {} 个邮箱", addresses.len()),
-                result: json!({
-                    "total": addresses.len(),
-                    "processed": 0,
-                    "count": 0,
-                    "skipped": 0,
-                    "currentEmail": Value::Null,
-                    "remainingEmails": addresses,
-                }),
-                blocks_update: None,
-            });
-
-            let (browser, owned) = self.acquire_browser(operation_id).await?;
-            let work: Result<Value, IcloudError> = async {
-                let mut list = browser.sync().await?;
-                self.accept_list(&list)?;
-
-                let cancel_requested = || {
-                    self.state
+            let is_cancel_requested = || {
+                ctx.cancel_flag.load(Ordering::SeqCst)
+                    || self
+                        .state
                         .lock()
                         .unwrap()
                         .active_delete
                         .as_ref()
                         .is_some_and(|s| s.cancel_requested)
-                };
+            };
 
-                if cancel_requested() {
-                    let cancel_msg = format!(
-                        "已停止批量删除：已删除 0 个，跳过 0 个，剩余 {} 个未处理",
-                        addresses.len()
-                    );
-                    let now = self.now();
-                    {
-                        let mut st = self.state.lock().unwrap();
-                        st.data.status = if st.data.cooldown_until.unwrap_or(0) > now {
-                            "cooldown".into()
-                        } else {
-                            "idle".into()
-                        };
-                        st.data.failures = 0;
-                        record_history(&mut st.data, now, "delete", "cancelled", &cancel_msg);
-                    }
-                    self.persist_and_emit();
+            let finalize_pre_loop_cancel = || -> WorkerDeleteBatchOutcome {
+                let cancel_msg = format!(
+                    "已停止批量删除：本账号已删除 0 个，跳过 0 个，剩余 {} 个未处理",
+                    addresses.len()
+                );
+                let now = self.now();
+                {
+                    let mut st = self.state.lock().unwrap();
+                    st.data.status = if st.data.cooldown_until.unwrap_or(0) > now {
+                        "cooldown".into()
+                    } else {
+                        "idle".into()
+                    };
+                    st.data.failures = 0;
+                    record_history(&mut st.data, now, "delete", "cancelled", &cancel_msg);
+                }
+                self.persist_and_emit();
+                let remaining_emails = addresses.to_vec();
+                if ctx.emit_terminal_progress {
+                    let full_remaining = build_remaining(0);
                     let payload = json!({
                         "ok": false,
                         "cancelled": true,
-                        "count": 0,
-                        "skipped": 0,
-                        "total": addresses.len(),
-                        "processed": 0,
-                        "remainingEmails": addresses,
+                        "count": ctx.global_count_before,
+                        "skipped": ctx.global_skipped_before,
+                        "total": ctx.global_total,
+                        "processed": ctx.global_offset,
+                        "currentAccountId": account_id,
+                        "currentAccountName": display_name,
+                        "remainingEmails": full_remaining,
                     });
                     emit_progress(IcloudDeleteProgress {
                         state: Some("cancelled".into()),
                         stage: "cancelled".into(),
-                        progress: 0.0,
+                        progress: if ctx.global_total > 0 {
+                            ctx.global_offset as f64 / ctx.global_total as f64
+                        } else {
+                            0.0
+                        },
                         message: cancel_msg,
-                        result: payload.clone(),
+                        result: payload,
                         blocks_update: Some(false),
                     });
-                    return Ok(payload);
+                }
+                WorkerDeleteBatchOutcome {
+                    count: 0,
+                    skipped: 0,
+                    processed: 0,
+                    cancelled: true,
+                    remaining_emails,
+                }
+            };
+
+            if self.stopping.load(Ordering::SeqCst) {
+                return Err(IcloudError::new("cancelled", "批量删除已停止"));
+            }
+            if is_cancel_requested() {
+                return Ok(finalize_pre_loop_cancel());
+            }
+
+            emit_progress(IcloudDeleteProgress {
+                state: None,
+                stage: "syncing".into(),
+                progress: if ctx.global_total > 0 {
+                    ctx.global_offset as f64 / ctx.global_total as f64
+                } else {
+                    0.0
+                },
+                message: format!(
+                    "正在同步账号「{}」列表，准备删除 {} 个邮箱",
+                    display_name,
+                    addresses.len()
+                ),
+                result: json!({
+                    "total": ctx.global_total,
+                    "processed": ctx.global_offset,
+                    "count": ctx.global_count_before,
+                    "skipped": ctx.global_skipped_before,
+                    "currentAccountId": account_id,
+                    "currentAccountName": display_name,
+                    "currentEmail": Value::Null,
+                    "remainingEmails": build_remaining(0),
+                }),
+                blocks_update: None,
+            });
+
+            let (browser, owned) = self.acquire_browser(operation_id).await?;
+            let work: Result<WorkerDeleteBatchOutcome, IcloudError> = async {
+                if self.stopping.load(Ordering::SeqCst) {
+                    return Err(IcloudError::new("cancelled", "批量删除已停止"));
+                }
+                if is_cancel_requested() {
+                    return Ok(finalize_pre_loop_cancel());
+                }
+                let mut list = browser.sync().await?;
+                self.accept_list(&list)?;
+
+                if self.stopping.load(Ordering::SeqCst) {
+                    return Err(IcloudError::new("cancelled", "批量删除已停止"));
+                }
+                if is_cancel_requested() {
+                    return Ok(finalize_pre_loop_cancel());
                 }
 
                 {
@@ -2036,35 +2518,45 @@ impl IcloudManager {
                 let mut processed = 0usize;
 
                 let push_progress =
-                    |idx: usize,
+                    |local_idx: usize,
                      cnt: usize,
                      skp: usize,
                      current_email: Option<&str>,
                      custom_msg: Option<String>| {
+                        let global_processed = ctx.global_offset + local_idx;
+                        let global_count = ctx.global_count_before + cnt;
+                        let global_skipped = ctx.global_skipped_before + skp;
+                        let remaining_now = build_remaining(local_idx);
                         let is_cancelling = {
                             let mut st = self.state.lock().unwrap();
                             if let Some(ref mut s) = st.active_delete {
-                                s.processed = idx;
-                                s.cancel_requested
+                                s.processed = global_processed;
+                                s.count = global_count;
+                                s.skipped = global_skipped;
+                                s.current_email = current_email.map(str::to_string);
+                                s.remaining_emails = remaining_now.clone();
+                                s.cancel_requested || ctx.cancel_flag.load(Ordering::SeqCst)
                             } else {
-                                false
+                                ctx.cancel_flag.load(Ordering::SeqCst)
                             }
                         };
                         let msg = custom_msg.unwrap_or_else(|| match current_email {
                             Some(em) => format!(
-                                "正在删除 {} / {}：{}（已删 {}，跳过 {}）",
-                                idx + 1,
-                                addresses.len(),
+                                "正在删除 {} / {}（{}）：{}（已删 {}，跳过 {}）",
+                                global_processed + 1,
+                                ctx.global_total,
+                                display_name,
                                 em,
-                                cnt,
-                                skp
+                                global_count,
+                                global_skipped
                             ),
                             None => format!(
-                                "已处理 {} / {}（已删 {}，跳过 {}）",
-                                idx,
-                                addresses.len(),
-                                cnt,
-                                skp
+                                "已处理 {} / {}（{}：已删 {}，跳过 {}）",
+                                global_processed,
+                                ctx.global_total,
+                                display_name,
+                                global_count,
+                                global_skipped
                             ),
                         });
                         emit_progress(IcloudDeleteProgress {
@@ -2075,19 +2567,21 @@ impl IcloudManager {
                                 "deleting"
                             }
                             .into(),
-                            progress: if addresses.is_empty() {
+                            progress: if ctx.global_total == 0 {
                                 0.0
                             } else {
-                                idx as f64 / addresses.len() as f64
+                                global_processed as f64 / ctx.global_total as f64
                             },
                             message: msg,
                             result: json!({
-                                "total": addresses.len(),
-                                "processed": idx,
-                                "count": cnt,
-                                "skipped": skp,
+                                "total": ctx.global_total,
+                                "processed": global_processed,
+                                "count": global_count,
+                                "skipped": global_skipped,
+                                "currentAccountId": account_id,
+                                "currentAccountName": display_name,
                                 "currentEmail": current_email,
-                                "remainingEmails": &addresses[idx..],
+                                "remainingEmails": remaining_now,
                             }),
                             blocks_update: None,
                         });
@@ -2098,14 +2592,18 @@ impl IcloudManager {
                     0,
                     0,
                     None,
-                    Some(format!("开始删除 {} 个邮箱", addresses.len())),
+                    Some(format!(
+                        "开始在账号「{}」中删除 {} 个邮箱",
+                        display_name,
+                        addresses.len()
+                    )),
                 );
 
                 for (index, email) in addresses.iter().enumerate() {
                     if self.stopping.load(Ordering::SeqCst) {
                         return Err(IcloudError::new("cancelled", "批量删除已停止"));
                     }
-                    if cancel_requested() {
+                    if is_cancel_requested() {
                         break;
                     }
                     let remote_row = list
@@ -2178,20 +2676,26 @@ impl IcloudManager {
                             if mgr_for_del.stopping.load(Ordering::SeqCst) {
                                 return Err(IcloudError::new("cancelled", "批量删除已停止"));
                             }
-                            let prev_pending = {
+                            let intent_now = mgr_for_del.now();
+                            {
                                 let mut st = mgr_for_del.state.lock().unwrap();
                                 let prev = st.data.pending_delete.clone();
                                 st.data.pending_delete = Some(PendingDeleteIntent {
                                     id: row_id,
                                     email: row_email,
                                 });
-                                prev
-                            };
-                            if let Err(err) = mgr_for_del.try_persist_and_emit() {
-                                let mut st = mgr_for_del.state.lock().unwrap();
-                                st.data.pending_delete = prev_pending;
-                                return Err(err);
+                                if let Err(err) = save_account_stored_data(
+                                    &mgr_for_del.repo,
+                                    &mgr_for_del.account_id,
+                                    &st.data,
+                                    intent_now,
+                                ) {
+                                    st.data.pending_delete = prev;
+                                    return Err(err);
+                                }
                             }
+                            mgr_for_del.emit_changed();
+                            mgr_for_del.schedule_notify.notify_one();
                             Ok(())
                         });
 
@@ -2269,7 +2773,7 @@ impl IcloudManager {
                     st.data.failures = 0;
                 }
 
-                if cancel_requested() && processed < addresses.len() {
+                if is_cancel_requested() && processed < addresses.len() {
                     let remaining_emails = addresses[processed..].to_vec();
                     let cancel_msg = format!(
                         "已停止批量删除：已删除 {} 个，跳过 {} 个，剩余 {} 个未处理",
@@ -2287,25 +2791,45 @@ impl IcloudManager {
                             &cancel_msg,
                         );
                     }
-                    self.persist_and_emit();
-                    let payload = json!({
-                        "ok": false,
-                        "cancelled": true,
-                        "count": count,
-                        "skipped": skipped,
-                        "total": addresses.len(),
-                        "processed": processed,
-                        "remainingEmails": remaining_emails,
+                    if !self.stopping.load(Ordering::SeqCst) {
+                        self.persist_and_emit();
+                    } else {
+                        self.save_only();
+                    }
+                    if ctx.emit_terminal_progress {
+                        let full_remaining = build_remaining(processed);
+                        let global_processed = ctx.global_offset + processed;
+                        let payload = json!({
+                            "ok": false,
+                            "cancelled": true,
+                            "count": ctx.global_count_before + count,
+                            "skipped": ctx.global_skipped_before + skipped,
+                            "total": ctx.global_total,
+                            "processed": global_processed,
+                            "currentAccountId": account_id,
+                            "currentAccountName": display_name,
+                            "remainingEmails": full_remaining,
+                        });
+                        emit_progress(IcloudDeleteProgress {
+                            state: Some("cancelled".into()),
+                            stage: "cancelled".into(),
+                            progress: if ctx.global_total > 0 {
+                                global_processed as f64 / ctx.global_total as f64
+                            } else {
+                                0.0
+                            },
+                            message: cancel_msg,
+                            result: payload,
+                            blocks_update: Some(false),
+                        });
+                    }
+                    return Ok(WorkerDeleteBatchOutcome {
+                        count,
+                        skipped,
+                        processed,
+                        cancelled: true,
+                        remaining_emails,
                     });
-                    emit_progress(IcloudDeleteProgress {
-                        state: Some("cancelled".into()),
-                        stage: "cancelled".into(),
-                        progress: processed as f64 / addresses.len() as f64,
-                        message: cancel_msg,
-                        result: payload.clone(),
-                        blocks_update: Some(false),
-                    });
-                    return Ok(payload);
                 }
 
                 let done_msg =
@@ -2314,23 +2838,37 @@ impl IcloudManager {
                     let mut st = self.state.lock().unwrap();
                     record_history(&mut st.data, self.now(), "delete", "ok", &done_msg);
                 }
-                self.persist_and_emit();
-                emit_progress(IcloudDeleteProgress {
-                    state: None,
-                    stage: "complete".into(),
-                    progress: 1.0,
-                    message: done_msg,
-                    result: json!({
-                        "ok": true,
-                        "count": count,
-                        "skipped": skipped,
-                        "total": addresses.len(),
-                        "processed": addresses.len(),
-                        "remainingEmails": [],
-                    }),
-                    blocks_update: None,
-                });
-                Ok(json!({ "ok": true, "count": count, "skipped": skipped }))
+                if !self.stopping.load(Ordering::SeqCst) {
+                    self.persist_and_emit();
+                } else {
+                    self.save_only();
+                }
+                if ctx.emit_terminal_progress {
+                    emit_progress(IcloudDeleteProgress {
+                        state: None,
+                        stage: "complete".into(),
+                        progress: 1.0,
+                        message: done_msg,
+                        result: json!({
+                            "ok": true,
+                            "count": ctx.global_count_before + count,
+                            "skipped": ctx.global_skipped_before + skipped,
+                            "total": ctx.global_total,
+                            "processed": ctx.global_total,
+                            "currentAccountId": account_id,
+                            "currentAccountName": display_name,
+                            "remainingEmails": [],
+                        }),
+                        blocks_update: None,
+                    });
+                }
+                Ok(WorkerDeleteBatchOutcome {
+                    count,
+                    skipped,
+                    processed,
+                    cancelled: false,
+                    remaining_emails: Vec::new(),
+                })
             }
             .await;
 
@@ -2355,7 +2893,18 @@ impl IcloudManager {
             st.active_delete = None;
         }
         drop(_guard);
-        self.finish_exclusive("delete", res)
+
+        if let Err(ref err) = res {
+            if !self.stopping.load(Ordering::SeqCst) {
+                self.record_failure("delete", err);
+            }
+        }
+        if !self.stopping.load(Ordering::SeqCst) {
+            self.persist_and_emit();
+        } else {
+            self.save_only();
+        }
+        res.map_err(CoreError::from)
     }
 
     fn finish_exclusive(
@@ -2377,16 +2926,12 @@ impl IcloudManager {
     }
 
     pub async fn shutdown(&self) {
-        self.stopping.store(true, Ordering::SeqCst);
-        self.cancel.cancel();
-        self.schedule_notify.notify_waiters();
-        if let Ok(mut slot) = self.scheduler_abort.lock() {
-            if let Some(handle) = slot.take() {
-                handle.abort();
-            }
-        }
+        self.stop_permanently();
         if let Some(m) = self.manual.lock().await.take() {
+            self.manual_open.store(false, Ordering::SeqCst);
             let _ = m.close().await;
+        } else {
+            self.manual_open.store(false, Ordering::SeqCst);
         }
         if let Some(w) = self.worker.lock().await.take() {
             let _ = w.close().await;
@@ -2399,6 +2944,1175 @@ impl IcloudManager {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     }
+}
+
+// =============================================================================
+// 多账号总控 IcloudMultiManager
+// =============================================================================
+
+pub struct IcloudMultiManagerOptions {
+    pub repo: Arc<Mutex<KeeperRepository>>,
+    pub browser_runs: Arc<BrowserRunRegistry>,
+    pub launcher: Arc<BrowserLauncher>,
+    pub events_tx: broadcast::Sender<CoreEvent>,
+    pub data_dir: PathBuf,
+    pub endpoints: IcloudEndpointConfig,
+    pub clock: Option<ClockFn>,
+    pub browser_factory: Option<AccountBrowserFactoryFn>,
+    pub max_background_concurrency: Option<usize>,
+}
+
+struct MultiDeleteSession {
+    cancel_flag: Arc<AtomicBool>,
+    cancel_requested: bool,
+    total: usize,
+    processed: usize,
+    count: usize,
+    skipped: usize,
+    current_account_id: Option<String>,
+    current_account_name: Option<String>,
+    current_email: Option<String>,
+    remaining_emails: Vec<String>,
+    current_worker: Option<Arc<IcloudAccountWorker>>,
+    on_progress: Option<DeleteProgressFn>,
+}
+
+enum DeleteGate {
+    Idle,
+    Deleting(MultiDeleteSession),
+    RemovingAccount(usize),
+}
+
+struct MultiDeleteGuard {
+    gate: Arc<Mutex<DeleteGate>>,
+}
+
+impl Drop for MultiDeleteGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.gate.lock() {
+            if matches!(*guard, DeleteGate::Deleting(_)) {
+                *guard = DeleteGate::Idle;
+            }
+        }
+    }
+}
+
+struct AccountRemovalGateGuard {
+    gate: Arc<Mutex<DeleteGate>>,
+}
+
+impl Drop for AccountRemovalGateGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.gate.lock() {
+            if let DeleteGate::RemovingAccount(ref mut count) = *guard {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    *guard = DeleteGate::Idle;
+                }
+            }
+        }
+    }
+}
+
+/// 多 iCloud 隐私邮箱总控管理器：账号增删改、独立 Worker 路由、后台并发限流、跨账号本地更新与智能批量删除。
+pub struct IcloudMultiManager {
+    repo: Arc<Mutex<KeeperRepository>>,
+    browser_runs: Arc<BrowserRunRegistry>,
+    launcher: Arc<BrowserLauncher>,
+    events_tx: broadcast::Sender<CoreEvent>,
+    data_dir: PathBuf,
+    endpoints: IcloudEndpointConfig,
+    clock: ClockFn,
+    browser_factory: AccountBrowserFactoryFn,
+    background_semaphore: Arc<Semaphore>,
+    workers: Arc<Mutex<BTreeMap<String, Arc<IcloudAccountWorker>>>>,
+    on_changed: ChangedCallbackFn,
+    scheduler_started: Arc<AtomicBool>,
+    draining: Arc<AtomicBool>,
+    delete_gate: Arc<Mutex<DeleteGate>>,
+}
+
+impl IcloudMultiManager {
+    pub fn new(options: IcloudMultiManagerOptions) -> Arc<Self> {
+        let clock: ClockFn = options.clock.unwrap_or_else(|| Arc::new(now_ms));
+        let max_concurrency = options
+            .max_background_concurrency
+            .unwrap_or(DEFAULT_BACKGROUND_CONCURRENCY)
+            .max(1);
+        let background_semaphore = Arc::new(Semaphore::new(max_concurrency));
+
+        let launcher_for_factory = Arc::clone(&options.launcher);
+        let data_dir_for_factory = options.data_dir.clone();
+        let endpoints_for_factory = options.endpoints.clone();
+        let browser_factory: AccountBrowserFactoryFn = options.browser_factory.unwrap_or_else(|| {
+            Arc::new(move |account_id, profile_rel, hooks| {
+                Arc::new(CdpIcloudBrowser::new_for_account(
+                    Arc::clone(&launcher_for_factory),
+                    data_dir_for_factory.clone(),
+                    account_id.to_string(),
+                    profile_rel.to_string(),
+                    endpoints_for_factory.clone(),
+                    hooks,
+                ))
+            })
+        });
+
+        let now = (clock)();
+        let rows = match options.repo.lock() {
+            Ok(repo) => {
+                let _ = repo.migrate_legacy_icloud_state_if_needed(now);
+                repo.list_icloud_accounts().unwrap_or_default()
+            }
+            Err(_) => Vec::new(),
+        };
+
+        let workers: Arc<Mutex<BTreeMap<String, Arc<IcloudAccountWorker>>>> =
+            Arc::new(Mutex::new(BTreeMap::new()));
+        let workers_weak = Arc::downgrade(&workers);
+        let events_tx_cb = options.events_tx.clone();
+        let on_changed: ChangedCallbackFn = Arc::new(move || {
+            if let Some(workers_arc) = workers_weak.upgrade() {
+                let overview = build_overview(&workers_arc);
+                if let Ok(payload) = serde_json::to_value(&overview) {
+                    let _ = events_tx_cb.send(CoreEvent::new("icloud.changed", payload));
+                }
+            }
+        });
+
+        let mgr = Arc::new(Self {
+            repo: options.repo,
+            browser_runs: options.browser_runs,
+            launcher: options.launcher,
+            events_tx: options.events_tx,
+            data_dir: options.data_dir,
+            endpoints: options.endpoints,
+            clock,
+            browser_factory,
+            background_semaphore,
+            workers,
+            on_changed,
+            scheduler_started: Arc::new(AtomicBool::new(false)),
+            draining: Arc::new(AtomicBool::new(false)),
+            delete_gate: Arc::new(Mutex::new(DeleteGate::Idle)),
+        });
+
+        {
+            let mut map = mgr.workers.lock().unwrap();
+            for row in rows {
+                let worker = mgr.spawn_worker_from_row(row);
+                map.insert(worker.account_id().to_string(), worker);
+            }
+        }
+
+        mgr
+    }
+
+    fn spawn_worker_from_row(&self, row: IcloudAccountRow) -> Arc<IcloudAccountWorker> {
+        let initial_data =
+            serde_json::from_str::<IcloudStoredData>(&row.data_json).unwrap_or_default();
+        let account_id = row.id.clone();
+        let profile_rel = row.profile_rel.clone();
+        let factory_outer = Arc::clone(&self.browser_factory);
+        let worker_factory: BrowserFactoryFn = Arc::new(move |hooks| {
+            (factory_outer)(&account_id, &profile_rel, hooks)
+        });
+
+        IcloudAccountWorker::new(IcloudAccountWorkerOptions {
+            account_id: row.id,
+            display_name: row.display_name,
+            sort_order: row.sort_order,
+            profile_rel: row.profile_rel,
+            created_at: row.created_at,
+            initial_data: Some(initial_data),
+            repo: Arc::clone(&self.repo),
+            browser_runs: Arc::clone(&self.browser_runs),
+            launcher: Arc::clone(&self.launcher),
+            events_tx: self.events_tx.clone(),
+            data_dir: self.data_dir.clone(),
+            endpoints: self.endpoints.clone(),
+            background_semaphore: Some(Arc::clone(&self.background_semaphore)),
+            on_changed: Some(Arc::clone(&self.on_changed)),
+            clock: Some(Arc::clone(&self.clock)),
+            browser_factory: Some(worker_factory),
+        })
+    }
+
+    fn ensure_not_draining(&self) -> Result<(), CoreError> {
+        if self.draining.load(Ordering::SeqCst) {
+            return Err(CoreError::new(
+                codes::AGENT_DRAINING,
+                "核心正在排空准备更新或退出，暂时拒绝写入",
+                false,
+            ));
+        }
+        Ok(())
+    }
+
+    fn emit_changed(&self) {
+        (self.on_changed)();
+    }
+
+    fn sorted_workers(&self) -> Vec<Arc<IcloudAccountWorker>> {
+        sorted_workers_snapshot(&self.workers)
+    }
+
+    pub fn now(&self) -> i64 {
+        (self.clock)()
+    }
+
+    pub fn overview(&self) -> IcloudOverviewDto {
+        build_overview(&self.workers)
+    }
+
+    pub fn account_state(&self, account_id: &str) -> Result<IcloudAccountStateDto, CoreError> {
+        Ok(self.get_worker(account_id)?.state())
+    }
+
+    pub fn get_worker(&self, account_id: &str) -> Result<Arc<IcloudAccountWorker>, CoreError> {
+        let id = account_id.trim();
+        if id.is_empty() {
+            return Err(CoreError::validation("accountId 不能为空"));
+        }
+        self.workers
+            .lock()
+            .unwrap()
+            .get(id)
+            .cloned()
+            .ok_or_else(|| CoreError::not_found(format!("iCloud 账号不存在：{id}")))
+    }
+
+    pub fn is_delete_active(&self) -> bool {
+        matches!(*self.delete_gate.lock().unwrap(), DeleteGate::Deleting(_))
+    }
+
+    pub fn is_any_active(&self) -> bool {
+        self.is_delete_active() || self.sorted_workers().iter().any(|w| w.is_active())
+    }
+
+    pub fn start_scheduler(&self) {
+        self.scheduler_started.store(true, Ordering::SeqCst);
+        if self.draining.load(Ordering::SeqCst) {
+            return;
+        }
+        for worker in self.sorted_workers() {
+            worker.start_scheduler();
+        }
+    }
+
+    pub fn set_draining(&self, draining: bool) {
+        self.draining.store(draining, Ordering::SeqCst);
+        let restart = !draining && self.scheduler_started.load(Ordering::SeqCst);
+        for worker in self.sorted_workers() {
+            worker.set_draining_with_restart(draining, restart);
+        }
+    }
+
+    /// 供同步停机兜底使用：立即标记排空并取消所有账号的调度器与在途任务信号。
+    pub fn cancel_all_sync(&self) {
+        self.draining.store(true, Ordering::SeqCst);
+        if let Ok(guard) = self.delete_gate.lock() {
+            if let DeleteGate::Deleting(ref sess) = *guard {
+                sess.cancel_flag.store(true, Ordering::SeqCst);
+            }
+        }
+        for worker in self.sorted_workers() {
+            worker.stop_permanently();
+        }
+    }
+
+    pub async fn shutdown(&self) {
+        self.draining.store(true, Ordering::SeqCst);
+        if let Ok(guard) = self.delete_gate.lock() {
+            if let DeleteGate::Deleting(ref sess) = *guard {
+                sess.cancel_flag.store(true, Ordering::SeqCst);
+            }
+        }
+        let workers = self.sorted_workers();
+        join_all(workers.iter().map(|w| w.shutdown())).await;
+        for _ in 0..50 {
+            if !self.is_delete_active() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 账号管理：增 / 重命名 / 移除
+    // -------------------------------------------------------------------------
+
+    pub fn add_account(&self, display_name: &str) -> Result<IcloudAccountStateDto, CoreError> {
+        self.ensure_not_draining()?;
+        let display_name = validate_icloud_display_name(display_name)?;
+        let now = self.now();
+
+        let mut data = IcloudStoredData::default();
+        let cfg = data.parsed_config();
+        data.set_config(&cfg);
+        let data_json = serde_json::to_string(&data)
+            .map_err(|e| CoreError::internal(format!("序列化新 iCloud 账号状态失败：{e}")))?;
+
+        // 在仓库锁内串行分配严格递增的 sort_order 与唯一 account_id，避免并发添加冲突
+        let row = {
+            let repo = self
+                .repo
+                .lock()
+                .map_err(|_| CoreError::internal("存储锁已损坏，无法添加 iCloud 账号"))?;
+            let existing = repo.list_icloud_accounts()?;
+            let next_sort = existing
+                .iter()
+                .map(|r| r.sort_order)
+                .max()
+                .map_or(0, |m| m.saturating_add(1));
+            let existing_ids: HashSet<&str> = existing.iter().map(|r| r.id.as_str()).collect();
+            let mut candidate = String::new();
+            for _ in 0..16 {
+                let short = uuid::Uuid::new_v4().simple().to_string();
+                let id = format!("{ICLOUD_RESOURCE_PREFIX}{}", &short[..12]);
+                if !existing_ids.contains(id.as_str()) {
+                    candidate = id;
+                    break;
+                }
+            }
+            if candidate.is_empty() {
+                return Err(CoreError::internal("无法生成唯一的 iCloud 账号 ID"));
+            }
+            let profile_rel = format!("{ICLOUD_PROFILE_ROOT}/{candidate}");
+            let row = IcloudAccountRow {
+                id: candidate,
+                display_name,
+                sort_order: next_sort,
+                profile_rel,
+                data_json,
+                created_at: now,
+                updated_at: now,
+            };
+            repo.upsert_icloud_account(&row)?;
+            row
+        };
+        let account_id = row.id.clone();
+
+        let worker = self.spawn_worker_from_row(row);
+        {
+            let mut map = self.workers.lock().unwrap();
+            map.insert(account_id, Arc::clone(&worker));
+        }
+        if self.draining.load(Ordering::SeqCst) {
+            worker.set_draining_with_restart(true, false);
+        } else if self.scheduler_started.load(Ordering::SeqCst) {
+            worker.start_scheduler();
+        }
+
+        let state = worker.state();
+        self.emit_changed();
+        Ok(state)
+    }
+
+    pub fn rename_account(
+        &self,
+        account_id: &str,
+        display_name: &str,
+    ) -> Result<IcloudOverviewDto, CoreError> {
+        self.ensure_not_draining()?;
+        let display_name = validate_icloud_display_name(display_name)?;
+        let worker = self.get_worker(account_id)?;
+
+        if !worker.rename_and_persist(display_name)? {
+            return Err(CoreError::not_found(format!(
+                "iCloud 账号不存在：{}",
+                worker.account_id()
+            )));
+        }
+
+        self.emit_changed();
+        Ok(self.overview())
+    }
+
+    pub fn remove_account(
+        &self,
+        account_id: &str,
+        purge_profile: bool,
+    ) -> Result<IcloudOverviewDto, CoreError> {
+        self.ensure_not_draining()?;
+        {
+            let mut gate = self.delete_gate.lock().unwrap();
+            match *gate {
+                DeleteGate::Deleting(_) => {
+                    return Err(CoreError::new(
+                        codes::RESOURCE_BUSY,
+                        "正在执行 iCloud 批量删除，请等待完成或先停止后再移除账号",
+                        true,
+                    ));
+                }
+                DeleteGate::Idle => *gate = DeleteGate::RemovingAccount(1),
+                DeleteGate::RemovingAccount(ref mut n) => *n = n.saturating_add(1),
+            }
+        }
+        let _gate_guard = AccountRemovalGateGuard {
+            gate: Arc::clone(&self.delete_gate),
+        };
+
+        let worker = self.get_worker(account_id)?;
+        let purge_dir = if purge_profile {
+            Some(resolve_icloud_profile_dir(&self.data_dir, worker.profile_rel())?)
+        } else {
+            None
+        };
+        let _removal_guard = worker.try_lock_for_removal()?;
+
+        let deleted = {
+            let repo = self
+                .repo
+                .lock()
+                .map_err(|_| CoreError::internal("存储锁已损坏，无法移除 iCloud 账号"))?;
+            repo.delete_icloud_account(worker.account_id())?
+        };
+        if !deleted {
+            return Err(CoreError::not_found(format!(
+                "iCloud 账号不存在：{}",
+                worker.account_id()
+            )));
+        }
+
+        worker.stop_permanently();
+        {
+            let mut map = self.workers.lock().unwrap();
+            map.remove(worker.account_id());
+        }
+        drop(_removal_guard);
+        self.emit_changed();
+
+        if let Some(profile_dir) = purge_dir {
+            match std::fs::symlink_metadata(&profile_dir) {
+                Ok(meta) => {
+                    let remove_res = if is_reparse_or_symlink(&meta) {
+                        // 防御符号链接或 Windows 联接点逃逸：仅移除链接本身，绝不递归清理目标目录
+                        if meta.is_dir() {
+                            std::fs::remove_dir(&profile_dir)
+                                .or_else(|_| std::fs::remove_file(&profile_dir))
+                        } else {
+                            std::fs::remove_file(&profile_dir)
+                                .or_else(|_| std::fs::remove_dir(&profile_dir))
+                        }
+                    } else if meta.is_dir() {
+                        std::fs::remove_dir_all(&profile_dir)
+                    } else {
+                        std::fs::remove_file(&profile_dir)
+                    };
+                    if let Err(err) = remove_res {
+                        if err.kind() != std::io::ErrorKind::NotFound {
+                            return Err(CoreError::internal(format!(
+                                "已移除账号记录，但清理磁盘 Profile 目录失败：{err}"
+                            )));
+                        }
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => {
+                    return Err(CoreError::internal(format!(
+                        "已移除账号记录，但读取磁盘 Profile 目录元数据失败：{err}"
+                    )));
+                }
+            }
+        }
+
+        Ok(self.overview())
+    }
+
+    // -------------------------------------------------------------------------
+    // 单账号路由操作
+    // -------------------------------------------------------------------------
+
+    pub async fn open(
+        &self,
+        account_id: &str,
+        operation_id: Option<String>,
+    ) -> Result<Value, CoreError> {
+        self.ensure_not_draining()?;
+        let worker = self.get_worker(account_id)?;
+        worker.open(operation_id).await
+    }
+
+    pub async fn close(&self, account_id: &str) -> Result<Value, CoreError> {
+        let worker = self.get_worker(account_id)?;
+        worker.close().await
+    }
+
+    pub async fn sync(
+        &self,
+        account_id: &str,
+        operation_id: Option<String>,
+    ) -> Result<Value, CoreError> {
+        self.ensure_not_draining()?;
+        let worker = self.get_worker(account_id)?;
+        worker.sync(operation_id).await
+    }
+
+    pub async fn create(
+        &self,
+        account_id: &str,
+        operation_id: Option<String>,
+    ) -> Result<Value, CoreError> {
+        self.ensure_not_draining()?;
+        let worker = self.get_worker(account_id)?;
+        worker.create(operation_id).await
+    }
+
+    pub async fn run_now(
+        &self,
+        account_id: &str,
+        operation_id: Option<String>,
+    ) -> Result<Value, CoreError> {
+        self.ensure_not_draining()?;
+        let worker = self.get_worker(account_id)?;
+        worker.run_now(operation_id).await
+    }
+
+    pub async fn tick_account(&self, account_id: &str) -> Result<(), CoreError> {
+        let worker = self.get_worker(account_id)?;
+        worker.tick().await;
+        Ok(())
+    }
+
+    pub fn save_config(
+        &self,
+        account_id: &str,
+        raw_input: &Value,
+    ) -> Result<IcloudOverviewDto, CoreError> {
+        self.ensure_not_draining()?;
+        let worker = self.get_worker(account_id)?;
+        worker.save_config(raw_input)?;
+        Ok(self.overview())
+    }
+
+    pub fn stop(&self, account_id: &str) -> Result<IcloudOverviewDto, CoreError> {
+        let worker = self.get_worker(account_id)?;
+        worker.stop()?;
+        Ok(self.overview())
+    }
+
+    pub fn acknowledge(&self, account_id: &str) -> Result<IcloudOverviewDto, CoreError> {
+        self.ensure_not_draining()?;
+        let worker = self.get_worker(account_id)?;
+        worker.acknowledge()?;
+        Ok(self.overview())
+    }
+
+    // -------------------------------------------------------------------------
+    // 跨账号本地属性批量更新
+    // -------------------------------------------------------------------------
+
+    pub fn update_local(
+        &self,
+        input: &IcloudLocalUpdateInput,
+    ) -> Result<IcloudOverviewDto, CoreError> {
+        self.ensure_not_draining()?;
+        if input.items.is_empty() || input.items.len() > 10_000 {
+            return Err(CoreError::validation("无效的邮箱属性更新"));
+        }
+        validate_local_update_patch(input.usage.as_deref(), input.local_note.as_deref())?;
+
+        let mut grouped: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut seen_pairs: HashSet<(&str, &str)> = HashSet::with_capacity(input.items.len());
+        for item in &input.items {
+            let aid = item.account_id.trim();
+            let eid = item.id.trim();
+            if aid.is_empty() || eid.is_empty() || !seen_pairs.insert((aid, eid)) {
+                return Err(CoreError::validation("无效的邮箱属性更新"));
+            }
+            grouped
+                .entry(aid.to_string())
+                .or_default()
+                .push(eid.to_string());
+        }
+
+        // 第一阶段：跨账号整批前置校验（账号与所有邮箱 ID 全部有效才开始落盘）
+        let mut resolved_targets: Vec<(Arc<IcloudAccountWorker>, Vec<String>)> =
+            Vec::with_capacity(grouped.len());
+        for (aid, ids) in grouped {
+            let worker = self.get_worker(&aid)?;
+            worker.verify_local_ids_exist(&ids)?;
+            resolved_targets.push((worker, ids));
+        }
+
+        // 第二阶段：逐账号落盘；若中途持久化失败则仅回滚已触达邮箱的 usage/local_note，绝不覆写并发写入的 durable intent
+        let mut committed: Vec<(Arc<IcloudAccountWorker>, Vec<LocalEmailRollback>)> =
+            Vec::with_capacity(resolved_targets.len());
+        for (worker, ids) in resolved_targets {
+            match worker.apply_local_ids_without_emit(
+                &ids,
+                input.usage.as_deref(),
+                input.local_note.as_deref(),
+            ) {
+                Ok(rollbacks) => committed.push((worker, rollbacks)),
+                Err(err) => {
+                    for (prev_worker, prev_fields) in committed.into_iter().rev() {
+                        prev_worker.rollback_local_ids(&prev_fields);
+                    }
+                    return Err(err);
+                }
+            }
+        }
+
+        self.emit_changed();
+        Ok(self.overview())
+    }
+
+    // -------------------------------------------------------------------------
+    // 跨账号批量删除预分组（planDelete）、智能执行（delete）与取消（cancelDelete）
+    // -------------------------------------------------------------------------
+
+    pub fn plan_delete(&self, emails: &[String]) -> Result<IcloudPlanDeletePreviewDto, CoreError> {
+        let addresses = validate_delete_emails(emails)?;
+        Ok(self.plan_delete_from_addresses(&addresses))
+    }
+
+    fn plan_delete_from_addresses(&self, addresses: &[String]) -> IcloudPlanDeletePreviewDto {
+        let workers = self.sorted_workers();
+        let mut live_owner: HashMap<String, usize> = HashMap::new();
+        let mut missing_owner: HashMap<String, usize> = HashMap::new();
+
+        for (idx, worker) in workers.iter().enumerate() {
+            let guard = worker.state.lock().unwrap();
+            for row in &guard.data.emails {
+                let low = row.email.trim().to_ascii_lowercase();
+                if low.is_empty() {
+                    continue;
+                }
+                if row.remote_state != "missing" {
+                    live_owner.entry(low).or_insert(idx);
+                } else {
+                    missing_owner.entry(low).or_insert(idx);
+                }
+            }
+        }
+
+        let mut per_worker: Vec<Vec<String>> = vec![Vec::new(); workers.len()];
+        let mut unmatched = Vec::new();
+        for email in addresses {
+            if let Some(&idx) = live_owner.get(email).or_else(|| missing_owner.get(email)) {
+                per_worker[idx].push(email.clone());
+            } else {
+                unmatched.push(email.clone());
+            }
+        }
+
+        let mut groups = Vec::new();
+        for (worker, bucket) in workers.into_iter().zip(per_worker) {
+            if !bucket.is_empty() {
+                groups.push(IcloudPlanDeleteGroupDto {
+                    account_id: worker.account_id().to_string(),
+                    display_name: worker.display_name(),
+                    emails: bucket,
+                });
+            }
+        }
+
+        IcloudPlanDeletePreviewDto {
+            total: addresses.len() as u32,
+            groups,
+            unmatched,
+        }
+    }
+
+    pub fn cancel_delete(&self) -> Result<IcloudOverviewDto, CoreError> {
+        let mut progress_cb: Option<(DeleteProgressFn, IcloudDeleteProgress)> = None;
+        let mut current_worker: Option<(Arc<IcloudAccountWorker>, String)> = None;
+        let mut changed = false;
+
+        {
+            let mut gate = self.delete_gate.lock().unwrap();
+            if let DeleteGate::Deleting(ref mut sess) = *gate {
+                if !sess.cancel_requested {
+                    sess.cancel_requested = true;
+                    sess.cancel_flag.store(true, Ordering::SeqCst);
+                    changed = true;
+                    let msg = format!(
+                        "正在停止批量删除（已处理 {} / {}），等待当前邮箱完成…",
+                        sess.processed, sess.total
+                    );
+                    if let Some(ref w) = sess.current_worker {
+                        current_worker = Some((Arc::clone(w), msg.clone()));
+                    }
+                    if let Some(ref cb) = sess.on_progress {
+                        progress_cb = Some((
+                            Arc::clone(cb),
+                            IcloudDeleteProgress {
+                                state: None,
+                                stage: "cancelling".into(),
+                                progress: if sess.total > 0 {
+                                    sess.processed as f64 / sess.total as f64
+                                } else {
+                                    0.0
+                                },
+                                message: msg,
+                                result: json!({
+                                    "total": sess.total,
+                                    "processed": sess.processed,
+                                    "count": sess.count,
+                                    "skipped": sess.skipped,
+                                    "currentAccountId": sess.current_account_id,
+                                    "currentAccountName": sess.current_account_name,
+                                    "currentEmail": sess.current_email,
+                                    "remainingEmails": sess.remaining_emails,
+                                }),
+                                blocks_update: None,
+                            },
+                        ));
+                    }
+                }
+            }
+        }
+
+        if let Some((worker, msg)) = current_worker {
+            let mut st = worker.state.lock().unwrap();
+            if let Some(ref mut del) = st.active_delete {
+                del.cancel_requested = true;
+                del.cancel_flag.store(true, Ordering::SeqCst);
+                st.data.last_message = msg;
+            }
+        }
+        if let Some((cb, patch)) = progress_cb {
+            cb(patch);
+        }
+        if changed {
+            self.emit_changed();
+        }
+        Ok(self.overview())
+    }
+
+    pub async fn delete(
+        &self,
+        emails: &[String],
+        sync_unmatched: Option<bool>,
+        operation_id: Option<String>,
+        on_progress: Option<DeleteProgressFn>,
+    ) -> Result<Value, CoreError> {
+        self.ensure_not_draining()?;
+        // 整批前置校验，非法输入绝不启动任何浏览器
+        let addresses = validate_delete_emails(emails)?;
+        let total = addresses.len();
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+
+        {
+            let mut gate = self.delete_gate.lock().unwrap();
+            match *gate {
+                DeleteGate::Deleting(_) => {
+                    return Err(CoreError::new(
+                        codes::RESOURCE_BUSY,
+                        "已有 iCloud 批量删除任务正在执行，请等待完成或先停止",
+                        true,
+                    ));
+                }
+                DeleteGate::RemovingAccount(_) => {
+                    return Err(CoreError::new(
+                        codes::RESOURCE_BUSY,
+                        "正在移除 iCloud 账号，请稍后再发起批量删除",
+                        true,
+                    ));
+                }
+                DeleteGate::Idle => {
+                    *gate = DeleteGate::Deleting(MultiDeleteSession {
+                        cancel_flag: Arc::clone(&cancel_flag),
+                        cancel_requested: false,
+                        total,
+                        processed: 0,
+                        count: 0,
+                        skipped: 0,
+                        current_account_id: None,
+                        current_account_name: None,
+                        current_email: None,
+                        remaining_emails: addresses.clone(),
+                        current_worker: None,
+                        on_progress: on_progress.clone(),
+                    });
+                }
+            }
+        }
+        let _delete_guard = MultiDeleteGuard {
+            gate: Arc::clone(&self.delete_gate),
+        };
+
+        // 统一进度回调包装：每次进度推进同步更新 MultiDeleteSession 实时快照，确保 cancel_delete 上报准确进度与 remainingEmails
+        let gate_for_prog = Arc::clone(&self.delete_gate);
+        let user_on_progress = on_progress.clone();
+        let tracked_progress: DeleteProgressFn = Arc::new(move |patch: IcloudDeleteProgress| {
+            {
+                if let Ok(mut gate) = gate_for_prog.lock() {
+                    if let DeleteGate::Deleting(ref mut sess) = *gate {
+                        if let Some(p) = patch.result.get("processed").and_then(Value::as_u64) {
+                            sess.processed = p as usize;
+                        }
+                        if let Some(c) = patch.result.get("count").and_then(Value::as_u64) {
+                            sess.count = c as usize;
+                        }
+                        if let Some(s) = patch.result.get("skipped").and_then(Value::as_u64) {
+                            sess.skipped = s as usize;
+                        }
+                        if let Some(aid) = patch.result.get("currentAccountId") {
+                            sess.current_account_id = aid.as_str().map(str::to_string);
+                        }
+                        if let Some(aname) = patch.result.get("currentAccountName") {
+                            sess.current_account_name = aname.as_str().map(str::to_string);
+                        }
+                        if let Some(em) = patch.result.get("currentEmail") {
+                            sess.current_email = em.as_str().map(str::to_string);
+                        }
+                        if let Some(rem) =
+                            patch.result.get("remainingEmails").and_then(Value::as_array)
+                        {
+                            sess.remaining_emails = rem
+                                .iter()
+                                .filter_map(|v| v.as_str().map(str::to_string))
+                                .collect();
+                        }
+                    }
+                }
+            }
+            if let Some(ref cb) = user_on_progress {
+                cb(patch);
+            }
+        });
+        let emit_progress = |patch: IcloudDeleteProgress| {
+            (tracked_progress)(patch);
+        };
+
+        let mut plan = self.plan_delete_from_addresses(&addresses);
+
+        // 1. 未命中缓存的邮箱在允许时先同步所有已绑定且空闲的账号再二次匹配
+        if !plan.unmatched.is_empty() && sync_unmatched != Some(false) {
+            let sync_targets: Vec<Arc<IcloudAccountWorker>> = self
+                .sorted_workers()
+                .into_iter()
+                .filter(|w| {
+                    w.is_bound()
+                        && !w.is_busy()
+                        && (!w.is_needs_login_state() || w.is_browser_open())
+                })
+                .collect();
+
+            for (idx, worker) in sync_targets.iter().enumerate() {
+                if self.draining.load(Ordering::SeqCst) {
+                    return Err(CoreError::new(codes::CANCELLED, "批量删除已停止", false));
+                }
+                if cancel_flag.load(Ordering::SeqCst) {
+                    break;
+                }
+                let acc_id = worker.account_id().to_string();
+                let acc_name = worker.display_name();
+                {
+                    let mut gate = self.delete_gate.lock().unwrap();
+                    if let DeleteGate::Deleting(ref mut sess) = *gate {
+                        sess.current_account_id = Some(acc_id.clone());
+                        sess.current_account_name = Some(acc_name.clone());
+                        sess.current_worker = Some(Arc::clone(worker));
+                    }
+                }
+                emit_progress(IcloudDeleteProgress {
+                    state: None,
+                    stage: "syncing".into(),
+                    progress: 0.0,
+                    message: format!(
+                        "正在同步账号「{}」以匹配未命中缓存的 {} 个邮箱（{} / {}）",
+                        acc_name,
+                        plan.unmatched.len(),
+                        idx + 1,
+                        sync_targets.len()
+                    ),
+                    result: json!({
+                        "total": total,
+                        "processed": 0,
+                        "count": 0,
+                        "skipped": 0,
+                        "currentAccountId": acc_id,
+                        "currentAccountName": acc_name,
+                        "currentEmail": Value::Null,
+                        "remainingEmails": &addresses,
+                    }),
+                    blocks_update: None,
+                });
+
+                let _ = worker.sync(operation_id.clone()).await;
+                if self.draining.load(Ordering::SeqCst) {
+                    return Err(CoreError::new(codes::CANCELLED, "批量删除已停止", false));
+                }
+                plan = self.plan_delete_from_addresses(&addresses);
+                if plan.unmatched.is_empty() {
+                    break;
+                }
+            }
+        }
+
+        // 若在未命中同步阶段已收到排空/取消信号，排空优先报错，取消则立即收口并保留全部待删邮箱
+        if self.draining.load(Ordering::SeqCst) {
+            return Err(CoreError::new(codes::CANCELLED, "批量删除已停止", false));
+        }
+        if cancel_flag.load(Ordering::SeqCst) {
+            let cancel_msg = format!(
+                "已停止批量删除：已删除 0 个，跳过 0 个，剩余 {} 个未处理",
+                addresses.len()
+            );
+            let payload = json!({
+                "ok": false,
+                "cancelled": true,
+                "count": 0,
+                "skipped": 0,
+                "total": total,
+                "processed": 0,
+                "remainingEmails": addresses,
+                "unmatched": plan.unmatched,
+                "accounts": [],
+            });
+            emit_progress(IcloudDeleteProgress {
+                state: Some("cancelled".into()),
+                stage: "cancelled".into(),
+                progress: 0.0,
+                message: cancel_msg,
+                result: payload.clone(),
+                blocks_update: Some(false),
+            });
+            return Ok(payload);
+        }
+
+        // 2. 构建统一执行队列（按账号分组依次执行 + 最终未命中项）
+        let mut execution_order = Vec::with_capacity(total);
+        for group in &plan.groups {
+            execution_order.extend(group.emails.iter().cloned());
+        }
+        execution_order.extend(plan.unmatched.iter().cloned());
+
+        let mut total_count = 0usize;
+        let mut total_skipped = 0usize;
+        let mut total_processed = 0usize;
+        let mut account_results: Vec<Value> = Vec::with_capacity(plan.groups.len());
+
+        for (group_idx, group) in plan.groups.iter().enumerate() {
+            if self.draining.load(Ordering::SeqCst) {
+                return Err(CoreError::new(codes::CANCELLED, "批量删除已停止", false));
+            }
+            if cancel_flag.load(Ordering::SeqCst) {
+                break;
+            }
+            let worker = self.get_worker(&group.account_id)?;
+            let remaining_after: Vec<String> = plan.groups[group_idx + 1..]
+                .iter()
+                .flat_map(|g| g.emails.iter().cloned())
+                .chain(plan.unmatched.iter().cloned())
+                .collect();
+
+            {
+                let mut gate = self.delete_gate.lock().unwrap();
+                if let DeleteGate::Deleting(ref mut sess) = *gate {
+                    sess.processed = total_processed;
+                    sess.count = total_count;
+                    sess.skipped = total_skipped;
+                    sess.current_account_id = Some(group.account_id.clone());
+                    sess.current_account_name = Some(group.display_name.clone());
+                    sess.current_email = None;
+                    sess.current_worker = Some(Arc::clone(&worker));
+                }
+            }
+
+            // 切入下一个账号前刷新一次 remainingEmails，确保该账号启动或首检失败时不会丢失此前进度
+            let mut rem_from_here =
+                Vec::with_capacity(group.emails.len() + remaining_after.len());
+            rem_from_here.extend(group.emails.iter().cloned());
+            rem_from_here.extend(remaining_after.iter().cloned());
+            emit_progress(IcloudDeleteProgress {
+                state: None,
+                stage: "syncing".into(),
+                progress: if total > 0 {
+                    total_processed as f64 / total as f64
+                } else {
+                    0.0
+                },
+                message: format!(
+                    "准备处理账号「{}」的 {} 个待删除邮箱",
+                    group.display_name,
+                    group.emails.len()
+                ),
+                result: json!({
+                    "total": total,
+                    "processed": total_processed,
+                    "count": total_count,
+                    "skipped": total_skipped,
+                    "currentAccountId": group.account_id,
+                    "currentAccountName": group.display_name,
+                    "currentEmail": Value::Null,
+                    "remainingEmails": rem_from_here,
+                }),
+                blocks_update: None,
+            });
+
+            let outcome = worker
+                .delete_batch_for_multi(
+                    &group.emails,
+                    operation_id.clone(),
+                    WorkerDeleteBatchContext {
+                        global_total: total,
+                        global_offset: total_processed,
+                        global_count_before: total_count,
+                        global_skipped_before: total_skipped,
+                        remaining_after_this_account: remaining_after,
+                        cancel_flag: Arc::clone(&cancel_flag),
+                        on_progress: Some(Arc::clone(&tracked_progress)),
+                        emit_terminal_progress: false,
+                    },
+                )
+                .await?;
+
+            total_count += outcome.count;
+            total_skipped += outcome.skipped;
+            total_processed += outcome.processed;
+            account_results.push(json!({
+                "accountId": group.account_id,
+                "displayName": group.display_name,
+                "total": group.emails.len(),
+                "processed": outcome.processed,
+                "count": outcome.count,
+                "skipped": outcome.skipped,
+            }));
+
+            {
+                let mut gate = self.delete_gate.lock().unwrap();
+                if let DeleteGate::Deleting(ref mut sess) = *gate {
+                    sess.processed = total_processed;
+                    sess.count = total_count;
+                    sess.skipped = total_skipped;
+                    sess.current_email = None;
+                }
+            }
+
+            if self.draining.load(Ordering::SeqCst) {
+                return Err(CoreError::new(codes::CANCELLED, "批量删除已停止", false));
+            }
+            if outcome.cancelled {
+                break;
+            }
+        }
+
+        // 3. 中途取消收口：保留剩余未处理邮箱
+        if cancel_flag.load(Ordering::SeqCst) && total_processed < total {
+            let remaining_emails = execution_order[total_processed..].to_vec();
+            let cancel_msg = format!(
+                "已停止批量删除：已删除 {} 个，跳过 {} 个，剩余 {} 个未处理",
+                total_count,
+                total_skipped,
+                remaining_emails.len()
+            );
+            let payload = json!({
+                "ok": false,
+                "cancelled": true,
+                "count": total_count,
+                "skipped": total_skipped,
+                "total": total,
+                "processed": total_processed,
+                "remainingEmails": remaining_emails,
+                "unmatched": plan.unmatched,
+                "accounts": account_results,
+            });
+            emit_progress(IcloudDeleteProgress {
+                state: Some("cancelled".into()),
+                stage: "cancelled".into(),
+                progress: if total > 0 {
+                    total_processed as f64 / total as f64
+                } else {
+                    0.0
+                },
+                message: cancel_msg,
+                result: payload.clone(),
+                blocks_update: Some(false),
+            });
+            return Ok(payload);
+        }
+
+        // 4. 最终未命中任何账号的邮箱计为 skipped
+        if !plan.unmatched.is_empty() {
+            total_skipped += plan.unmatched.len();
+            total_processed += plan.unmatched.len();
+        }
+
+        let done_msg = format!(
+            "删除完成：已删除 {total_count} 个，跳过 {total_skipped} 个（本地和云端均未找到）"
+        );
+        let payload = json!({
+            "ok": true,
+            "count": total_count,
+            "skipped": total_skipped,
+            "total": total,
+            "processed": total_processed,
+            "remainingEmails": [],
+            "unmatched": plan.unmatched,
+            "accounts": account_results,
+        });
+        emit_progress(IcloudDeleteProgress {
+            state: None,
+            stage: "complete".into(),
+            progress: 1.0,
+            message: done_msg,
+            result: payload.clone(),
+            blocks_update: None,
+        });
+        Ok(payload)
+    }
+}
+
+fn sorted_workers_snapshot(
+    workers: &Arc<Mutex<BTreeMap<String, Arc<IcloudAccountWorker>>>>,
+) -> Vec<Arc<IcloudAccountWorker>> {
+    let mut list: Vec<Arc<IcloudAccountWorker>> = workers.lock().unwrap().values().cloned().collect();
+    list.sort_by(|a, b| {
+        a.sort_order()
+            .cmp(&b.sort_order())
+            .then_with(|| a.created_at().cmp(&b.created_at()))
+            .then_with(|| a.account_id().cmp(b.account_id()))
+    });
+    list
+}
+
+fn build_overview(
+    workers: &Arc<Mutex<BTreeMap<String, Arc<IcloudAccountWorker>>>>,
+) -> IcloudOverviewDto {
+    let accounts = sorted_workers_snapshot(workers)
+        .into_iter()
+        .map(|w| w.state())
+        .collect();
+    IcloudOverviewDto { accounts }
+}
+
+fn is_reparse_or_symlink(meta: &std::fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+fn validate_local_update_patch(
+    usage: Option<&str>,
+    local_note: Option<&str>,
+) -> Result<(), CoreError> {
+    if let Some(u) = usage {
+        if !matches!(u, "unknown" | "unused" | "used") {
+            return Err(CoreError::validation("无效的邮箱属性更新"));
+        }
+    }
+    if let Some(note) = local_note {
+        if note.chars().count() > 2000 {
+            return Err(CoreError::validation("无效的邮箱属性更新"));
+        }
+    }
+    if usage.is_none() && local_note.is_none() {
+        return Err(CoreError::validation("无效的邮箱属性更新"));
+    }
+    Ok(())
 }
 
 struct ExclusiveGuard {
@@ -2481,19 +4195,30 @@ fn record_history(
     data.last_message = message.to_string();
 }
 
-fn load_stored_data(repo: &Arc<Mutex<KeeperRepository>>) -> IcloudStoredData {
+fn load_account_stored_data(
+    repo: &Arc<Mutex<KeeperRepository>>,
+    account_id: &str,
+) -> IcloudStoredData {
     let raw = repo
         .lock()
         .ok()
-        .and_then(|r| r.load_icloud_state_json().ok().flatten());
+        .and_then(|r| r.get_icloud_account(account_id).ok().flatten())
+        .map(|row| row.data_json);
     match raw {
         Some(json_str) => serde_json::from_str::<IcloudStoredData>(&json_str).unwrap_or_default(),
         None => IcloudStoredData::default(),
     }
 }
 
-fn save_stored_data(
+#[allow(clippy::too_many_arguments)]
+fn ensure_account_row_persisted(
     repo: &Arc<Mutex<KeeperRepository>>,
+    account_id: &str,
+    display_name: &str,
+    sort_order: i64,
+    profile_rel: &str,
+    created_at: i64,
+    updated_at: i64,
     data: &IcloudStoredData,
 ) -> Result<(), IcloudError> {
     let json_str = serde_json::to_string(data)
@@ -2501,29 +4226,97 @@ fn save_stored_data(
     let r = repo
         .lock()
         .map_err(|_| IcloudError::new("service", "存储锁已损坏，未提交操作"))?;
-    r.save_icloud_state_json(&json_str)
-        .map_err(|e| IcloudError::new("service", format!("写入 iCloud 持久化意图失败：{e}")))
+    let updated = r
+        .update_icloud_account_data_json(account_id, &json_str, updated_at)
+        .map_err(|e| IcloudError::new("service", format!("写入 iCloud 持久化状态失败：{e}")))?;
+    if !updated {
+        r.upsert_icloud_account(&IcloudAccountRow {
+            id: account_id.to_string(),
+            display_name: display_name.to_string(),
+            sort_order,
+            profile_rel: profile_rel.to_string(),
+            data_json: json_str,
+            created_at,
+            updated_at,
+        })
+        .map_err(|e| IcloudError::new("service", format!("初始化 iCloud 账号记录失败：{e}")))?;
+    }
+    Ok(())
+}
+
+fn save_account_stored_data(
+    repo: &Arc<Mutex<KeeperRepository>>,
+    account_id: &str,
+    data: &IcloudStoredData,
+    updated_at: i64,
+) -> Result<(), IcloudError> {
+    let json_str = serde_json::to_string(data)
+        .map_err(|e| IcloudError::new("service", format!("序列化 iCloud 状态失败：{e}")))?;
+    let r = repo
+        .lock()
+        .map_err(|_| IcloudError::new("service", "存储锁已损坏，未提交操作"))?;
+    let updated = r
+        .update_icloud_account_data_json(account_id, &json_str, updated_at)
+        .map_err(|e| IcloudError::new("service", format!("写入 iCloud 持久化意图失败：{e}")))?;
+    if !updated {
+        return Err(IcloudError::new(
+            "service",
+            format!("iCloud 账号 {account_id} 已不存在，未保存状态"),
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicI64, AtomicU64};
+    use std::collections::VecDeque;
+    use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize};
 
-    use crate::browser::icloud::browser::BoxFuture;
+    use crate::browser::icloud::browser::{BoxFuture, ICLOUD_PROFILE_REL, ICLOUD_RESOURCE_ID};
     use crate::cdp::HeadlessIdentityCache;
-    use crate::dto::IcloudEmailDto;
+    use crate::dto::{IcloudEmailDto, IcloudUpdateLocalItem};
     use crate::network::ProxyManager;
     use crate::storage::sealing::{MasterKey, SealingBox};
+
+    type OnDeleteEnterFn = Arc<dyn Fn(&str) + Send + Sync>;
 
     struct MockRemote {
         account_key: String,
         emails: Vec<IcloudEmailDto>,
         creates: usize,
+        syncs: usize,
         deletes: Vec<(String, String)>,
         create_error: Option<IcloudError>,
         hide_next_list_email: Option<String>,
         sync_error: Option<IcloudError>,
+        create_delay_ms: u64,
+        delete_delay_ms: u64,
+        on_create_enter: Option<Arc<dyn Fn() + Send + Sync>>,
+        on_create_exit: Option<Arc<dyn Fn() + Send + Sync>>,
+        on_sync_enter: Option<Arc<dyn Fn() + Send + Sync>>,
+        on_delete_enter: Option<OnDeleteEnterFn>,
+    }
+
+    impl MockRemote {
+        fn new(account_key: impl Into<String>, emails: Vec<IcloudEmailDto>) -> Self {
+            Self {
+                account_key: account_key.into(),
+                emails,
+                creates: 0,
+                syncs: 0,
+                deletes: Vec::new(),
+                create_error: None,
+                hide_next_list_email: None,
+                sync_error: None,
+                create_delay_ms: 0,
+                delete_delay_ms: 0,
+                on_create_enter: None,
+                on_create_exit: None,
+                on_sync_enter: None,
+                on_delete_enter: None,
+            }
+        }
     }
 
     struct MockDriver {
@@ -2550,8 +4343,13 @@ mod tests {
 
         fn sync<'a>(&'a self) -> BoxFuture<'a, Result<IcloudListSnapshot, IcloudError>> {
             Box::pin(async move {
+                let on_sync = self.remote.lock().unwrap().on_sync_enter.clone();
+                if let Some(cb) = on_sync {
+                    cb();
+                }
                 let snap = {
                     let mut r = self.remote.lock().unwrap();
+                    r.syncs += 1;
                     if let Some(err) = r.sync_error.clone() {
                         return Err(err);
                     }
@@ -2579,15 +4377,49 @@ mod tests {
             before_submit: Box<dyn FnOnce(String) -> Result<(), IcloudError> + Send>,
         ) -> BoxFuture<'a, Result<String, IcloudError>> {
             Box::pin(async move {
-                let next_id = self.remote.lock().unwrap().creates + 1;
+                let (next_id, delay_ms, enter_cb, exit_cb) = {
+                    let r = self.remote.lock().unwrap();
+                    (
+                        r.creates + 1,
+                        r.create_delay_ms,
+                        r.on_create_enter.clone(),
+                        r.on_create_exit.clone(),
+                    )
+                };
+                if let Some(cb) = enter_cb {
+                    cb();
+                }
                 let id = format!("new-{next_id}");
                 let email = format!("new-{next_id}@icloud.com");
-                before_submit(email.clone())?;
-                let mut r = self.remote.lock().unwrap();
-                r.creates += 1;
-                if let Some(err) = r.create_error.take() {
-                    if !err.creation_rejected {
-                        // 模拟服务端提交已成功但回包丢失
+                let submit_res = before_submit(email.clone());
+                if let Err(err) = submit_res {
+                    if let Some(cb) = exit_cb {
+                        cb();
+                    }
+                    return Err(err);
+                }
+                if delay_ms > 0 {
+                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                }
+                let res = {
+                    let mut r = self.remote.lock().unwrap();
+                    r.creates += 1;
+                    if let Some(err) = r.create_error.take() {
+                        if !err.creation_rejected {
+                            // 模拟服务端提交已成功但回包丢失
+                            r.emails.push(IcloudEmailDto {
+                                id,
+                                email: email.clone(),
+                                label: config.label,
+                                cloud_note: config.note,
+                                local_note: String::new(),
+                                usage: "unknown".into(),
+                                remote_state: "active".into(),
+                                created_at: ms_to_iso(Some((self.clock)())).unwrap(),
+                            });
+                        }
+                        Err(err)
+                    } else {
                         r.emails.push(IcloudEmailDto {
                             id,
                             email: email.clone(),
@@ -2598,20 +4430,13 @@ mod tests {
                             remote_state: "active".into(),
                             created_at: ms_to_iso(Some((self.clock)())).unwrap(),
                         });
+                        Ok(email)
                     }
-                    return Err(err);
+                };
+                if let Some(cb) = exit_cb {
+                    cb();
                 }
-                r.emails.push(IcloudEmailDto {
-                    id,
-                    email: email.clone(),
-                    label: config.label,
-                    cloud_note: config.note,
-                    local_note: String::new(),
-                    usage: "unknown".into(),
-                    remote_state: "active".into(),
-                    created_at: ms_to_iso(Some((self.clock)())).unwrap(),
-                });
-                Ok(email)
+                res
             })
         }
 
@@ -2622,6 +4447,16 @@ mod tests {
         ) -> BoxFuture<'a, Result<(), IcloudError>> {
             Box::pin(async move {
                 before_delete()?;
+                let (delay_ms, on_enter) = {
+                    let r = self.remote.lock().unwrap();
+                    (r.delete_delay_ms, r.on_delete_enter.clone())
+                };
+                if let Some(cb) = on_enter {
+                    cb(&row.email);
+                }
+                if delay_ms > 0 {
+                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                }
                 let mut r = self.remote.lock().unwrap();
                 r.deletes.push((row.id.clone(), row.remote_state.clone()));
                 r.emails.retain(|e| e.id != row.id);
@@ -2634,10 +4469,10 @@ mod tests {
         }
     }
 
-    fn make_test_manager(
+    fn make_test_worker(
         now_atom: Arc<AtomicI64>,
         remote: Arc<Mutex<MockRemote>>,
-    ) -> Arc<IcloudManager> {
+    ) -> Arc<IcloudAccountWorker> {
         let repo = Arc::new(Mutex::new(
             KeeperRepository::open_in_memory(Some("test")).unwrap(),
         ));
@@ -2662,13 +4497,21 @@ mod tests {
         let clock: ClockFn = Arc::new(move || now_atom.load(Ordering::SeqCst));
         let clock_for_driver = Arc::clone(&clock);
         let remote_for_driver = Arc::clone(&remote);
-        IcloudManager::new(IcloudManagerOptions {
+        IcloudAccountWorker::new(IcloudAccountWorkerOptions {
+            account_id: ICLOUD_RESOURCE_ID.into(),
+            display_name: "默认 iCloud".into(),
+            sort_order: 0,
+            profile_rel: ICLOUD_PROFILE_REL.into(),
+            created_at: (clock)(),
+            initial_data: None,
             repo,
             browser_runs: runs,
             launcher,
             events_tx,
             data_dir: dir,
             endpoints: IcloudEndpointConfig::default(),
+            background_semaphore: None,
+            on_changed: None,
             clock: Some(clock),
             browser_factory: Some(Arc::new(move |hooks| {
                 Arc::new(MockDriver {
@@ -2681,12 +4524,83 @@ mod tests {
         })
     }
 
+    struct MultiTestHarness {
+        multi: Arc<IcloudMultiManager>,
+        remotes: Arc<Mutex<HashMap<String, Arc<Mutex<MockRemote>>>>>,
+        events_tx: broadcast::Sender<CoreEvent>,
+        dir: PathBuf,
+    }
+
+    fn make_multi_harness(
+        repo: Arc<Mutex<KeeperRepository>>,
+        now_atom: Arc<AtomicI64>,
+        max_background_concurrency: Option<usize>,
+    ) -> MultiTestHarness {
+        let (events_tx, _) = broadcast::channel(128);
+        let runs = Arc::new(BrowserRunRegistry::new(events_tx.clone()));
+        let dir = std::env::temp_dir().join(format!("icloud-multi-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let proxies = Arc::new(ProxyManager::new(
+            Arc::clone(&repo),
+            dir.clone(),
+            dir.clone(),
+            dir.clone(),
+        ));
+        let sealing = SealingBox::from_master_key(&MasterKey::generate());
+        let launcher = Arc::new(BrowserLauncher::new(
+            Arc::clone(&runs),
+            Arc::new(HeadlessIdentityCache::default()),
+            Arc::clone(&repo),
+            sealing,
+            proxies,
+            dir.clone(),
+        ));
+        let clock: ClockFn = Arc::new(move || now_atom.load(Ordering::SeqCst));
+        let remotes: Arc<Mutex<HashMap<String, Arc<Mutex<MockRemote>>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let remotes_for_factory = Arc::clone(&remotes);
+        let clock_for_factory = Arc::clone(&clock);
+        let multi = IcloudMultiManager::new(IcloudMultiManagerOptions {
+            repo: Arc::clone(&repo),
+            browser_runs: runs,
+            launcher,
+            events_tx: events_tx.clone(),
+            data_dir: dir.clone(),
+            endpoints: IcloudEndpointConfig::default(),
+            clock: Some(clock),
+            browser_factory: Some(Arc::new(move |account_id, _profile_rel, hooks| {
+                let remote = {
+                    let mut map = remotes_for_factory.lock().unwrap();
+                    Arc::clone(map.entry(account_id.to_string()).or_insert_with(|| {
+                        Arc::new(Mutex::new(MockRemote::new(
+                            format!("key-{account_id}"),
+                            Vec::new(),
+                        )))
+                    }))
+                };
+                Arc::new(MockDriver {
+                    remote,
+                    hooks,
+                    clock: Arc::clone(&clock_for_factory),
+                    seq: AtomicU64::new(0),
+                })
+            })),
+            max_background_concurrency,
+        });
+        MultiTestHarness {
+            multi,
+            remotes,
+            events_tx,
+            dir,
+        }
+    }
+
     #[tokio::test]
     async fn dropped_response_reconciles_by_list_only_with_zero_resend_and_guards_account_mix() {
         let now = Arc::new(AtomicI64::new(1_792_663_200_000));
-        let remote = Arc::new(Mutex::new(MockRemote {
-            account_key: "acct-a".into(),
-            emails: vec![IcloudEmailDto {
+        let remote = Arc::new(Mutex::new(MockRemote::new(
+            "acct-a",
+            vec![IcloudEmailDto {
                 id: "old-1".into(),
                 email: "old-1@icloud.com".into(),
                 label: "G".into(),
@@ -2696,13 +4610,8 @@ mod tests {
                 remote_state: "active".into(),
                 created_at: ms_to_iso(Some(1_792_650_000_000)).unwrap(),
             }],
-            creates: 0,
-            deletes: Vec::new(),
-            create_error: None,
-            hide_next_list_email: None,
-            sync_error: None,
-        }));
-        let mgr = make_test_manager(Arc::clone(&now), Arc::clone(&remote));
+        )));
+        let mgr = make_test_worker(Arc::clone(&now), Arc::clone(&remote));
 
         // 1. 首次同步绑定账号并标记导入地址为 unknown
         mgr.sync(None).await.unwrap();
@@ -2773,16 +4682,8 @@ mod tests {
     #[tokio::test]
     async fn rate_limit_41015_sets_cooldown_and_manual_run_now_zero_success_preserves_schedule() {
         let now = Arc::new(AtomicI64::new(1_792_663_200_000));
-        let remote = Arc::new(Mutex::new(MockRemote {
-            account_key: "acct-a".into(),
-            emails: Vec::new(),
-            creates: 0,
-            deletes: Vec::new(),
-            create_error: None,
-            hide_next_list_email: None,
-            sync_error: None,
-        }));
-        let mgr = make_test_manager(Arc::clone(&now), Arc::clone(&remote));
+        let remote = Arc::new(Mutex::new(MockRemote::new("acct-a", Vec::new())));
+        let mgr = make_test_worker(Arc::clone(&now), Arc::clone(&remote));
         mgr.sync(None).await.unwrap();
         mgr.save_config(&json!({
             "enabled": true,
@@ -2851,9 +4752,9 @@ mod tests {
     #[tokio::test]
     async fn durable_intent_write_failure_aborts_create_and_delete_with_zero_remote_calls() {
         let now = Arc::new(AtomicI64::new(1_792_663_200_000));
-        let remote = Arc::new(Mutex::new(MockRemote {
-            account_key: "acct-a".into(),
-            emails: vec![IcloudEmailDto {
+        let remote = Arc::new(Mutex::new(MockRemote::new(
+            "acct-a",
+            vec![IcloudEmailDto {
                 id: "old-1".into(),
                 email: "old-1@icloud.com".into(),
                 label: "L".into(),
@@ -2863,12 +4764,7 @@ mod tests {
                 remote_state: "active".into(),
                 created_at: "2026-08-30T00:00:00Z".into(),
             }],
-            creates: 0,
-            deletes: Vec::new(),
-            create_error: None,
-            hide_next_list_email: None,
-            sync_error: None,
-        }));
+        )));
 
         let repo = Arc::new(Mutex::new(
             KeeperRepository::open_in_memory(Some("test")).unwrap(),
@@ -2895,13 +4791,21 @@ mod tests {
         let clock_for_driver = Arc::clone(&clock);
         let remote_for_driver = Arc::clone(&remote);
         let mut events_rx = events_tx.subscribe();
-        let mgr = IcloudManager::new(IcloudManagerOptions {
+        let mgr = IcloudAccountWorker::new(IcloudAccountWorkerOptions {
+            account_id: ICLOUD_RESOURCE_ID.into(),
+            display_name: "默认 iCloud".into(),
+            sort_order: 0,
+            profile_rel: ICLOUD_PROFILE_REL.into(),
+            created_at: (clock)(),
+            initial_data: None,
             repo: Arc::clone(&repo),
             browser_runs: runs,
             launcher,
             events_tx,
             data_dir: dir,
             endpoints: IcloudEndpointConfig::default(),
+            background_semaphore: None,
+            on_changed: None,
             clock: Some(clock),
             browser_factory: Some(Arc::new(move |hooks| {
                 Arc::new(MockDriver {
@@ -2970,10 +4874,22 @@ mod tests {
         mgr.sync(None)
             .await
             .expect("恢复写权限后独立 sync 应正常收敛");
+        let extract_busy = |payload: &Value| -> Option<bool> {
+            payload
+                .get("accounts")
+                .and_then(Value::as_array)
+                .and_then(|arr| {
+                    arr.iter().find(|a| {
+                        a.get("accountId").and_then(Value::as_str) == Some(ICLOUD_RESOURCE_ID)
+                    })
+                })
+                .and_then(|a| a.get("busy"))
+                .and_then(Value::as_bool)
+        };
         let mut sync_busy_events = Vec::new();
         while let Ok(evt) = events_rx.try_recv() {
             if evt.name == "icloud.changed" {
-                if let Some(busy) = evt.payload.get("busy").and_then(Value::as_bool) {
+                if let Some(busy) = extract_busy(&evt.payload) {
                     sync_busy_events.push(busy);
                 }
             }
@@ -2991,7 +4907,7 @@ mod tests {
         let mut manual_sync_busy_events = Vec::new();
         while let Ok(evt) = events_rx.try_recv() {
             if evt.name == "icloud.changed" {
-                if let Some(busy) = evt.payload.get("busy").and_then(Value::as_bool) {
+                if let Some(busy) = extract_busy(&evt.payload) {
                     manual_sync_busy_events.push(busy);
                 }
             }
@@ -3011,7 +4927,7 @@ mod tests {
         use crate::storage::repository::OpenOptions;
 
         let now_val = 1_760_000_000_000i64;
-        // 1. 文件型 SQLite 预置旧版已停用配置（61 字符标签、201 字符备注）：启动后必须原样保留且不得重新启用或排期
+        // 1. 文件型 SQLite 预置旧版已停用配置（61 字符标签、201 字符备注）：经多账号迁移启动后原样保留且不得重新启用或排期
         for (tag, label, note) in [
             ("label61", "L".repeat(61), String::new()),
             ("note201", "G".to_string(), "N".repeat(201)),
@@ -3071,7 +4987,7 @@ mod tests {
                 proxies,
                 dir.clone(),
             ));
-            let mgr = IcloudManager::new(IcloudManagerOptions {
+            let multi = IcloudMultiManager::new(IcloudMultiManagerOptions {
                 repo: Arc::clone(&repo),
                 browser_runs: runs,
                 launcher,
@@ -3080,8 +4996,9 @@ mod tests {
                 endpoints: IcloudEndpointConfig::default(),
                 clock: Some(Arc::new(move || now_val)),
                 browser_factory: None,
+                max_background_concurrency: None,
             });
-            let st = mgr.state();
+            let st = multi.account_state(ICLOUD_RESOURCE_ID).unwrap();
             assert!(!st.config.enabled, "{tag}: 已停用配置启动后不得被重新启用");
             assert_eq!(st.config.mode.as_deref(), Some("single"));
             assert_eq!(st.config.network_mode, "system");
@@ -3089,11 +5006,13 @@ mod tests {
             assert_eq!(st.config.note, note);
             assert!(st.next_run_at.is_none(), "{tag}: 已停用配置不得生成排期");
 
-            // 独立 SQLite 连接确认落盘值仍为 enabled=false
+            // 独立 SQLite 连接确认已迁移至 icloud_accounts 且落盘值仍为 enabled=false
             let verify_repo = KeeperRepository::open(&OpenOptions::new(db_path.clone())).unwrap();
-            let raw_saved: Value =
-                serde_json::from_str(&verify_repo.load_icloud_state_json().unwrap().unwrap())
-                    .unwrap();
+            let row = verify_repo
+                .get_icloud_account(ICLOUD_RESOURCE_ID)
+                .unwrap()
+                .expect("旧数据应自动迁移到 icloud_accounts");
+            let raw_saved: Value = serde_json::from_str(&row.data_json).unwrap();
             assert_eq!(
                 raw_saved
                     .pointer("/config/enabled")
@@ -3102,21 +5021,22 @@ mod tests {
             );
 
             // 再次保存原配置同样应成功
-            let resaved = mgr
-                .save_config(&legacy_cfg)
+            let resaved_overview = multi
+                .save_config(ICLOUD_RESOURCE_ID, &legacy_cfg)
                 .expect("合法 61 字标签 / 201 字备注配置应允许再次保存");
+            let resaved = &resaved_overview.accounts[0];
             assert!(!resaved.config.enabled);
             assert_eq!(resaved.config.label, label);
             assert_eq!(resaved.config.note, note);
-            mgr.shutdown().await;
+            multi.shutdown().await;
             let _ = std::fs::remove_dir_all(&dir);
         }
 
         // 2. 普通 503 不触发配额冷却；HTTP 429 Retry-After: 300 搭配 1 分钟间隔使 cooldownUntil 与 nextRunAt 均落在 +300s
         let now = Arc::new(AtomicI64::new(now_val));
-        let remote = Arc::new(Mutex::new(MockRemote {
-            account_key: "acc-r9-sync".into(),
-            emails: vec![IcloudEmailDto {
+        let remote = Arc::new(Mutex::new(MockRemote::new(
+            "acc-r9-sync",
+            vec![IcloudEmailDto {
                 id: "id-1".into(),
                 email: "old-1@icloud.com".into(),
                 label: "G".into(),
@@ -3126,53 +5046,8 @@ mod tests {
                 remote_state: "active".into(),
                 created_at: ms_to_iso(Some(now_val - 10_000)).unwrap(),
             }],
-            creates: 0,
-            deletes: Vec::new(),
-            create_error: None,
-            hide_next_list_email: None,
-            sync_error: None,
-        }));
-        let repo = Arc::new(Mutex::new(
-            KeeperRepository::open_in_memory(Some("r9-sync")).unwrap(),
-        ));
-        let (events_tx, _) = broadcast::channel(64);
-        let runs = Arc::new(BrowserRunRegistry::new(events_tx.clone()));
-        let dir = std::env::temp_dir().join(format!("icloud-r9-sync-{}", uuid::Uuid::new_v4()));
-        let proxies = Arc::new(ProxyManager::new(
-            Arc::clone(&repo),
-            dir.clone(),
-            dir.clone(),
-            dir.clone(),
-        ));
-        let sealing = SealingBox::from_master_key(&MasterKey::generate());
-        let launcher = Arc::new(BrowserLauncher::new(
-            Arc::clone(&runs),
-            Arc::new(HeadlessIdentityCache::default()),
-            Arc::clone(&repo),
-            sealing,
-            proxies,
-            dir.clone(),
-        ));
-        let clock: ClockFn = Arc::new(move || now.load(Ordering::SeqCst));
-        let clock_for_driver = Arc::clone(&clock);
-        let remote_for_driver = Arc::clone(&remote);
-        let mgr = IcloudManager::new(IcloudManagerOptions {
-            repo: Arc::clone(&repo),
-            browser_runs: runs,
-            launcher,
-            events_tx,
-            data_dir: dir.clone(),
-            endpoints: IcloudEndpointConfig::default(),
-            clock: Some(clock),
-            browser_factory: Some(Arc::new(move |hooks| {
-                Arc::new(MockDriver {
-                    remote: Arc::clone(&remote_for_driver),
-                    hooks,
-                    clock: Arc::clone(&clock_for_driver),
-                    seq: AtomicU64::new(0),
-                })
-            })),
-        });
+        )));
+        let mgr = make_test_worker(Arc::clone(&now), Arc::clone(&remote));
         mgr.sync(None).await.unwrap();
         mgr.save_config(&json!({
             "enabled": true,
@@ -3209,13 +5084,10 @@ mod tests {
         assert_eq!(mgr.state().next_run_at, expected_300s);
 
         mgr.shutdown().await;
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
     async fn automatic_round_option_a_continues_after_phantom_create_and_never_stops_scheduler() {
-        use std::collections::VecDeque;
-
         #[derive(Clone)]
         enum MockCreateOutcome {
             OkPersisted,
@@ -3301,10 +5173,7 @@ mod tests {
                             });
                             Ok(email)
                         }
-                        MockCreateOutcome::OkPhantom => {
-                            // 模拟 Apple /v2/hme/reserve 返回 success:true 但未落库进 /v2/hme/list
-                            Ok(email)
-                        }
+                        MockCreateOutcome::OkPhantom => Ok(email),
                         MockCreateOutcome::Err(err) => Err(err),
                     }
                 })
@@ -3378,13 +5247,21 @@ mod tests {
         });
         let clock_for_driver = Arc::clone(&clock);
         let remote_for_driver = Arc::clone(&remote);
-        let mgr = IcloudManager::new(IcloudManagerOptions {
+        let mgr = IcloudAccountWorker::new(IcloudAccountWorkerOptions {
+            account_id: ICLOUD_RESOURCE_ID.into(),
+            display_name: "默认 iCloud".into(),
+            sort_order: 0,
+            profile_rel: ICLOUD_PROFILE_REL.into(),
+            created_at: (clock)(),
+            initial_data: None,
             repo: Arc::clone(&repo),
             browser_runs: runs,
             launcher,
             events_tx,
             data_dir: dir.clone(),
             endpoints: IcloudEndpointConfig::default(),
+            background_semaphore: None,
+            on_changed: None,
             clock: Some(clock),
             browser_factory: Some(Arc::new(move |hooks| {
                 Arc::new(ScriptedDriver {
@@ -3408,7 +5285,6 @@ mod tests {
         }))
         .unwrap();
 
-        // 1) 方案 A：第 1 个成功 -> 第 2 个幽灵未落库（不锁 uncertain，继续本轮）-> 第 3 个成功 -> 第 4 个撞限额进入冷却
         let res = mgr.run_now(None).await.unwrap();
         assert_eq!(res["ok"], true);
         assert_eq!(res["count"], 2);
@@ -3423,7 +5299,6 @@ mod tests {
             "script-2@icloud.com"
         );
 
-        // 2) 若幽灵地址在之后延迟出现在云端列表里，后续任意同步仍应将其标为 unused 并移除观察列表
         remote.lock().unwrap().emails.push(IcloudEmailDto {
             id: "late-2".into(),
             email: "script-2@icloud.com".into(),
@@ -3446,7 +5321,6 @@ mod tests {
             "unused"
         );
 
-        // 3) 连续 2 次幽灵提交 -> 温和结束本轮，不进 uncertain，保持正常自动调度
         now.fetch_add(2 * HOUR_MS, Ordering::SeqCst);
         {
             let mut r = remote.lock().unwrap();
@@ -3464,14 +5338,12 @@ mod tests {
         assert!(mgr.state().pending_email.is_none());
         assert!(mgr.state().next_run_at.is_some());
 
-        // 4) format 错误绝不将调度器置 paused 停死，必须保留 nextRunAt
         remote.lock().unwrap().sync_error = Some(IcloudError::new("format", "列表格式临时异常"));
         assert!(mgr.sync(None).await.is_err());
         assert_ne!(mgr.state().status, "paused");
         assert!(mgr.state().next_run_at.is_some());
         remote.lock().unwrap().sync_error = None;
 
-        // 5) 遗留 pending_create 不再阻止 run_now，自动同步收口后继续执行本轮
         {
             let mut st = mgr.state.lock().unwrap();
             st.data.pending_create = Some(PendingCreateIntent {
@@ -3500,7 +5372,6 @@ mod tests {
         assert!(mgr.state().pending_email.is_none());
         assert!(mgr.state().next_run_at.is_some());
 
-        // 6) pending_delete 失败后自动调度核对并在 tick() 中自愈恢复调度
         {
             let mut st = mgr.state.lock().unwrap();
             st.data.pending_delete = Some(PendingDeleteIntent {
@@ -3510,10 +5381,7 @@ mod tests {
         }
         mgr.record_failure("delete", &IcloudError::new("timeout", "删除超时"));
         assert_eq!(mgr.state().status, "uncertain");
-        assert!(
-            mgr.state().next_run_at.is_some(),
-            "pending_delete 同样应安排自动同步核对，不能停死自动申请调度"
-        );
+        assert!(mgr.state().next_run_at.is_some());
         now.fetch_add(2 * HOUR_MS, Ordering::SeqCst);
         mgr.tick().await;
         assert!(mgr.snapshot_stored_data().pending_delete.is_none());
@@ -3522,5 +5390,1437 @@ mod tests {
 
         mgr.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // -------------------------------------------------------------------------
+    // Phase 2 多账号新增核心单测
+    // -------------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn legacy_migration_coexists_with_new_accounts_and_independent_scheduling_never_blocks() {
+        let now_val = 1_798_000_000_000i64;
+        let now = Arc::new(AtomicI64::new(now_val));
+        let repo = Arc::new(Mutex::new(
+            KeeperRepository::open_in_memory(Some("multi-sched")).unwrap(),
+        ));
+        // 1. 预置旧单账号表 icloud_state(id=1)
+        let legacy_state = json!({
+            "version": 1,
+            "accountKey": "legacy-key",
+            "config": {
+                "enabled": true,
+                "mode": "single",
+                "batchSize": 1,
+                "intervalMinutes": 30,
+                "label": "旧主力",
+                "note": "旧备注",
+                "networkMode": "direct"
+            },
+            "status": "idle",
+            "nextRunAt": now_val + 1_800_000,
+            "cooldownUntil": null,
+            "lastSyncAt": now_val - 60_000,
+            "lastMessage": "已同步",
+            "failures": 0,
+            "attempts": [],
+            "emails": [{
+                "id": "legacy-1",
+                "email": "legacy-1@icloud.com",
+                "label": "旧主力",
+                "cloudNote": "云",
+                "localNote": "已留存本地备注",
+                "usage": "used",
+                "remoteState": "active",
+                "createdAt": "2026-08-30T00:00:00Z"
+            }],
+            "history": []
+        });
+        repo.lock()
+            .unwrap()
+            .save_icloud_state_json(&serde_json::to_string(&legacy_state).unwrap())
+            .unwrap();
+
+        let h = make_multi_harness(Arc::clone(&repo), Arc::clone(&now), Some(2));
+        // 自动迁移为 icloud_primary 且本地备注、配置零丢失
+        let init_overview = h.multi.overview();
+        assert_eq!(init_overview.accounts.len(), 1);
+        assert_eq!(init_overview.accounts[0].account_id, ICLOUD_RESOURCE_ID);
+        assert_eq!(init_overview.accounts[0].display_name, "默认 iCloud");
+        assert_eq!(init_overview.accounts[0].profile_rel, ICLOUD_PROFILE_REL);
+        assert_eq!(init_overview.accounts[0].emails.len(), 1);
+        assert_eq!(
+            init_overview.accounts[0].emails[0].local_note,
+            "已留存本地备注"
+        );
+
+        // 2. 新增第二个与第三个账号并重命名
+        let acc2 = h.multi.add_account("美区主力").unwrap();
+        assert!(acc2.account_id.starts_with(ICLOUD_RESOURCE_PREFIX));
+        assert_eq!(
+            acc2.profile_rel,
+            format!("{ICLOUD_PROFILE_ROOT}/{}", acc2.account_id)
+        );
+        let acc3 = h.multi.add_account("日区备用").unwrap();
+        let renamed = h
+            .multi
+            .rename_account(&acc2.account_id, "美区主力-改")
+            .unwrap();
+        assert_eq!(renamed.accounts.len(), 3);
+        assert_eq!(
+            renamed
+                .accounts
+                .iter()
+                .find(|a| a.account_id == acc2.account_id)
+                .unwrap()
+                .display_name,
+            "美区主力-改"
+        );
+
+        // 配置三个账号各自的远端驱动并绑定
+        {
+            let mut remotes = h.remotes.lock().unwrap();
+            remotes.insert(
+                ICLOUD_RESOURCE_ID.into(),
+                Arc::new(Mutex::new(MockRemote::new("legacy-key", vec![]))),
+            );
+            remotes.insert(
+                acc2.account_id.clone(),
+                Arc::new(Mutex::new(MockRemote::new("us-key", vec![]))),
+            );
+            remotes.insert(
+                acc3.account_id.clone(),
+                Arc::new(Mutex::new(MockRemote::new("jp-key", vec![]))),
+            );
+        }
+        h.multi.sync(&acc2.account_id, None).await.unwrap();
+        h.multi.sync(&acc3.account_id, None).await.unwrap();
+
+        for aid in [&acc2.account_id, &acc3.account_id] {
+            h.multi
+                .save_config(
+                    aid,
+                    &json!({
+                        "enabled": true,
+                        "mode": "single",
+                        "batchSize": 1,
+                        "intervalMinutes": 30,
+                        "label": "G",
+                        "note": "",
+                        "networkMode": "direct"
+                    }),
+                )
+                .unwrap();
+        }
+
+        // 3. 账号 1 触发限额冷却，但账号 2 的独立调度完全不受影响
+        h.remotes
+            .lock()
+            .unwrap()
+            .get(ICLOUD_RESOURCE_ID)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .create_error = Some(
+            IcloudError::with_retry_at("limit", "主账号限额", Some(now_val + 2 * HOUR_MS))
+                .rejected(),
+        );
+        h.multi.tick_account(ICLOUD_RESOURCE_ID).await.unwrap();
+        assert_eq!(
+            h.multi.account_state(ICLOUD_RESOURCE_ID).unwrap().status,
+            "cooldown"
+        );
+        // 账号 2 仍能正常自动申请
+        h.multi.tick_account(&acc2.account_id).await.unwrap();
+        assert_eq!(h.multi.account_state(&acc2.account_id).unwrap().status, "idle");
+        assert_eq!(
+            h.remotes
+                .lock()
+                .unwrap()
+                .get(&acc2.account_id)
+                .unwrap()
+                .lock()
+                .unwrap()
+                .creates,
+            1
+        );
+
+        // 4. 后台并发信号量（permits = 2）：3 个账号同时 tick 时最大并发不超过 2，且手动 open 不受信号量阻塞
+        let active_bg = Arc::new(AtomicUsize::new(0));
+        let max_bg = Arc::new(AtomicUsize::new(0));
+        now.fetch_add(3 * HOUR_MS, Ordering::SeqCst);
+        for aid in [ICLOUD_RESOURCE_ID, acc2.account_id.as_str(), acc3.account_id.as_str()] {
+            let remotes = h.remotes.lock().unwrap();
+            let mut r = remotes.get(aid).unwrap().lock().unwrap();
+            r.create_delay_ms = 120;
+            let active_in = Arc::clone(&active_bg);
+            let max_in = Arc::clone(&max_bg);
+            r.on_create_enter = Some(Arc::new(move || {
+                let cur = active_in.fetch_add(1, Ordering::SeqCst) + 1;
+                max_in.fetch_max(cur, Ordering::SeqCst);
+            }));
+            let active_out = Arc::clone(&active_bg);
+            r.on_create_exit = Some(Arc::new(move || {
+                active_out.fetch_sub(1, Ordering::SeqCst);
+            }));
+        }
+
+        // 再建第 4 个账号验证在 2 个后台 permit 全满期间手动 open 仍可立即完成
+        let acc4 = h.multi.add_account("手动登录号").unwrap();
+        let m1 = Arc::clone(&h.multi);
+        let m2 = Arc::clone(&h.multi);
+        let m3 = Arc::clone(&h.multi);
+        let id2 = acc2.account_id.clone();
+        let id3 = acc3.account_id.clone();
+        let t1 = tokio::spawn(async move { m1.tick_account(ICLOUD_RESOURCE_ID).await.unwrap() });
+        let t2 = tokio::spawn(async move { m2.tick_account(&id2).await.unwrap() });
+        let t3 = tokio::spawn(async move { m3.tick_account(&id3).await.unwrap() });
+
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        // 手动 open 不走后台信号量
+        h.multi.open(&acc4.account_id, None).await.unwrap();
+        assert!(h.multi.account_state(&acc4.account_id).unwrap().browser_open);
+        // 打开浏览器的账号拒绝移除
+        assert_eq!(
+            h.multi
+                .remove_account(&acc4.account_id, true)
+                .unwrap_err()
+                .code,
+            codes::RESOURCE_BUSY
+        );
+        h.multi.close(&acc4.account_id).await.unwrap();
+
+        t1.await.unwrap();
+        t2.await.unwrap();
+        t3.await.unwrap();
+
+        assert!(
+            max_bg.load(Ordering::SeqCst) <= 2,
+            "后台同时运行浏览器不得超过信号量上限 2，实际 {}",
+            max_bg.load(Ordering::SeqCst)
+        );
+        assert_eq!(
+            max_bg.load(Ordering::SeqCst),
+            2,
+            "多账号并发 tick 应充分利用 2 个并发槽位"
+        );
+
+        // 5. 关闭浏览器后移除账号并验证 purge_profile 清理磁盘目录
+        let acc4_dir = resolve_icloud_profile_dir(&h.dir, &acc4.profile_rel).unwrap();
+        std::fs::create_dir_all(&acc4_dir).unwrap();
+        std::fs::write(acc4_dir.join("marker.txt"), "ok").unwrap();
+        let after_remove = h.multi.remove_account(&acc4.account_id, true).unwrap();
+        assert_eq!(after_remove.accounts.len(), 3);
+        assert!(!acc4_dir.exists(), "purge_profile=true 必须清理磁盘 Profile 目录");
+
+        // 6. 跨账号 update_local 按 account_id 分组落盘并推送单次 icloud.changed
+        let mut rx = h.events_tx.subscribe();
+        let e1 = h.multi.account_state(ICLOUD_RESOURCE_ID).unwrap().emails[0]
+            .id
+            .clone();
+        let e2 = h.multi.account_state(&acc2.account_id).unwrap().emails[0]
+            .id
+            .clone();
+        let updated = h
+            .multi
+            .update_local(&IcloudLocalUpdateInput {
+                items: vec![
+                    IcloudUpdateLocalItem {
+                        account_id: ICLOUD_RESOURCE_ID.into(),
+                        id: e1.clone(),
+                    },
+                    IcloudUpdateLocalItem {
+                        account_id: acc2.account_id.clone(),
+                        id: e2.clone(),
+                    },
+                ],
+                usage: Some("used".into()),
+                local_note: Some("跨账号统一备注".into()),
+            })
+            .unwrap();
+        assert_eq!(
+            updated
+                .accounts
+                .iter()
+                .find(|a| a.account_id == ICLOUD_RESOURCE_ID)
+                .unwrap()
+                .emails
+                .iter()
+                .find(|e| e.id == e1)
+                .unwrap()
+                .local_note,
+            "跨账号统一备注"
+        );
+        assert_eq!(
+            updated
+                .accounts
+                .iter()
+                .find(|a| a.account_id == acc2.account_id)
+                .unwrap()
+                .emails
+                .iter()
+                .find(|e| e.id == e2)
+                .unwrap()
+                .usage,
+            "used"
+        );
+        let mut changed_count = 0usize;
+        while let Ok(evt) = rx.try_recv() {
+            if evt.name == "icloud.changed" {
+                changed_count += 1;
+            }
+        }
+        assert_eq!(changed_count, 1, "跨账号 update_local 应聚合推送一次 icloud.changed");
+
+        h.multi.shutdown().await;
+        let _ = std::fs::remove_dir_all(&h.dir);
+    }
+
+    #[tokio::test]
+    async fn cross_account_plan_delete_sync_unmatched_and_cancel_preserves_remaining_emails() {
+        let now_val = 1_798_100_000_000i64;
+        let now = Arc::new(AtomicI64::new(now_val));
+        let repo = Arc::new(Mutex::new(
+            KeeperRepository::open_in_memory(Some("multi-del")).unwrap(),
+        ));
+        let h = make_multi_harness(Arc::clone(&repo), Arc::clone(&now), Some(2));
+
+        let acc_a = h.multi.add_account("国区账号").unwrap();
+        let acc_b = h.multi.add_account("美区账号").unwrap();
+        let acc_unbound = h.multi.add_account("未登录号").unwrap();
+
+        let mk_email = |id: &str, email: &str, state: &str| IcloudEmailDto {
+            id: id.into(),
+            email: email.into(),
+            label: "G".into(),
+            cloud_note: String::new(),
+            local_note: String::new(),
+            usage: "unused".into(),
+            remote_state: state.into(),
+            created_at: ms_to_iso(Some(now_val - 5_000)).unwrap(),
+        };
+
+        {
+            let mut remotes = h.remotes.lock().unwrap();
+            remotes.insert(
+                acc_a.account_id.clone(),
+                Arc::new(Mutex::new(MockRemote::new(
+                    "key-a",
+                    vec![
+                        mk_email("a-1", "a1@icloud.com", "active"),
+                        mk_email("a-2", "a2@icloud.com", "inactive"),
+                    ],
+                ))),
+            );
+            remotes.insert(
+                acc_b.account_id.clone(),
+                Arc::new(Mutex::new(MockRemote::new(
+                    "key-b",
+                    vec![mk_email("b-1", "b1@icloud.com", "active")],
+                ))),
+            );
+            remotes.insert(
+                acc_unbound.account_id.clone(),
+                Arc::new(Mutex::new(MockRemote::new("key-unbound", vec![]))),
+            );
+        }
+
+        // 先同步 A 和 B 建立本地缓存；acc_unbound 保持未绑定
+        h.multi.sync(&acc_a.account_id, None).await.unwrap();
+        h.multi.sync(&acc_b.account_id, None).await.unwrap();
+
+        // 在云端 B 新增一个本地尚未缓存的邮箱 b-fresh@icloud.com
+        h.remotes
+            .lock()
+            .unwrap()
+            .get(&acc_b.account_id)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .emails
+            .push(mk_email("b-fresh", "b-fresh@icloud.com", "active"));
+
+        // 1. plan_delete 仅基于本地缓存预分组，去重并保持归属
+        let preview = h
+            .multi
+            .plan_delete(&[
+                " A1@icloud.com ".into(),
+                "a1@icloud.com".into(),
+                "b-fresh@icloud.com".into(),
+                "ghost@icloud.com".into(),
+            ])
+            .unwrap();
+        assert_eq!(preview.total, 3);
+        assert_eq!(preview.groups.len(), 1);
+        assert_eq!(preview.groups[0].account_id, acc_a.account_id);
+        assert_eq!(preview.groups[0].display_name, "国区账号");
+        assert_eq!(preview.groups[0].emails, vec!["a1@icloud.com"]);
+        assert_eq!(
+            preview.unmatched,
+            vec!["b-fresh@icloud.com", "ghost@icloud.com"]
+        );
+
+        // 2. 执行跨账号删除（sync_unmatched 默认开启）：自动同步已绑定空闲账号匹配 b-fresh，不触碰未绑定账号
+        let progresses: Arc<Mutex<Vec<IcloudDeleteProgress>>> = Arc::new(Mutex::new(Vec::new()));
+        let prog_cb: DeleteProgressFn = {
+            let p = Arc::clone(&progresses);
+            Arc::new(move |patch| {
+                p.lock().unwrap().push(patch);
+            })
+        };
+        let res = h
+            .multi
+            .delete(
+                &[
+                    "a1@icloud.com".into(),
+                    "b-fresh@icloud.com".into(),
+                    "ghost@icloud.com".into(),
+                ],
+                None,
+                None,
+                Some(prog_cb),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res["ok"], true);
+        assert_eq!(res["count"], 2);
+        assert_eq!(res["skipped"], 1);
+        assert_eq!(res["remainingEmails"], json!([]));
+        assert_eq!(res["unmatched"], json!(["ghost@icloud.com"]));
+        // 核对各账号实际删除记录与未绑定账号零同步
+        assert_eq!(
+            h.remotes
+                .lock()
+                .unwrap()
+                .get(&acc_a.account_id)
+                .unwrap()
+                .lock()
+                .unwrap()
+                .deletes,
+            vec![("a-1".into(), "active".into())]
+        );
+        assert_eq!(
+            h.remotes
+                .lock()
+                .unwrap()
+                .get(&acc_b.account_id)
+                .unwrap()
+                .lock()
+                .unwrap()
+                .deletes,
+            vec![("b-fresh".into(), "active".into())]
+        );
+        assert_eq!(
+            h.remotes
+                .lock()
+                .unwrap()
+                .get(&acc_unbound.account_id)
+                .unwrap()
+                .lock()
+                .unwrap()
+                .syncs,
+            0,
+            "未绑定账号不应参与未命中自动同步"
+        );
+        // 进度事件应携带 currentAccountName 与 currentEmail
+        {
+            let patches = progresses.lock().unwrap();
+            assert!(patches.iter().any(|p| {
+                p.result.get("currentAccountName").and_then(Value::as_str) == Some("国区账号")
+                    && p.result.get("currentEmail").and_then(Value::as_str)
+                        == Some("a1@icloud.com")
+            }));
+            assert!(patches.iter().any(|p| {
+                p.result.get("currentAccountName").and_then(Value::as_str) == Some("美区账号")
+                    && p.result.get("currentEmail").and_then(Value::as_str)
+                        == Some("b-fresh@icloud.com")
+            }));
+        }
+
+        // 3. sync_unmatched = Some(false) 时不触发同步，远端新增的未缓存邮箱保持 skipped
+        h.remotes
+            .lock()
+            .unwrap()
+            .get(&acc_b.account_id)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .emails
+            .push(mk_email("b-uncached", "b-uncached@icloud.com", "active"));
+        let syncs_before = h
+            .remotes
+            .lock()
+            .unwrap()
+            .get(&acc_b.account_id)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .syncs;
+        let res_no_sync = h
+            .multi
+            .delete(&["b-uncached@icloud.com".into()], Some(false), None, None)
+            .await
+            .unwrap();
+        assert_eq!(res_no_sync["count"], 0);
+        assert_eq!(res_no_sync["skipped"], 1);
+        assert_eq!(
+            h.remotes
+                .lock()
+                .unwrap()
+                .get(&acc_b.account_id)
+                .unwrap()
+                .lock()
+                .unwrap()
+                .syncs,
+            syncs_before
+        );
+
+        // 4. 跨账号批量删除中途 cancel_delete：在账号 A 删除第 1 个邮箱期间取消 -> 收尾当前邮箱后中断，不处理账号 A 第 2 个及账号 B，完整保留 remainingEmails
+        h.remotes
+            .lock()
+            .unwrap()
+            .get(&acc_a.account_id)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .emails
+            .push(mk_email("a-3", "a3@icloud.com", "active"));
+        h.multi.sync(&acc_a.account_id, None).await.unwrap();
+        h.multi.sync(&acc_b.account_id, None).await.unwrap();
+
+        let multi_for_cancel = Arc::clone(&h.multi);
+        {
+            let remotes = h.remotes.lock().unwrap();
+            let mut ra = remotes.get(&acc_a.account_id).unwrap().lock().unwrap();
+            ra.deletes.clear();
+            ra.on_delete_enter = Some(Arc::new(move |email| {
+                if email == "a2@icloud.com" {
+                    let _ = multi_for_cancel.cancel_delete();
+                }
+            }));
+            let mut rb = remotes.get(&acc_b.account_id).unwrap().lock().unwrap();
+            rb.deletes.clear();
+        }
+
+        let cancel_patches: Arc<Mutex<Vec<IcloudDeleteProgress>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let cancel_cb: DeleteProgressFn = {
+            let p = Arc::clone(&cancel_patches);
+            Arc::new(move |patch| {
+                p.lock().unwrap().push(patch);
+            })
+        };
+        let cancel_res = h
+            .multi
+            .delete(
+                &[
+                    "a2@icloud.com".into(),
+                    "a3@icloud.com".into(),
+                    "b1@icloud.com".into(),
+                ],
+                Some(false),
+                None,
+                Some(cancel_cb),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cancel_res["ok"], false);
+        assert_eq!(cancel_res["cancelled"], true);
+        assert_eq!(cancel_res["count"], 1);
+        assert_eq!(cancel_res["processed"], 1);
+        assert_eq!(cancel_res["total"], 3);
+        assert_eq!(
+            cancel_res["remainingEmails"],
+            json!(["a3@icloud.com", "b1@icloud.com"])
+        );
+        // 账号 B 绝不应被触发删除
+        assert!(h
+            .remotes
+            .lock()
+            .unwrap()
+            .get(&acc_b.account_id)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .deletes
+            .is_empty());
+        // 终态进度应标记 cancelled 且 blocks_update = Some(false)
+        let last_patch = cancel_patches.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(last_patch.state.as_deref(), Some("cancelled"));
+        assert_eq!(last_patch.stage, "cancelled");
+        assert_eq!(last_patch.blocks_update, Some(false));
+        assert_eq!(
+            last_patch.result["remainingEmails"],
+            json!(["a3@icloud.com", "b1@icloud.com"])
+        );
+
+        h.multi.shutdown().await;
+        let _ = std::fs::remove_dir_all(&h.dir);
+    }
+
+    #[tokio::test]
+    async fn multi_manager_handles_sync_fault_tolerance_cancel_during_sync_atomicity_and_no_resurrection()
+    {
+        let now_val = 1_798_200_000_000i64;
+        let now = Arc::new(AtomicI64::new(now_val));
+        let repo = Arc::new(Mutex::new(
+            KeeperRepository::open_in_memory(Some("multi-edge")).unwrap(),
+        ));
+        let h = make_multi_harness(Arc::clone(&repo), Arc::clone(&now), Some(2));
+
+        let acc_a = h.multi.add_account("账号 A").unwrap();
+        let acc_b = h.multi.add_account("账号 B").unwrap();
+
+        let mk_email = |id: &str, email: &str| IcloudEmailDto {
+            id: id.into(),
+            email: email.into(),
+            label: "G".into(),
+            cloud_note: String::new(),
+            local_note: String::new(),
+            usage: "unused".into(),
+            remote_state: "active".into(),
+            created_at: ms_to_iso(Some(now_val - 1_000)).unwrap(),
+        };
+
+        {
+            let mut remotes = h.remotes.lock().unwrap();
+            remotes.insert(
+                acc_a.account_id.clone(),
+                Arc::new(Mutex::new(MockRemote::new(
+                    "edge-a",
+                    vec![mk_email("ea-1", "ea1@icloud.com")],
+                ))),
+            );
+            remotes.insert(
+                acc_b.account_id.clone(),
+                Arc::new(Mutex::new(MockRemote::new(
+                    "edge-b",
+                    vec![mk_email("eb-1", "eb1@icloud.com")],
+                ))),
+            );
+        }
+        h.multi.sync(&acc_a.account_id, None).await.unwrap();
+        h.multi.sync(&acc_b.account_id, None).await.unwrap();
+
+        // 1. 仅停止账号 A：账号 B 的 enabled 与 next_run_at 不受影响
+        h.multi.stop(&acc_a.account_id).unwrap();
+        assert!(!h.multi.account_state(&acc_a.account_id).unwrap().config.enabled);
+        assert!(h.multi.account_state(&acc_b.account_id).unwrap().config.enabled);
+        assert!(h.multi.account_state(&acc_b.account_id).unwrap().next_run_at.is_some());
+
+        // 2. 跨账号 update_local 原子校验：B 的 ID 无效时，A 不得被部分写入
+        let bad_update = h.multi.update_local(&IcloudLocalUpdateInput {
+            items: vec![
+                IcloudUpdateLocalItem {
+                    account_id: acc_a.account_id.clone(),
+                    id: "ea-1".into(),
+                },
+                IcloudUpdateLocalItem {
+                    account_id: acc_b.account_id.clone(),
+                    id: "non-existent".into(),
+                },
+            ],
+            usage: Some("used".into()),
+            local_note: Some("不应落盘".into()),
+        });
+        assert!(bad_update.is_err());
+        assert_eq!(
+            h.multi.account_state(&acc_a.account_id).unwrap().emails[0].usage,
+            "unknown"
+        );
+        assert_eq!(
+            h.multi.account_state(&acc_a.account_id).unwrap().emails[0].local_note,
+            ""
+        );
+
+        // 3. sync_unmatched 容错：账号 A 同步报超时失败，仍继续同步账号 B 并匹配删除未缓存邮箱
+        {
+            let remotes = h.remotes.lock().unwrap();
+            remotes
+                .get(&acc_a.account_id)
+                .unwrap()
+                .lock()
+                .unwrap()
+                .sync_error = Some(IcloudError::new("timeout", "A 同步超时"));
+            remotes
+                .get(&acc_b.account_id)
+                .unwrap()
+                .lock()
+                .unwrap()
+                .emails
+                .push(mk_email("eb-late", "eb-late@icloud.com"));
+        }
+        let fault_res = h
+            .multi
+            .delete(&["eb-late@icloud.com".into()], None, None, None)
+            .await
+            .unwrap();
+        assert_eq!(fault_res["ok"], true);
+        assert_eq!(fault_res["count"], 1);
+        assert_eq!(fault_res["skipped"], 0);
+        h.remotes
+            .lock()
+            .unwrap()
+            .get(&acc_a.account_id)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .sync_error = None;
+
+        // 4. sync_unmatched 期间收到 cancel_delete：立即中止后续账号同步并保留全部 remainingEmails
+        let b_syncs_before = h
+            .remotes
+            .lock()
+            .unwrap()
+            .get(&acc_b.account_id)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .syncs;
+        let multi_for_cancel = Arc::clone(&h.multi);
+        h.remotes
+            .lock()
+            .unwrap()
+            .get(&acc_a.account_id)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .on_sync_enter = Some(Arc::new(move || {
+            let _ = multi_for_cancel.cancel_delete();
+        }));
+        let cancel_sync_res = h
+            .multi
+            .delete(
+                &["unmatched-1@icloud.com".into(), "unmatched-2@icloud.com".into()],
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(cancel_sync_res["ok"], false);
+        assert_eq!(cancel_sync_res["cancelled"], true);
+        assert_eq!(
+            cancel_sync_res["remainingEmails"],
+            json!(["unmatched-1@icloud.com", "unmatched-2@icloud.com"])
+        );
+        assert_eq!(
+            h.remotes
+                .lock()
+                .unwrap()
+                .get(&acc_b.account_id)
+                .unwrap()
+                .lock()
+                .unwrap()
+                .syncs,
+            b_syncs_before,
+            "sync_unmatched 中途取消后不应再同步后续账号"
+        );
+        h.remotes
+            .lock()
+            .unwrap()
+            .get(&acc_a.account_id)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .on_sync_enter = None;
+
+        // 5. 并发发起第二个跨账号 delete 必须返回 RESOURCE_BUSY
+        h.remotes
+            .lock()
+            .unwrap()
+            .get(&acc_b.account_id)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .delete_delay_ms = 120;
+        let m_bg = Arc::clone(&h.multi);
+        let first_del = tokio::spawn(async move {
+            m_bg.delete(&["eb1@icloud.com".into()], Some(false), None, None)
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let second_err = h
+            .multi
+            .delete(&["ea1@icloud.com".into()], Some(false), None, None)
+            .await
+            .unwrap_err();
+        assert_eq!(second_err.code, codes::RESOURCE_BUSY);
+        first_del.await.unwrap().unwrap();
+
+        // 6. purge_profile=false 保留磁盘目录；移除全部账号后重启不复活旧账号
+        let dir_a = resolve_icloud_profile_dir(&h.dir, &acc_a.profile_rel).unwrap();
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::write(dir_a.join("keep.txt"), "keep").unwrap();
+        h.multi.remove_account(&acc_a.account_id, false).unwrap();
+        assert!(dir_a.exists(), "purge_profile=false 必须保留磁盘 Profile 目录");
+        h.multi.remove_account(&acc_b.account_id, true).unwrap();
+        assert!(h.multi.overview().accounts.is_empty());
+        h.multi.shutdown().await;
+
+        let h2 = make_multi_harness(Arc::clone(&repo), Arc::clone(&now), Some(2));
+        assert!(
+            h2.multi.overview().accounts.is_empty(),
+            "清空全部账号后重启不得复活旧账号"
+        );
+        h2.multi.shutdown().await;
+        let _ = std::fs::remove_dir_all(&h.dir);
+        let _ = std::fs::remove_dir_all(&h2.dir);
+    }
+
+    #[tokio::test]
+    async fn review_regression_cancel_delete_live_progress_and_semaphore_wait_wakes_on_stop_or_drain(
+    ) {
+        let now_val = 1_798_300_000_000i64;
+        let now = Arc::new(AtomicI64::new(now_val));
+        let repo = Arc::new(Mutex::new(
+            KeeperRepository::open_in_memory(Some("multi-review-reg")).unwrap(),
+        ));
+        // 并发信号量设为 1，便于精确测试排队等待唤醒
+        let h = make_multi_harness(Arc::clone(&repo), Arc::clone(&now), Some(1));
+
+        let acc_a = h.multi.add_account("主号 A").unwrap();
+        let acc_b = h.multi.add_account("副号 B").unwrap();
+
+        let mk_email = |id: &str, email: &str| IcloudEmailDto {
+            id: id.into(),
+            email: email.into(),
+            label: "G".into(),
+            cloud_note: String::new(),
+            local_note: String::new(),
+            usage: "unused".into(),
+            remote_state: "active".into(),
+            created_at: ms_to_iso(Some(now_val - 2_000)).unwrap(),
+        };
+
+        {
+            let mut remotes = h.remotes.lock().unwrap();
+            remotes.insert(
+                acc_a.account_id.clone(),
+                Arc::new(Mutex::new(MockRemote::new(
+                    "rev-a",
+                    vec![
+                        mk_email("ra-1", "ra1@icloud.com"),
+                        mk_email("ra-2", "ra2@icloud.com"),
+                        mk_email("ra-3", "ra3@icloud.com"),
+                    ],
+                ))),
+            );
+            remotes.insert(
+                acc_b.account_id.clone(),
+                Arc::new(Mutex::new(MockRemote::new(
+                    "rev-b",
+                    vec![mk_email("rb-1", "rb1@icloud.com")],
+                ))),
+            );
+        }
+        h.multi.sync(&acc_a.account_id, None).await.unwrap();
+        h.multi.sync(&acc_b.account_id, None).await.unwrap();
+
+        // 1. 在账号 A 删除第 2 个邮箱（ra2）时触发 cancel_delete：
+        //    - cancelling 补丁必须携带实时 processed=1, count=1, currentEmail="ra2@icloud.com", remainingEmails=["ra2","ra3","rb1"]
+        //    - 批量删除期间 is_delete_active / is_any_active 为 true，且 remove_account 返回 RESOURCE_BUSY
+        let multi_for_hook = Arc::clone(&h.multi);
+        let acc_b_id_for_hook = acc_b.account_id.clone();
+        let saw_active_and_busy = Arc::new(AtomicBool::new(false));
+        let saw_flag = Arc::clone(&saw_active_and_busy);
+        h.remotes
+            .lock()
+            .unwrap()
+            .get(&acc_a.account_id)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .on_delete_enter = Some(Arc::new(move |email| {
+            if email == "ra2@icloud.com" {
+                let remove_err = multi_for_hook
+                    .remove_account(&acc_b_id_for_hook, false)
+                    .unwrap_err();
+                if multi_for_hook.is_delete_active()
+                    && multi_for_hook.is_any_active()
+                    && remove_err.code == codes::RESOURCE_BUSY
+                {
+                    saw_flag.store(true, Ordering::SeqCst);
+                }
+                let _ = multi_for_hook.cancel_delete();
+            }
+        }));
+
+        let patches: Arc<Mutex<Vec<IcloudDeleteProgress>>> = Arc::new(Mutex::new(Vec::new()));
+        let cb: DeleteProgressFn = {
+            let p = Arc::clone(&patches);
+            Arc::new(move |patch| p.lock().unwrap().push(patch))
+        };
+        let res = h
+            .multi
+            .delete(
+                &[
+                    "ra1@icloud.com".into(),
+                    "ra2@icloud.com".into(),
+                    "ra3@icloud.com".into(),
+                    "rb1@icloud.com".into(),
+                ],
+                Some(false),
+                None,
+                Some(cb),
+            )
+            .await
+            .unwrap();
+        assert!(saw_active_and_busy.load(Ordering::SeqCst));
+        assert!(!h.multi.is_delete_active());
+        assert_eq!(res["cancelled"], true);
+        assert_eq!(res["processed"], 2);
+        assert_eq!(res["count"], 2);
+        assert_eq!(
+            res["remainingEmails"],
+            json!(["ra3@icloud.com", "rb1@icloud.com"])
+        );
+
+        let cancelling_patch = patches
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|p| p.stage == "cancelling" && p.message.contains("正在停止批量删除"))
+            .cloned()
+            .expect("cancel_delete 必须推送 cancelling 进度补丁");
+        assert_eq!(cancelling_patch.result["processed"], 1);
+        assert_eq!(cancelling_patch.result["count"], 1);
+        assert_eq!(cancelling_patch.result["skipped"], 0);
+        assert_eq!(cancelling_patch.result["currentAccountName"], "主号 A");
+        assert_eq!(cancelling_patch.result["currentEmail"], "ra2@icloud.com");
+        assert_eq!(
+            cancelling_patch.result["remainingEmails"],
+            json!(["ra2@icloud.com", "ra3@icloud.com", "rb1@icloud.com"])
+        );
+
+        // 2. 后台信号量（permits=1）被账号 A 长时间占用时，账号 B 的 tick 排队等待：
+        //    对账号 B 调用 stop() 必须立即唤醒退出排队，无需等待账号 A 释放信号量
+        for aid in [&acc_a.account_id, &acc_b.account_id] {
+            h.multi
+                .save_config(
+                    aid,
+                    &json!({
+                        "enabled": true,
+                        "mode": "single",
+                        "batchSize": 1,
+                        "intervalMinutes": 30,
+                        "label": "G",
+                        "note": "",
+                        "networkMode": "direct"
+                    }),
+                )
+                .unwrap();
+        }
+        now.fetch_add(HOUR_MS, Ordering::SeqCst);
+        h.remotes
+            .lock()
+            .unwrap()
+            .get(&acc_a.account_id)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .create_delay_ms = 350;
+
+        let m_a = Arc::clone(&h.multi);
+        let id_a = acc_a.account_id.clone();
+        let t_a = tokio::spawn(async move { m_a.tick_account(&id_a).await.unwrap() });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        let m_b = Arc::clone(&h.multi);
+        let id_b = acc_b.account_id.clone();
+        let t_b = tokio::spawn(async move { m_b.tick_account(&id_b).await.unwrap() });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        // 此时账号 A 仍在持锁，立即停止账号 B -> t_b 必须在极短时间内退出且 creates == 0
+        h.multi.stop(&acc_b.account_id).unwrap();
+        tokio::time::timeout(Duration::from_millis(120), t_b)
+            .await
+            .expect("stop() 必须立即唤醒等待信号量的后台 tick")
+            .unwrap();
+        assert_eq!(
+            h.remotes
+                .lock()
+                .unwrap()
+                .get(&acc_b.account_id)
+                .unwrap()
+                .lock()
+                .unwrap()
+                .creates,
+            0
+        );
+        t_a.await.unwrap();
+
+        h.multi.shutdown().await;
+        let _ = std::fs::remove_dir_all(&h.dir);
+    }
+
+    #[tokio::test]
+    async fn review2_regression_field_rollback_account_b_failure_sync_cancel_message_and_concurrent_add(
+    ) {
+        let now_val = 1_798_400_000_000i64;
+        let now = Arc::new(AtomicI64::new(now_val));
+        let repo = Arc::new(Mutex::new(
+            KeeperRepository::open_in_memory(Some("multi-review2")).unwrap(),
+        ));
+        let h = make_multi_harness(Arc::clone(&repo), Arc::clone(&now), Some(2));
+
+        // 1. 并发 add_account 必须生成严格递增且互不重复的 sort_order 与唯一 account_id
+        let mut add_handles = Vec::new();
+        for idx in 0..4 {
+            let m = Arc::clone(&h.multi);
+            add_handles.push(tokio::task::spawn_blocking(move || {
+                m.add_account(&format!("并发号 {idx}")).unwrap()
+            }));
+        }
+        let mut added = Vec::new();
+        for handle in add_handles {
+            added.push(handle.await.unwrap());
+        }
+        let mut orders: Vec<i32> = added.iter().map(|a| a.sort_order).collect();
+        orders.sort_unstable();
+        assert_eq!(orders, vec![0, 1, 2, 3]);
+
+        let acc_a = added[0].clone();
+        let acc_b = added[1].clone();
+        let mk_email = |id: &str, email: &str| IcloudEmailDto {
+            id: id.into(),
+            email: email.into(),
+            label: "G".into(),
+            cloud_note: String::new(),
+            local_note: String::new(),
+            usage: "unknown".into(),
+            remote_state: "active".into(),
+            created_at: ms_to_iso(Some(now_val - 2_000)).unwrap(),
+        };
+        {
+            let mut remotes = h.remotes.lock().unwrap();
+            remotes.insert(
+                acc_a.account_id.clone(),
+                Arc::new(Mutex::new(MockRemote::new(
+                    "r2-a",
+                    vec![mk_email("r2a-1", "r2a1@icloud.com")],
+                ))),
+            );
+            remotes.insert(
+                acc_b.account_id.clone(),
+                Arc::new(Mutex::new(MockRemote::new(
+                    "r2-b",
+                    vec![mk_email("r2b-1", "r2b1@icloud.com")],
+                ))),
+            );
+        }
+        h.multi.sync(&acc_a.account_id, None).await.unwrap();
+        h.multi.sync(&acc_b.account_id, None).await.unwrap();
+
+        // 2. 字段级回滚：只读数据库下 update_local 失败仅回滚 usage/local_note，绝不破坏已有 pending_create
+        let worker_a = h.multi.get_worker(&acc_a.account_id).unwrap();
+        {
+            let mut st = worker_a.state.lock().unwrap();
+            st.data.pending_create = Some(PendingCreateIntent {
+                email: "keep-intent@icloud.com".into(),
+                at: now_val,
+                confirmed: false,
+            });
+        }
+        repo.lock().unwrap().set_query_only_for_tests(true).unwrap();
+        let ro_err = h.multi.update_local(&IcloudLocalUpdateInput {
+            items: vec![IcloudUpdateLocalItem {
+                account_id: acc_a.account_id.clone(),
+                id: "r2a-1".into(),
+            }],
+            usage: Some("used".into()),
+            local_note: Some("只读应回滚".into()),
+        });
+        assert!(ro_err.is_err());
+        assert_eq!(
+            h.multi.account_state(&acc_a.account_id).unwrap().emails[0].usage,
+            "unknown"
+        );
+        assert_eq!(
+            h.multi.account_state(&acc_a.account_id).unwrap().emails[0].local_note,
+            ""
+        );
+        assert_eq!(
+            worker_a
+                .snapshot_stored_data()
+                .pending_create
+                .as_ref()
+                .map(|p| p.email.as_str()),
+            Some("keep-intent@icloud.com"),
+            "update_local 失败回滚不得覆盖其他并发字段"
+        );
+        repo.lock()
+            .unwrap()
+            .set_query_only_for_tests(false)
+            .unwrap();
+        worker_a.state.lock().unwrap().data.pending_create = None;
+
+        // 3. sync_unmatched 期间 cancel_delete：不得在非删除中的 worker 上残留“正在停止批量删除”的 last_message
+        let multi_for_cancel = Arc::clone(&h.multi);
+        h.remotes
+            .lock()
+            .unwrap()
+            .get(&acc_a.account_id)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .on_sync_enter = Some(Arc::new(move || {
+            let _ = multi_for_cancel.cancel_delete();
+        }));
+        let cancelled = h
+            .multi
+            .delete(&["ghost-sync@icloud.com".into()], None, None, None)
+            .await
+            .unwrap();
+        assert_eq!(cancelled["cancelled"], true);
+        assert!(
+            !h.multi
+                .account_state(&acc_a.account_id)
+                .unwrap()
+                .last_message
+                .contains("正在停止批量删除"),
+            "sync_unmatched 阶段取消不应覆写同步账号的 last_message"
+        );
+        h.remotes
+            .lock()
+            .unwrap()
+            .get(&acc_a.account_id)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .on_sync_enter = None;
+
+        // 4. 账号 A 删除成功后账号 B 同步失败：最后进度补丁必须保留 A 的已完成进度与仅剩 B 的 remainingEmails
+        h.remotes
+            .lock()
+            .unwrap()
+            .get(&acc_b.account_id)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .sync_error = Some(IcloudError::new("auth", "账号 B 登录已失效"));
+        let patches: Arc<Mutex<Vec<IcloudDeleteProgress>>> = Arc::new(Mutex::new(Vec::new()));
+        let cb: DeleteProgressFn = {
+            let p = Arc::clone(&patches);
+            Arc::new(move |patch| p.lock().unwrap().push(patch))
+        };
+        let err = h
+            .multi
+            .delete(
+                &["r2a1@icloud.com".into(), "r2b1@icloud.com".into()],
+                Some(false),
+                None,
+                Some(cb),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.message.contains("登录已失效"));
+        let last = patches.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(last.result["processed"], 1);
+        assert_eq!(last.result["count"], 1);
+        assert_eq!(last.result["currentAccountId"], acc_b.account_id);
+        assert_eq!(last.result["remainingEmails"], json!(["r2b1@icloud.com"]));
+
+        // 5. 排空期即使账号未启用，独立 worker.run_now() 仍应优先返回 AGENT_DRAINING
+        h.multi.stop(&acc_a.account_id).unwrap();
+        h.multi.set_draining(true);
+        assert_eq!(
+            worker_a.run_now(None).await.unwrap_err().code,
+            codes::AGENT_DRAINING
+        );
+
+        h.multi.shutdown().await;
+        let _ = std::fs::remove_dir_all(&h.dir);
+    }
+
+    #[tokio::test]
+    async fn review3_regression_draining_mid_tick_linearized_writes_stale_close_and_drain_delete() {
+        let now_val = 1_798_500_000_000i64;
+        let now = Arc::new(AtomicI64::new(now_val));
+        let repo = Arc::new(Mutex::new(
+            KeeperRepository::open_in_memory(Some("multi-review3")).unwrap(),
+        ));
+        let h = make_multi_harness(Arc::clone(&repo), Arc::clone(&now), Some(2));
+
+        let acc_a = h.multi.add_account("三审主号").unwrap();
+        let mk_email = |id: &str, email: &str| IcloudEmailDto {
+            id: id.into(),
+            email: email.into(),
+            label: "G".into(),
+            cloud_note: String::new(),
+            local_note: String::new(),
+            usage: "unknown".into(),
+            remote_state: "active".into(),
+            created_at: ms_to_iso(Some(now_val - 2_000)).unwrap(),
+        };
+        {
+            let mut remotes = h.remotes.lock().unwrap();
+            remotes.insert(
+                acc_a.account_id.clone(),
+                Arc::new(Mutex::new(MockRemote::new(
+                    "r3-a",
+                    vec![mk_email("r3a-1", "r3a1@icloud.com")],
+                ))),
+            );
+        }
+        h.multi.sync(&acc_a.account_id, None).await.unwrap();
+        h.multi
+            .save_config(
+                &acc_a.account_id,
+                &json!({
+                    "enabled": true,
+                    "mode": "single",
+                    "batchSize": 1,
+                    "intervalMinutes": 30,
+                    "label": "G",
+                    "note": "",
+                    "networkMode": "direct"
+                }),
+            )
+            .unwrap();
+
+        // 1. 调度器在途执行 tick() 期间触发 set_draining(true)：不得粗暴 abort 泄漏浏览器，须收尾并停泊等待恢复
+        now.fetch_add(HOUR_MS, Ordering::SeqCst);
+        let entered = Arc::new(AtomicBool::new(false));
+        let exited = Arc::new(AtomicBool::new(false));
+        {
+            let remotes = h.remotes.lock().unwrap();
+            let mut ra = remotes.get(&acc_a.account_id).unwrap().lock().unwrap();
+            ra.create_delay_ms = 120;
+            let m_drain = Arc::clone(&h.multi);
+            let entered_flag = Arc::clone(&entered);
+            ra.on_create_enter = Some(Arc::new(move || {
+                entered_flag.store(true, Ordering::SeqCst);
+                // 20ms 后触发 set_draining(true)，精确命中 browser.create().await 挂起窗口，验证不会粗暴 abort 泄漏浏览器
+                let m = Arc::clone(&m_drain);
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    m.set_draining(true);
+                });
+            }));
+            let exited_flag = Arc::clone(&exited);
+            ra.on_create_exit = Some(Arc::new(move || {
+                exited_flag.store(true, Ordering::SeqCst);
+            }));
+        }
+        h.multi.start_scheduler();
+        let worker_a = h.multi.get_worker(&acc_a.account_id).unwrap();
+
+        // 等待调度器触发 tick -> create 进入并完整收尾（最长 3s）
+        let mut converged = false;
+        for _ in 0..60 {
+            if exited.load(Ordering::SeqCst) && !worker_a.is_busy() {
+                converged = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(entered.load(Ordering::SeqCst), "调度器应已进入 tick 创建");
+        assert!(converged, "set_draining(true) 不得粗暴 abort 在途 tick，必须优雅收尾");
+        assert!(
+            worker_a.worker.lock().await.is_none(),
+            "优雅收尾后不得泄漏 owned worker 浏览器句柄"
+        );
+        assert!(
+            worker_a.scheduler_running.load(Ordering::SeqCst),
+            "排空期调度器应停泊保持存活以便无竞态恢复"
+        );
+        assert_eq!(
+            h.remotes
+                .lock()
+                .unwrap()
+                .get(&acc_a.account_id)
+                .unwrap()
+                .lock()
+                .unwrap()
+                .creates,
+            1
+        );
+
+        // 恢复排空并清理回调
+        {
+            let remotes = h.remotes.lock().unwrap();
+            let mut ra = remotes.get(&acc_a.account_id).unwrap().lock().unwrap();
+            ra.create_delay_ms = 0;
+            ra.on_create_enter = None;
+            ra.on_create_exit = None;
+        }
+        h.multi.set_draining(false);
+        assert!(worker_a.scheduler_running.load(Ordering::SeqCst));
+
+        // 2. 并发 rename_account 必须严格线性化，内存 display_name 与 SQLite 记录绝不分叉
+        let mut rename_handles = Vec::new();
+        for idx in 0..8 {
+            let m = Arc::clone(&h.multi);
+            let aid = acc_a.account_id.clone();
+            rename_handles.push(tokio::task::spawn_blocking(move || {
+                m.rename_account(&aid, &format!("并发重命名-{idx}")).unwrap()
+            }));
+        }
+        for handle in rename_handles {
+            handle.await.unwrap();
+        }
+        let mem_name = h.multi.account_state(&acc_a.account_id).unwrap().display_name;
+        let db_name = repo
+            .lock()
+            .unwrap()
+            .get_icloud_account(&acc_a.account_id)
+            .unwrap()
+            .unwrap()
+            .display_name;
+        assert_eq!(mem_name, db_name, "并发重命名后内存与数据库显示名必须一致");
+
+        // 3. 并发 update_local 与 create(before_submit) 序列化落盘，互不覆盖持久状态
+        now.fetch_add(2 * HOUR_MS, Ordering::SeqCst);
+        h.remotes
+            .lock()
+            .unwrap()
+            .get(&acc_a.account_id)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .create_delay_ms = 60;
+        let m_create = Arc::clone(&h.multi);
+        let aid_c = acc_a.account_id.clone();
+        let create_task = tokio::spawn(async move { m_create.create(&aid_c, None).await });
+        for step in 0..10 {
+            let _ = h.multi.update_local(&IcloudLocalUpdateInput {
+                items: vec![IcloudUpdateLocalItem {
+                    account_id: acc_a.account_id.clone(),
+                    id: "r3a-1".into(),
+                }],
+                usage: Some("used".into()),
+                local_note: Some(format!("note-{step}")),
+            });
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        create_task.await.unwrap().unwrap();
+        let persisted: IcloudStoredData = serde_json::from_str(
+            &repo
+                .lock()
+                .unwrap()
+                .get_icloud_account(&acc_a.account_id)
+                .unwrap()
+                .unwrap()
+                .data_json,
+        )
+        .unwrap();
+        let updated_row = persisted
+            .emails
+            .iter()
+            .find(|e| e.id == "r3a-1")
+            .expect("r3a-1 必须存在于持久化列表中");
+        assert_eq!(updated_row.usage, "used");
+        assert_eq!(updated_row.local_note, "note-9");
+        assert!(
+            persisted.emails.len() >= 3,
+            "并发 update_local 不得丢失同时创建成功的邮箱"
+        );
+
+        // 4. 旧浏览器实例触发延迟 on_closed 不得误关新打开的手动浏览器
+        type CloseHookList = Arc<Mutex<Vec<Arc<dyn Fn() + Send + Sync>>>>;
+        let captured_closes: CloseHookList = Arc::new(Mutex::new(Vec::new()));
+        let closes_for_factory = Arc::clone(&captured_closes);
+        let clock_standalone: ClockFn = Arc::new(move || now_val);
+        let remote_standalone = Arc::new(Mutex::new(MockRemote::new("r3-manual", vec![])));
+        let remote_for_factory = Arc::clone(&remote_standalone);
+        let clock_for_factory = Arc::clone(&clock_standalone);
+        let standalone_repo = Arc::new(Mutex::new(
+            KeeperRepository::open_in_memory(Some("r3-stale-close")).unwrap(),
+        ));
+        let (tx_s, _) = broadcast::channel(32);
+        let browser_runs_s = Arc::new(BrowserRunRegistry::new(tx_s.clone()));
+        let dir_s = std::env::temp_dir().join(format!("icloud-r3-stale-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir_s).unwrap();
+        let proxies_s = Arc::new(ProxyManager::new(
+            Arc::clone(&standalone_repo),
+            dir_s.clone(),
+            dir_s.clone(),
+            dir_s.clone(),
+        ));
+        let launcher_s = Arc::new(BrowserLauncher::new(
+            Arc::clone(&browser_runs_s),
+            Arc::new(HeadlessIdentityCache::default()),
+            Arc::clone(&standalone_repo),
+            SealingBox::from_master_key(&MasterKey::generate()),
+            proxies_s,
+            dir_s.clone(),
+        ));
+        let manual_worker = IcloudAccountWorker::new(IcloudAccountWorkerOptions {
+            account_id: "icloud_manual_test".into(),
+            display_name: "手动窗口测试".into(),
+            sort_order: 0,
+            profile_rel: "icloud-profiles/icloud_manual_test".into(),
+            created_at: now_val,
+            initial_data: None,
+            repo: standalone_repo,
+            browser_runs: browser_runs_s,
+            launcher: launcher_s,
+            events_tx: tx_s,
+            data_dir: dir_s.clone(),
+            endpoints: IcloudEndpointConfig::default(),
+            background_semaphore: None,
+            on_changed: None,
+            clock: Some(clock_standalone),
+            browser_factory: Some(Arc::new(move |hooks| {
+                closes_for_factory
+                    .lock()
+                    .unwrap()
+                    .push(Arc::clone(&hooks.on_closed));
+                Arc::new(MockDriver {
+                    remote: Arc::clone(&remote_for_factory),
+                    hooks,
+                    clock: Arc::clone(&clock_for_factory),
+                    seq: AtomicU64::new(0),
+                })
+            })),
+        });
+        manual_worker.open(None).await.unwrap();
+        manual_worker.close().await.unwrap();
+        manual_worker.open(None).await.unwrap();
+        assert!(manual_worker.is_browser_open());
+        let hooks_snapshot = captured_closes.lock().unwrap().clone();
+        assert_eq!(hooks_snapshot.len(), 2);
+        // 触发第 1 个已关闭旧浏览器的 on_closed：不得误关第 2 个新手动窗口
+        (hooks_snapshot[0])();
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert!(
+            manual_worker.is_browser_open(),
+            "旧浏览器延迟触发的 on_closed 不得误关新手动窗口"
+        );
+        // 触发第 2 个当前手动浏览器的 on_closed：应正确释放句柄
+        (hooks_snapshot[1])();
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert!(
+            !manual_worker.is_browser_open(),
+            "当前手动浏览器的 on_closed 应正确关闭并复位 browser_open"
+        );
+        manual_worker.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir_s);
+
+        // 5. 批量删除预同步阶段触发 cancel_all_sync（同时置 draining + cancel_flag）：必须返回 CANCELLED 错误而非 Ok(cancelled)
+        let m_stop_all = Arc::clone(&h.multi);
+        h.remotes
+            .lock()
+            .unwrap()
+            .get(&acc_a.account_id)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .on_sync_enter = Some(Arc::new(move || {
+            m_stop_all.cancel_all_sync();
+        }));
+        let drain_del_err = h
+            .multi
+            .delete(&["r3a1@icloud.com".into()], Some(false), None, None)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            drain_del_err.code,
+            codes::CANCELLED,
+            "排空/停机信号优先于 cancel_flag，应返回 CANCELLED 错误"
+        );
+
+        h.multi.shutdown().await;
+        let _ = std::fs::remove_dir_all(&h.dir);
     }
 }

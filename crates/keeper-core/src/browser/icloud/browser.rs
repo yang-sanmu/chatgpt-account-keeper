@@ -115,6 +115,19 @@ pub fn validate_icloud_profile_rel(profile_rel: &str) -> Result<String, CoreErro
     Ok(format!("{ICLOUD_PROFILE_ROOT}/{child}"))
 }
 
+/// 将已校验的 `icloud-profiles/<child>` 相对路径安全拼接至 `data_dir` 下。
+pub fn resolve_icloud_profile_dir(
+    data_dir: &std::path::Path,
+    profile_rel: &str,
+) -> Result<PathBuf, CoreError> {
+    let normalized = validate_icloud_profile_rel(profile_rel)?;
+    let mut dir = data_dir.to_path_buf();
+    for seg in normalized.split('/') {
+        dir.push(seg);
+    }
+    Ok(dir)
+}
+
 static REAL_HME_HOST_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)^(?:p\d+-)?maildomainws\.icloud\.com(?:\.cn)?$").unwrap());
 static HME_PATH_RE: LazyLock<Regex> =

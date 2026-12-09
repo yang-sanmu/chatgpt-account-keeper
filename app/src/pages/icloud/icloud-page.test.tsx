@@ -464,3 +464,17 @@ it("shows scheduled auto-reconcile time when uncertain state has nextRunAt", () 
   expect(screen.getByText(/^下次自动核对：/)).toBeInTheDocument();
   expect(screen.getByText(/自动同步核对，期间不会重复创建/)).toBeInTheDocument();
 });
+
+it("restores a valid batchSize when switching away from batch mode after clearing the input", async () => {
+  const user = userEvent.setup();
+  let submitted: Record<string, unknown> | undefined;
+  tauri.onMethod("icloud.saveConfig", params => { submitted = params; return { ...initial, config: params }; });
+  render(<IcloudPage />);
+  await user.click(screen.getByRole("button", { name: "申请设置" }));
+  await user.selectOptions(screen.getByLabelText("申请模式"), "batch");
+  await user.clear(screen.getByLabelText("每轮申请数量"));
+  await user.selectOptions(screen.getByLabelText("申请模式"), "until_limit");
+  await user.click(screen.getByRole("switch", { name: "自动申请 · 持续申请" }));
+  await user.click(screen.getByRole("button", { name: "保存设置" }));
+  await waitFor(() => expect(submitted).toMatchObject({ enabled: true, mode: "until_limit", batchSize: 5, intervalMinutes: 60 }));
+});

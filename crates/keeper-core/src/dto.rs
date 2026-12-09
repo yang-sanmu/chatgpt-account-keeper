@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::error::ApiError;
 use crate::network::{
@@ -11,7 +11,7 @@ use crate::network::{
 };
 
 /// 与 JavaScript/JSON 数值精度完全对齐的通用 JSON 值（不暴露 64 位整型枚举给 TypeScript）。
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(untagged)]
 #[cfg_attr(feature = "specta", derive(specta::Type))]
 pub enum JsonValue {
@@ -21,6 +21,35 @@ pub enum JsonValue {
     String(String),
     Array(Vec<JsonValue>),
     Object(BTreeMap<String, JsonValue>),
+}
+
+impl Serialize for JsonValue {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        match self {
+            Self::Null => serializer.serialize_unit(),
+            Self::Bool(b) => serializer.serialize_bool(*b),
+            Self::Number(n) => {
+                // JS 安全整数范围内的无小数数值按整数序列化，避免 `JsonValue -> serde_json::Value`
+                // 往返时把整数 `5` 变成浮点 `5.0`，导致下游 `Value::as_u64/as_i64` 误判失败。
+                const MAX_SAFE_INT: f64 = 9_007_199_254_740_991.0;
+                if n.is_finite() && n.fract() == 0.0 && n.abs() <= MAX_SAFE_INT {
+                    if *n >= 0.0 {
+                        serializer.serialize_u64(*n as u64)
+                    } else {
+                        serializer.serialize_i64(*n as i64)
+                    }
+                } else {
+                    serializer.serialize_f64(*n)
+                }
+            }
+            Self::String(s) => serializer.serialize_str(s),
+            Self::Array(arr) => arr.serialize(serializer),
+            Self::Object(map) => map.serialize(serializer),
+        }
+    }
 }
 
 /// 反序列化三态可选字段：
@@ -1517,4 +1546,45 @@ pub struct PrepareUpdateResultDto {
     pub open_pages: BTreeMap<String, OpenPageEntryDto>,
     pub operations: Vec<OperationDto>,
     pub blockers: Vec<ActivityBlockerDto>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn json_value_serializes_safe_integers_without_float_suffix() {
+        let input = json!({
+            "enabled": true,
+            "batchSize": 5,
+            "intervalMinutes": 61,
+            "zero": 0,
+            "negative": -42,
+            "ratio": 0.5,
+            "maxSafe": 9_007_199_254_740_991_u64,
+            "nested": [1, 2.5, null, "ok"]
+        });
+        let dto: JsonValue = serde_json::from_value(input).unwrap();
+        let roundtripped = serde_json::to_value(&dto).unwrap();
+
+        assert_eq!(roundtripped["batchSize"].as_u64(), Some(5));
+        assert_eq!(roundtripped["intervalMinutes"].as_u64(), Some(61));
+        assert_eq!(roundtripped["zero"].as_u64(), Some(0));
+        assert_eq!(roundtripped["negative"].as_i64(), Some(-42));
+        assert_eq!(roundtripped["ratio"].as_f64(), Some(0.5));
+        assert_eq!(roundtripped["ratio"].as_u64(), None);
+        assert_eq!(
+            roundtripped["maxSafe"].as_u64(),
+            Some(9_007_199_254_740_991_u64)
+        );
+        assert_eq!(roundtripped["nested"][0].as_u64(), Some(1));
+        assert_eq!(roundtripped["nested"][1].as_f64(), Some(2.5));
+        assert!(roundtripped["nested"][2].is_null());
+        assert_eq!(roundtripped["nested"][3].as_str(), Some("ok"));
+
+        // 负零应序列化为整数 0，与 JS JSON.stringify(-0) 一致
+        let neg_zero = serde_json::to_value(JsonValue::Number(-0.0)).unwrap();
+        assert_eq!(neg_zero.as_u64(), Some(0));
+    }
 }

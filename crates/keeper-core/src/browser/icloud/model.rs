@@ -246,6 +246,17 @@ pub fn iso_to_ms(iso: &str) -> Option<i64> {
         .map(|dt| (dt.unix_timestamp_nanos() / 1_000_000) as i64)
 }
 
+fn parse_bounded_u32(v: &Value, min: u32, max: u32) -> Option<u32> {
+    if let Some(n) = v.as_u64() {
+        return u32::try_from(n).ok().filter(|n| (min..=max).contains(n));
+    }
+    let f = v.as_f64()?;
+    if !f.is_finite() || f.fract() != 0.0 || f < f64::from(min) || f > f64::from(max) {
+        return None;
+    }
+    Some(f as u32)
+}
+
 /// 校验并归一化 iCloud 配置；若调用方省略 `mode` 或 `batchSize`，沿用 `previous` 的既有策略。
 pub fn validate_icloud_config(
     raw: &Value,
@@ -271,25 +282,13 @@ pub fn validate_icloud_config(
             .unwrap_or_else(|| "single".into()),
     };
     let batch_size = match obj.get("batchSize") {
-        Some(v) => {
-            let n = v
-                .as_u64()
-                .ok_or_else(|| IcloudError::new("validation", "batchSize 必须是 1 到 5 的整数"))?;
-            if !(1..=5).contains(&n) {
-                return Err(IcloudError::new(
-                    "validation",
-                    "batchSize 必须是 1 到 5 的整数",
-                ));
-            }
-            n as u32
-        }
+        Some(v) => parse_bounded_u32(v, 1, 5)
+            .ok_or_else(|| IcloudError::new("validation", "batchSize 必须是 1 到 5 的整数"))?,
         None => previous.map(|p| p.batch_size).unwrap_or(5),
     };
     let interval_minutes = obj
         .get("intervalMinutes")
-        .and_then(Value::as_u64)
-        .filter(|n| (1..=1440).contains(n))
-        .map(|n| n as u32)
+        .and_then(|v| parse_bounded_u32(v, 1, 1440))
         .ok_or_else(|| IcloudError::new("validation", "intervalMinutes 必须是 1 到 1440 的整数"))?;
     let raw_label = obj
         .get("label")
@@ -854,5 +853,90 @@ mod tests {
             }
         });
         assert!(parse_icloud_list(&dup_email).is_err());
+    }
+
+    #[test]
+    fn validate_icloud_config_accepts_json_value_roundtrip_and_integral_floats() {
+        // 模拟 Tauri 命令 core_icloud_save_config 的完整反序列化 -> 序列化链路
+        let raw_ipc = json!({
+            "enabled": true,
+            "mode": "until_limit",
+            "batchSize": 5,
+            "intervalMinutes": 61,
+            "label": "G",
+            "note": "",
+            "networkMode": "direct"
+        });
+        let dto: crate::dto::JsonValue = serde_json::from_value(raw_ipc).unwrap();
+        let val = serde_json::to_value(&dto).unwrap();
+        let cfg = validate_icloud_config(&val, None).unwrap();
+        assert!(cfg.enabled);
+        assert_eq!(cfg.mode, "until_limit");
+        assert_eq!(cfg.batch_size, 5);
+        assert_eq!(cfg.interval_minutes, 61);
+
+        // 直接传入带小数位 0 的浮点整数（如 5.0 / 61.0）也应通过，非整数或越界必须拒绝
+        let float_int = validate_icloud_config(
+            &json!({
+                "enabled": true,
+                "mode": "batch",
+                "batchSize": 5.0,
+                "intervalMinutes": 61.0,
+                "label": "G",
+                "note": "",
+                "networkMode": "direct"
+            }),
+            None,
+        )
+        .unwrap();
+        assert_eq!(float_int.batch_size, 5);
+        assert_eq!(float_int.interval_minutes, 61);
+
+        for bad_batch in [
+            json!(0),
+            json!(6),
+            json!(2.5),
+            json!(-1.0),
+            json!("5"),
+            json!(null),
+        ] {
+            let err = validate_icloud_config(
+                &json!({
+                    "enabled": true,
+                    "mode": "batch",
+                    "batchSize": bad_batch,
+                    "intervalMinutes": 60,
+                    "label": "G",
+                    "note": "",
+                    "networkMode": "direct"
+                }),
+                None,
+            )
+            .unwrap_err();
+            assert_eq!(err.message, "batchSize 必须是 1 到 5 的整数");
+        }
+
+        for bad_interval in [
+            json!(0.0),
+            json!(1441.0),
+            json!(15.5),
+            json!("60"),
+            json!(null),
+        ] {
+            let err = validate_icloud_config(
+                &json!({
+                    "enabled": true,
+                    "mode": "single",
+                    "batchSize": 5,
+                    "intervalMinutes": bad_interval,
+                    "label": "G",
+                    "note": "",
+                    "networkMode": "direct"
+                }),
+                None,
+            )
+            .unwrap_err();
+            assert_eq!(err.message, "intervalMinutes 必须是 1 到 1440 的整数");
+        }
     }
 }

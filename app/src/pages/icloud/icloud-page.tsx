@@ -834,7 +834,7 @@ export function IcloudPage() {
                   value={mode}
                   onChange={event => change({
                     mode: event.target.value as IcloudConfig["mode"],
-                    batchSize: draft.batchSize ?? 5,
+                    batchSize: typeof draft.batchSize === "number" && Number.isInteger(draft.batchSize) && draft.batchSize >= 1 && draft.batchSize <= 5 ? draft.batchSize : (state?.config.batchSize ?? 5),
                     ...(mode === "single" && event.target.value !== "single" && draft.intervalMinutes === 15 ? { intervalMinutes: 60 } : {}),
                   })}
                 >

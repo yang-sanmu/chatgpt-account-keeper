@@ -1,4 +1,4 @@
-//! SQLite Schema v1..v19 迁移与校验和账本（含 v14 特例）。
+//! SQLite Schema v1..v20 迁移与校验和账本（含 v14 特例）。
 //!
 //! 严格逐字节对齐 `src/persistence/schema.js` 与 `sqliteRepository.js`。
 
@@ -7,7 +7,7 @@ use sha2::{Digest, Sha256};
 
 use crate::error::{codes, CoreError};
 
-pub const SCHEMA_VERSION: u32 = 19;
+pub const SCHEMA_VERSION: u32 = 20;
 
 /// 开发期某版曾将 `link_revision` 列直接写进 v14。仅兼容这一条已知校验和。
 pub const V14_WITH_LINK_REVISION_CHECKSUM: &str =
@@ -126,6 +126,11 @@ pub const MIGRATIONS: &[MigrationDef] = &[
         name: "temporary-windows-trash-and-homepage-presets",
         sql: include_str!("../../migrations/v19.sql"),
     },
+    MigrationDef {
+        version: 20,
+        name: "icloud-multi-accounts",
+        sql: include_str!("../../migrations/v20.sql"),
+    },
 ];
 
 pub fn sha256_hex(sql: &str) -> String {
@@ -137,7 +142,7 @@ pub fn get_schema_version(conn: &Connection) -> Result<u32, CoreError> {
     Ok(version)
 }
 
-/// 按顺序校验账本并执行尚未应用的迁移至 `SCHEMA_VERSION`（19）。
+/// 按顺序校验账本并执行尚未应用的迁移至 `SCHEMA_VERSION`（20）。
 pub fn apply_migrations(
     conn: &mut Connection,
     now_iso: &str,
@@ -306,8 +311,10 @@ mod tests {
     #[test]
     fn all_19_migrations_match_node_checksums_byte_for_byte() {
         assert_eq!(MIGRATIONS.len(), SCHEMA_VERSION as usize);
-        assert_eq!(EXPECTED_NODE_CHECKSUMS.len(), MIGRATIONS.len());
-        for (migration, &(version, expected)) in MIGRATIONS.iter().zip(EXPECTED_NODE_CHECKSUMS) {
+        assert_eq!(EXPECTED_NODE_CHECKSUMS.len(), 19);
+        for (migration, &(version, expected)) in
+            MIGRATIONS[..19].iter().zip(EXPECTED_NODE_CHECKSUMS)
+        {
             assert_eq!(migration.version, version);
             assert_eq!(
                 sha256_hex(migration.sql),
@@ -315,6 +322,8 @@ mod tests {
                 "v{version:02}.sql checksum mismatch"
             );
         }
+        assert_eq!(MIGRATIONS[19].version, 20);
+        assert_eq!(MIGRATIONS[19].name, "icloud-multi-accounts");
     }
 
     #[test]
@@ -397,5 +406,49 @@ mod tests {
         .unwrap();
         let err = apply_migrations(&mut conn, "2026-12-03T00:00:00.000Z", None).unwrap_err();
         assert_eq!(err.code, codes::MIGRATION_CHECKSUM_MISMATCH);
+    }
+
+    #[test]
+    fn v19_legacy_icloud_state_auto_migrates_to_v20_icloud_accounts() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+        conn.execute_batch(MIGRATION_LEDGER_SQL).unwrap();
+
+        for migration in MIGRATIONS.iter().filter(|m| m.version <= 19) {
+            conn.execute_batch(migration.sql).unwrap();
+            let checksum = sha256_hex(migration.sql);
+            conn.execute(
+                "INSERT INTO schema_migrations VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    migration.version,
+                    migration.name,
+                    checksum,
+                    "2026-12-01T00:00:00Z",
+                    "0.3.0"
+                ],
+            )
+            .unwrap();
+        }
+        conn.pragma_update(None, "user_version", 19u32).unwrap();
+        conn.execute(
+            "INSERT INTO icloud_state(id, data_json) VALUES (1, ?1)",
+            [r#"{"status":"idle","accountKey":"k1"}"#],
+        )
+        .unwrap();
+
+        apply_migrations(&mut conn, "2026-12-09T00:00:00Z", Some("0.3.1")).unwrap();
+        assert_eq!(get_schema_version(&conn).unwrap(), SCHEMA_VERSION);
+
+        let (id, display_name, profile_rel, data_json): (String, String, String, String) = conn
+            .query_row(
+                "SELECT id, display_name, profile_rel, data_json FROM icloud_accounts WHERE id = 'icloud_primary'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(id, "icloud_primary");
+        assert_eq!(display_name, "默认 iCloud");
+        assert_eq!(profile_rel, "icloud-profiles/primary");
+        assert!(data_json.contains("k1"));
     }
 }

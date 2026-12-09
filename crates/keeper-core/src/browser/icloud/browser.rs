@@ -33,10 +33,87 @@ use crate::browser::page_scripts::{
 use crate::cdp::network::{decode_cdp_body, extract_headers_array};
 use crate::cdp::{CapturedExchange, NetworkCollector, WaitUntil};
 use crate::dto::IcloudEmailDto;
+use crate::error::CoreError;
 
 pub const ICLOUD_HOME_URL: &str = "https://www.icloud.com.cn/icloudplus/";
+pub const ICLOUD_PROFILE_ROOT: &str = "icloud-profiles";
 pub const ICLOUD_PROFILE_REL: &str = "icloud-profiles/primary";
+pub const ICLOUD_RESOURCE_PREFIX: &str = "icloud_";
 pub const ICLOUD_RESOURCE_ID: &str = "icloud_primary";
+
+const WINDOWS_RESERVED_NAMES: &[&str] = &[
+    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
+    "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+];
+
+/// 校验 iCloud 资源/账号 ID（必须以 `icloud_` 开头，且仅含 `[A-Za-z0-9_-]`，避免与 `acc_*` / `tmp_*` 冲突）。
+pub fn validate_icloud_resource_id(resource_id: &str) -> Result<String, CoreError> {
+    if resource_id.is_empty()
+        || resource_id != resource_id.trim()
+        || resource_id.len() > 128
+        || !resource_id.starts_with(ICLOUD_RESOURCE_PREFIX)
+        || resource_id.len() == ICLOUD_RESOURCE_PREFIX.len()
+        || !resource_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Err(CoreError::validation(format!(
+            "非法的 iCloud 账号/资源 ID：{resource_id}"
+        )));
+    }
+    Ok(resource_id.to_string())
+}
+
+/// 校验并规范化 iCloud Profile 相对路径（严格限定为 `icloud-profiles/<child>` 两段，防越界与 Windows 保留名）。
+pub fn validate_icloud_profile_rel(profile_rel: &str) -> Result<String, CoreError> {
+    if profile_rel.is_empty()
+        || profile_rel != profile_rel.trim()
+        || profile_rel.starts_with(['/', '\\'])
+        || profile_rel.ends_with(['/', '\\'])
+        || profile_rel.contains([':', '\0'])
+        || profile_rel.chars().any(char::is_control)
+    {
+        return Err(CoreError::validation(format!(
+            "非法的 iCloud profile 相对路径：{profile_rel}"
+        )));
+    }
+
+    let parts: Vec<&str> = profile_rel.split(['/', '\\']).collect();
+    if parts.len() != 2 || parts[0] != ICLOUD_PROFILE_ROOT {
+        return Err(CoreError::validation(format!(
+            "iCloud profile 相对路径必须位于 {ICLOUD_PROFILE_ROOT}/ 下：{profile_rel}"
+        )));
+    }
+
+    let child = parts[1];
+    if child.is_empty()
+        || child != child.trim()
+        || child.len() > 128
+        || child == "."
+        || child == ".."
+        || child.starts_with('.')
+        || child.ends_with('.')
+        || !child
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+    {
+        return Err(CoreError::validation(format!(
+            "非法的 iCloud profile 子目录名：{profile_rel}"
+        )));
+    }
+
+    let stem = child.split('.').next().unwrap_or("");
+    if WINDOWS_RESERVED_NAMES
+        .iter()
+        .any(|reserved| stem.eq_ignore_ascii_case(reserved))
+    {
+        return Err(CoreError::validation(format!(
+            "iCloud profile 子目录名不能使用系统保留名称：{profile_rel}"
+        )));
+    }
+
+    Ok(format!("{ICLOUD_PROFILE_ROOT}/{child}"))
+}
 
 static REAL_HME_HOST_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)^(?:p\d+-)?maildomainws\.icloud\.com(?:\.cn)?$").unwrap());
@@ -188,6 +265,8 @@ struct ActiveCdpSession {
 pub struct CdpIcloudBrowser {
     launcher: Arc<BrowserLauncher>,
     data_dir: PathBuf,
+    resource_id: String,
+    profile_rel: String,
     endpoints: IcloudEndpointConfig,
     hooks: IcloudBrowserHooks,
     sequence: Arc<AtomicU64>,
@@ -203,9 +282,29 @@ impl CdpIcloudBrowser {
         endpoints: IcloudEndpointConfig,
         hooks: IcloudBrowserHooks,
     ) -> Self {
+        Self::new_for_account(
+            launcher,
+            data_dir,
+            ICLOUD_RESOURCE_ID.to_string(),
+            ICLOUD_PROFILE_REL.to_string(),
+            endpoints,
+            hooks,
+        )
+    }
+
+    pub fn new_for_account(
+        launcher: Arc<BrowserLauncher>,
+        data_dir: PathBuf,
+        resource_id: impl Into<String>,
+        profile_rel: impl Into<String>,
+        endpoints: IcloudEndpointConfig,
+        hooks: IcloudBrowserHooks,
+    ) -> Self {
         Self {
             launcher,
             data_dir,
+            resource_id: resource_id.into(),
+            profile_rel: profile_rel.into(),
             endpoints,
             hooks,
             sequence: Arc::new(AtomicU64::new(0)),
@@ -224,6 +323,14 @@ impl CdpIcloudBrowser {
             })),
             session: tokio::sync::Mutex::new(None),
         }
+    }
+
+    pub fn resource_id(&self) -> &str {
+        &self.resource_id
+    }
+
+    pub fn profile_rel(&self) -> &str {
+        &self.profile_rel
     }
 
     async fn eval_hme(
@@ -1119,6 +1226,8 @@ impl IcloudBrowserDriver for CdpIcloudBrowser {
             let spec = self
                 .launcher
                 .prepare_icloud_spec(
+                    &self.resource_id,
+                    &self.profile_rel,
                     &config.network_mode,
                     !headed,
                     operation_id,

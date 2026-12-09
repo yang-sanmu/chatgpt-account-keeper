@@ -372,6 +372,8 @@ impl BrowserLauncher {
     /// 为 iCloud 隐私邮箱解析启动规格（支持 `direct` / `system` / `inherit` 三种网络模式与 `zh-CN` 语言环境）。
     pub async fn prepare_icloud_spec(
         &self,
+        resource_id: &str,
+        profile_rel: &str,
         network_mode: &str,
         headless: bool,
         operation_id: Option<String>,
@@ -385,7 +387,9 @@ impl BrowserLauncher {
                 false,
             ));
         }
-        if let Some(reason) = self.runs.is_quarantined("icloud_primary") {
+        let resource_id =
+            crate::browser::icloud::validate_icloud_resource_id(resource_id)?;
+        if let Some(reason) = self.runs.is_quarantined(&resource_id) {
             return Err(CoreError::new(
                 codes::PROFILE_IN_USE,
                 format!("iCloud 上一次浏览器进程未能确认回收，已暂时隔离：{reason}"),
@@ -393,8 +397,10 @@ impl BrowserLauncher {
             ));
         }
 
-        let user_data_dir = user_data_dir_override
-            .unwrap_or_else(|| self.data_dir.join("icloud-profiles").join("primary"));
+        let user_data_dir = match user_data_dir_override {
+            Some(dir) => dir,
+            None => resolve_icloud_profile_dir(&self.data_dir, profile_rel)?,
+        };
         std::fs::create_dir_all(&user_data_dir)
             .map_err(|e| CoreError::internal(format!("创建 iCloud Profile 目录失败：{e}")))?;
 
@@ -474,7 +480,7 @@ impl BrowserLauncher {
         };
 
         Ok(LaunchSpec {
-            account_id: "icloud_primary".into(),
+            account_id: resource_id,
             operation_id,
             purpose: "icloud".into(),
             effective_source: Some("manual".into()),
@@ -1202,6 +1208,73 @@ fn remove_running_env(map: &RunningEnvMap, account_id: &str, run_id: &str) {
             if list.is_empty() {
                 guard.remove(account_id);
             }
+        }
+    }
+}
+
+fn resolve_icloud_profile_dir(data_dir: &Path, profile_rel: &str) -> Result<PathBuf, CoreError> {
+    let normalized = crate::browser::icloud::validate_icloud_profile_rel(profile_rel)?;
+    let mut dir = data_dir.to_path_buf();
+    for seg in normalized.split('/') {
+        dir.push(seg);
+    }
+    Ok(dir)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::browser::icloud::validate_icloud_resource_id;
+
+    #[test]
+    fn resolve_icloud_profile_dir_rejects_traversal_and_joins_segments() {
+        let base = PathBuf::from("data_root");
+        assert_eq!(
+            resolve_icloud_profile_dir(&base, "icloud-profiles/primary").unwrap(),
+            base.join("icloud-profiles").join("primary")
+        );
+        assert_eq!(
+            resolve_icloud_profile_dir(&base, "icloud-profiles\\icloud_us").unwrap(),
+            base.join("icloud-profiles").join("icloud_us")
+        );
+        for bad in [
+            "",
+            "   ",
+            "/abs",
+            "\\abs",
+            "C:\\abs",
+            "../escape",
+            "profiles/acc_1",
+            "icloud-profiles",
+            "icloud-profiles/",
+            "icloud-profiles/.",
+            "icloud-profiles/..",
+            "icloud-profiles/.. ",
+            "icloud-profiles/foo.",
+            "icloud-profiles/a/b",
+            "icloud-profiles/CON",
+            "icloud-profiles/nul.txt",
+            " icloud-profiles/primary ",
+        ] {
+            assert!(
+                resolve_icloud_profile_dir(&base, bad).is_err(),
+                "expected error for {bad:?}"
+            );
+        }
+
+        assert_eq!(
+            validate_icloud_resource_id("icloud_primary").unwrap(),
+            "icloud_primary"
+        );
+        assert_eq!(
+            validate_icloud_resource_id("icloud_us-1").unwrap(),
+            "icloud_us-1"
+        );
+        for bad_id in ["", " ", "icloud_", " icloud_a", "acc_1", "tmp_1", "icloud_a/b"] {
+            assert!(
+                validate_icloud_resource_id(bad_id).is_err(),
+                "expected error for {bad_id:?}"
+            );
         }
     }
 }

@@ -1,4 +1,4 @@
-//! SQLite 存储仓储（v1..v19）：在线备份、WAL checkpoint、`operations`、P1 账号/分组/设置 CRUD 及 4 字段加解密辅助。
+//! SQLite 存储仓储（v1..v20）：在线备份、WAL checkpoint、`operations`、P1 账号/分组/设置 CRUD 及 4 字段加解密辅助。
 //!
 //! 单进程架构下已停写 24h `command_receipts`（仅保留旧表 DDL 兼容存量库）。
 
@@ -104,12 +104,23 @@ pub struct AccountCredentials {
     pub totp_secret: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IcloudAccountRow {
+    pub id: String,
+    pub display_name: String,
+    pub sort_order: i64,
+    pub profile_rel: String,
+    pub data_json: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
 pub struct KeeperRepository {
     conn: Connection,
 }
 
 impl KeeperRepository {
-    /// 打开、配置、必要时备份并迁移 SQLite 数据库至 v19，随后执行完整性校验。
+    /// 打开、配置、必要时备份并迁移 SQLite 数据库至 v20，随后执行完整性校验。
     pub fn open(options: &OpenOptions) -> Result<Self, CoreError> {
         let resolved = ensure_absolute_database_path(&options.database_file)?;
         if let Some(parent) = resolved.parent() {
@@ -2826,6 +2837,169 @@ impl KeeperRepository {
         Ok(())
     }
 
+    pub fn list_icloud_accounts(&self) -> Result<Vec<IcloudAccountRow>, CoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, display_name, sort_order, profile_rel, data_json, created_at, updated_at
+             FROM icloud_accounts
+             ORDER BY sort_order ASC, created_at ASC, id ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(IcloudAccountRow {
+                id: row.get(0)?,
+                display_name: row.get(1)?,
+                sort_order: row.get(2)?,
+                profile_rel: row.get(3)?,
+                data_json: row.get(4)?,
+                created_at: row.get(5)?,
+                updated_at: row.get(6)?,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(CoreError::from)
+    }
+
+    pub fn get_icloud_account(&self, id: &str) -> Result<Option<IcloudAccountRow>, CoreError> {
+        self.conn
+            .query_row(
+                "SELECT id, display_name, sort_order, profile_rel, data_json, created_at, updated_at
+                 FROM icloud_accounts
+                 WHERE id = ?1",
+                [id],
+                |row| {
+                    Ok(IcloudAccountRow {
+                        id: row.get(0)?,
+                        display_name: row.get(1)?,
+                        sort_order: row.get(2)?,
+                        profile_rel: row.get(3)?,
+                        data_json: row.get(4)?,
+                        created_at: row.get(5)?,
+                        updated_at: row.get(6)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(CoreError::from)
+    }
+
+    pub fn upsert_icloud_account(&self, row: &IcloudAccountRow) -> Result<(), CoreError> {
+        let id = crate::browser::icloud::validate_icloud_resource_id(&row.id)?;
+        let display_name = validate_icloud_display_name(&row.display_name)?;
+        let profile_rel = crate::browser::icloud::validate_icloud_profile_rel(&row.profile_rel)?;
+        validate_icloud_data_json(&row.data_json)?;
+
+        let profile_conflict: bool = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM icloud_accounts WHERE LOWER(profile_rel) = LOWER(?1) AND id <> ?2)",
+            params![&profile_rel, &id],
+            |r| r.get(0),
+        )?;
+        if profile_conflict {
+            return Err(CoreError::validation("iCloud Profile 路径已被其他账号占用"));
+        }
+
+        self.conn.execute(
+            "INSERT INTO icloud_accounts(id, display_name, sort_order, profile_rel, data_json, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(id) DO UPDATE SET
+               display_name = excluded.display_name,
+               sort_order = excluded.sort_order,
+               profile_rel = excluded.profile_rel,
+               data_json = excluded.data_json,
+               updated_at = excluded.updated_at",
+            params![
+                id,
+                display_name,
+                row.sort_order,
+                profile_rel,
+                row.data_json,
+                row.created_at,
+                row.updated_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_icloud_account_data_json(
+        &self,
+        id: &str,
+        data_json: &str,
+        updated_at: i64,
+    ) -> Result<bool, CoreError> {
+        let id = crate::browser::icloud::validate_icloud_resource_id(id)?;
+        validate_icloud_data_json(data_json)?;
+        let changed = self.conn.execute(
+            "UPDATE icloud_accounts SET data_json = ?2, updated_at = ?3 WHERE id = ?1",
+            params![id, data_json, updated_at],
+        )?;
+        Ok(changed > 0)
+    }
+
+    pub fn update_icloud_account_meta(
+        &self,
+        id: &str,
+        display_name: &str,
+        sort_order: Option<i64>,
+        updated_at: i64,
+    ) -> Result<bool, CoreError> {
+        let id = crate::browser::icloud::validate_icloud_resource_id(id)?;
+        let display_name = validate_icloud_display_name(display_name)?;
+        let changed = match sort_order {
+            Some(order) => self.conn.execute(
+                "UPDATE icloud_accounts SET display_name = ?2, sort_order = ?3, updated_at = ?4 WHERE id = ?1",
+                params![id, display_name, order, updated_at],
+            )?,
+            None => self.conn.execute(
+                "UPDATE icloud_accounts SET display_name = ?2, updated_at = ?3 WHERE id = ?1",
+                params![id, display_name, updated_at],
+            )?,
+        };
+        Ok(changed > 0)
+    }
+
+    pub fn delete_icloud_account(&self, id: &str) -> Result<bool, CoreError> {
+        let changed = self
+            .conn
+            .execute("DELETE FROM icloud_accounts WHERE id = ?1", [id])?;
+        Ok(changed > 0)
+    }
+
+    /// 原子消费旧单账号表 `icloud_state(id=1)`：
+    /// - 若 `icloud_accounts` 为空且旧表存在数据，则迁移为 `icloud_primary` 并清理旧表记录，返回 `true`；
+    /// - 若 `icloud_accounts` 已有记录，则仅清理旧表残留记录以防止后续删除全部账号时旧数据“复活”，返回 `false`。
+    pub fn migrate_legacy_icloud_state_if_needed(&self, now_ms: i64) -> Result<bool, CoreError> {
+        let tx = self.conn.unchecked_transaction()?;
+        let count: i64 =
+            tx.query_row("SELECT COUNT(*) FROM icloud_accounts", [], |r| r.get(0))?;
+        let legacy_json: Option<String> = tx
+            .query_row("SELECT data_json FROM icloud_state WHERE id = 1", [], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        let Some(legacy_json) = legacy_json else {
+            tx.commit()?;
+            return Ok(false);
+        };
+        let migrated = if count == 0 {
+            tx.execute(
+                "INSERT INTO icloud_accounts(id, display_name, sort_order, profile_rel, data_json, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    crate::browser::icloud::ICLOUD_RESOURCE_ID,
+                    "默认 iCloud",
+                    0i64,
+                    crate::browser::icloud::ICLOUD_PROFILE_REL,
+                    legacy_json,
+                    now_ms,
+                    now_ms,
+                ],
+            )?;
+            true
+        } else {
+            false
+        };
+        tx.execute("DELETE FROM icloud_state WHERE id = 1", [])?;
+        tx.commit()?;
+        Ok(migrated)
+    }
+
     // -------------------------------------------------------------------------
     // 内部校验辅助
     // -------------------------------------------------------------------------
@@ -3267,6 +3441,26 @@ fn normalize_optional_str(value: Option<&str>) -> Option<String> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToString::to_string)
+}
+
+fn validate_icloud_display_name(raw: &str) -> Result<String, CoreError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(CoreError::validation("iCloud 账号名称不能为空"));
+    }
+    if trimmed.chars().count() > 100 {
+        return Err(CoreError::validation("iCloud 账号名称不能超过 100 个字符"));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn validate_icloud_data_json(raw: &str) -> Result<(), CoreError> {
+    let parsed: serde_json::Value = serde_json::from_str(raw)
+        .map_err(|e| CoreError::validation(format!("iCloud 账号数据 JSON 无效：{e}")))?;
+    if !parsed.is_object() {
+        return Err(CoreError::validation("iCloud 账号数据必须是 JSON 对象"));
+    }
+    Ok(())
 }
 
 fn next_id(prefix: &str) -> String {
@@ -3723,5 +3917,120 @@ mod tests {
         let after_ro = repo.get_account(&acc.id, &sealing).unwrap().unwrap();
         assert_eq!(after_ro.rotation.windows_done, 1);
         assert_eq!(repo.query_history(&acc.id, 10).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn icloud_accounts_crud_and_legacy_migration() {
+        let repo = KeeperRepository::open_in_memory(Some("test")).unwrap();
+
+        assert!(repo.list_icloud_accounts().unwrap().is_empty());
+
+        // 模拟旧表残留写入后调用显式迁移辅助
+        repo.save_icloud_state_json(r#"{"status":"idle","emails":[{"email":"a@icloud.com"}]}"#)
+            .unwrap();
+        assert!(repo.migrate_legacy_icloud_state_if_needed(1_700_000_000_000).unwrap());
+        // 幂等二次调用返回 false
+        assert!(!repo.migrate_legacy_icloud_state_if_needed(1_700_000_000_100).unwrap());
+
+        let primary = repo.get_icloud_account("icloud_primary").unwrap().unwrap();
+        assert_eq!(primary.display_name, "默认 iCloud");
+        assert_eq!(primary.profile_rel, "icloud-profiles/primary");
+        assert!(primary.data_json.contains("a@icloud.com"));
+
+        // 新增第二个账号
+        repo.upsert_icloud_account(&IcloudAccountRow {
+            id: "icloud_us".into(),
+            display_name: "美区主力".into(),
+            sort_order: 1,
+            profile_rel: "icloud-profiles/icloud_us".into(),
+            data_json: r#"{"status":"not_logged_in"}"#.into(),
+            created_at: 1_700_000_001_000,
+            updated_at: 1_700_000_001_000,
+        })
+        .unwrap();
+
+        assert!(repo
+            .update_icloud_account_meta("icloud_us", "美区主力-改", Some(0), 1_700_000_002_000)
+            .unwrap());
+        assert!(repo
+            .update_icloud_account_data_json("icloud_us", r#"{"status":"idle"}"#, 1_700_000_003_000)
+            .unwrap());
+
+        let list = repo.list_icloud_accounts().unwrap();
+        assert_eq!(list.len(), 2);
+        // sort_order 均是 0 时按 created_at ASC 排序
+        assert_eq!(list[0].id, "icloud_primary");
+        assert_eq!(list[1].id, "icloud_us");
+        assert_eq!(list[1].display_name, "美区主力-改");
+        assert_eq!(list[1].data_json, r#"{"status":"idle"}"#);
+
+        assert!(repo.delete_icloud_account("icloud_us").unwrap());
+        assert!(!repo.delete_icloud_account("icloud_us").unwrap());
+        assert_eq!(repo.list_icloud_accounts().unwrap().len(), 1);
+
+        // 删除全部账号后再调迁移，不会因为旧表残留而“复活”已删主账号
+        assert!(repo.delete_icloud_account("icloud_primary").unwrap());
+        assert!(repo.list_icloud_accounts().unwrap().is_empty());
+        assert!(!repo.migrate_legacy_icloud_state_if_needed(1_700_000_004_000).unwrap());
+        assert!(repo.list_icloud_accounts().unwrap().is_empty());
+
+        // 模拟 v20.sql 已复制但旧表仍有残留的场景：消费残留后删除全部账号同样不复活
+        repo.save_icloud_state_json(r#"{"status":"idle","accountKey":"legacy"}"#)
+            .unwrap();
+        let base_row = IcloudAccountRow {
+            id: "icloud_one".into(),
+            display_name: "账号一".into(),
+            sort_order: 0,
+            profile_rel: "icloud-profiles/icloud_one".into(),
+            data_json: r#"{"status":"not_logged_in"}"#.into(),
+            created_at: 1,
+            updated_at: 1,
+        };
+        repo.upsert_icloud_account(&base_row).unwrap();
+        assert!(!repo.migrate_legacy_icloud_state_if_needed(1_700_000_005_000).unwrap());
+        assert!(repo.load_icloud_state_json().unwrap().is_none());
+        assert!(repo.delete_icloud_account("icloud_one").unwrap());
+        assert!(!repo.migrate_legacy_icloud_state_if_needed(1_700_000_006_000).unwrap());
+        assert!(repo.list_icloud_accounts().unwrap().is_empty());
+
+        // 重新插入以校验非法参数与 profile_rel 冲突均返回 VALIDATION_FAILED
+        repo.upsert_icloud_account(&base_row).unwrap();
+
+        let dup_profile = repo
+            .upsert_icloud_account(&IcloudAccountRow {
+                id: "icloud_two".into(),
+                display_name: "账号二".into(),
+                profile_rel: "icloud-profiles/ICLOUD_ONE".into(),
+                ..base_row.clone()
+            })
+            .unwrap_err();
+        assert_eq!(dup_profile.code, codes::VALIDATION_FAILED);
+
+        let blank_name = repo
+            .update_icloud_account_meta("icloud_one", "   ", None, 2)
+            .unwrap_err();
+        assert_eq!(blank_name.code, codes::VALIDATION_FAILED);
+
+        let bad_profile = repo
+            .upsert_icloud_account(&IcloudAccountRow {
+                id: "icloud_bad_path".into(),
+                profile_rel: "profiles/escape".into(),
+                ..base_row.clone()
+            })
+            .unwrap_err();
+        assert_eq!(bad_profile.code, codes::VALIDATION_FAILED);
+
+        let bad_json = repo
+            .update_icloud_account_data_json("icloud_one", "not-json", 3)
+            .unwrap_err();
+        assert_eq!(bad_json.code, codes::VALIDATION_FAILED);
+
+        let bad_id = repo
+            .upsert_icloud_account(&IcloudAccountRow {
+                id: "acc_collision".into(),
+                ..base_row
+            })
+            .unwrap_err();
+        assert_eq!(bad_id.code, codes::VALIDATION_FAILED);
     }
 }

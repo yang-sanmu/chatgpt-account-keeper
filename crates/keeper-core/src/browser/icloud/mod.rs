@@ -5,8 +5,10 @@ pub mod manager;
 pub mod model;
 
 pub use browser::{
-    CdpIcloudBrowser, IcloudBrowserDriver, IcloudBrowserHooks, IcloudEndpointConfig,
-    IcloudListSnapshot, ICLOUD_HOME_URL, ICLOUD_PROFILE_REL, ICLOUD_RESOURCE_ID,
+    validate_icloud_profile_rel, validate_icloud_resource_id, CdpIcloudBrowser,
+    IcloudBrowserDriver, IcloudBrowserHooks, IcloudEndpointConfig, IcloudListSnapshot,
+    ICLOUD_HOME_URL, ICLOUD_PROFILE_REL, ICLOUD_PROFILE_ROOT, ICLOUD_RESOURCE_ID,
+    ICLOUD_RESOURCE_PREFIX,
 };
 pub use manager::{IcloudDeleteProgress, IcloudManager, IcloudManagerOptions};
 pub use model::{

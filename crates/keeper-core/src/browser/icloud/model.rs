@@ -15,6 +15,8 @@ use crate::dto::{IcloudConfigDto, IcloudEmailDto, IcloudHistoryEntryDto};
 use crate::error::{codes, CoreError};
 
 pub const HOUR_MS: i64 = 60 * 60 * 1_000;
+pub const RECENT_SUBMITTED_TTL_MS: i64 = 24 * HOUR_MS;
+const MAX_RECENT_SUBMITTED: usize = 50;
 const MIN_RETRY_AFTER_MS: i64 = 60_000;
 const ROLLING_CAP_PER_HOUR: usize = 5;
 const MAX_DELETE_BATCH: usize = 1_000;
@@ -167,6 +169,9 @@ pub struct IcloudStoredData {
     pub attempts: Vec<i64>,
     #[serde(default)]
     pub pending_create: Option<PendingCreateIntent>,
+    /// 近期已提交但当时尚未在 `/hme/list` 中出现的非阻塞观察列表（用于后续同步延迟出现时正确标为 `unused`）。
+    #[serde(default)]
+    pub recent_submitted: Vec<PendingCreateIntent>,
     #[serde(default)]
     pub pending_delete: Option<PendingDeleteIntent>,
     #[serde(default)]
@@ -197,6 +202,7 @@ impl Default for IcloudStoredData {
             failures: 0,
             attempts: Vec::new(),
             pending_create: None,
+            recent_submitted: Vec::new(),
             pending_delete: None,
             emails: Vec::new(),
             history: Vec::new(),
@@ -221,6 +227,24 @@ impl IcloudStoredData {
     pub fn set_config(&mut self, cfg: &IcloudStoredConfig) {
         if let Ok(v) = serde_json::to_value(cfg) {
             self.config = v;
+        }
+    }
+
+    pub fn prune_recent_submitted(&mut self, now: i64) {
+        let cutoff = now.saturating_sub(RECENT_SUBMITTED_TTL_MS);
+        self.recent_submitted.retain(|item| item.at >= cutoff);
+        if self.recent_submitted.len() > MAX_RECENT_SUBMITTED {
+            self.recent_submitted.truncate(MAX_RECENT_SUBMITTED);
+        }
+    }
+
+    pub fn remember_recent_submitted(&mut self, intent: PendingCreateIntent, now: i64) {
+        self.prune_recent_submitted(now);
+        self.recent_submitted
+            .retain(|item| !item.email.eq_ignore_ascii_case(&intent.email));
+        self.recent_submitted.insert(0, intent);
+        if self.recent_submitted.len() > MAX_RECENT_SUBMITTED {
+            self.recent_submitted.truncate(MAX_RECENT_SUBMITTED);
         }
     }
 }
@@ -456,7 +480,22 @@ pub fn merge_icloud_emails(
     remote: &[IcloudEmailDto],
     created_email: Option<&str>,
 ) -> Vec<IcloudEmailDto> {
-    let created_low = created_email.map(|s| s.trim().to_ascii_lowercase());
+    let mut created_set = HashSet::new();
+    if let Some(email) = created_email {
+        let low = email.trim().to_ascii_lowercase();
+        if !low.is_empty() {
+            created_set.insert(low);
+        }
+    }
+    merge_icloud_emails_with_created(existing, remote, &created_set)
+}
+
+/// 合并远端列表与本地元数据，支持同时识别多个由本软件提交（含延迟同步出现）的新邮箱并标为 `unused`。
+pub fn merge_icloud_emails_with_created(
+    existing: &[IcloudEmailDto],
+    remote: &[IcloudEmailDto],
+    created_emails_lower: &HashSet<String>,
+) -> Vec<IcloudEmailDto> {
     let prev_by_id: HashMap<&str, &IcloudEmailDto> =
         existing.iter().map(|e| (e.id.as_str(), e)).collect();
     let mut remote_ids = HashSet::with_capacity(remote.len());
@@ -465,9 +504,7 @@ pub fn merge_icloud_emails(
     for row in remote {
         remote_ids.insert(row.id.as_str());
         let prev = prev_by_id.get(row.id.as_str()).copied();
-        let is_just_created = created_low
-            .as_deref()
-            .is_some_and(|c| c == row.email.to_ascii_lowercase());
+        let is_just_created = created_emails_lower.contains(&row.email.to_ascii_lowercase());
         let usage = match prev {
             Some(p) => p.usage.clone(),
             None if is_just_created => "unused".into(),

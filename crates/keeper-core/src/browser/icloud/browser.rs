@@ -123,6 +123,11 @@ pub trait IcloudBrowserDriver: Send + Sync {
     ) -> BoxFuture<'a, Result<(), IcloudError>>;
 
     fn close<'a>(&'a self) -> BoxFuture<'a, Result<(), IcloudError>>;
+
+    /// 返回最近一次 `POST /hme/reserve` 的脱敏诊断摘要（用于核对未在列表出现时定位服务端响应）。
+    fn last_reserve_summary(&self) -> Option<String> {
+        None
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -160,6 +165,7 @@ struct BrowserRuntimeState {
     failure: Option<IcloudError>,
     submitted_candidate: Option<String>,
     reserved_candidate: Option<String>,
+    last_reserve_summary: Option<String>,
     management_requested_at: Option<Instant>,
     missing_body_session: Option<String>,
     fetch_fallback_armed: bool,
@@ -209,6 +215,7 @@ impl CdpIcloudBrowser {
                 failure: None,
                 submitted_candidate: None,
                 reserved_candidate: None,
+                last_reserve_summary: None,
                 management_requested_at: None,
                 missing_body_session: None,
                 fetch_fallback_armed: false,
@@ -1074,6 +1081,11 @@ impl CdpIcloudBrowser {
             if !matches_candidate {
                 return;
             }
+            let expected = submitted_now.as_deref().unwrap_or("");
+            let summary = summarize_reserve_response(exchange.status, parsed_body.as_ref(), expected);
+            if let Ok(mut st) = state.lock() {
+                st.last_reserve_summary = Some(summary);
+            }
             if parsed_body
                 .as_ref()
                 .and_then(|v| v.get("success").and_then(Value::as_bool))
@@ -1358,6 +1370,7 @@ impl IcloudBrowserDriver for CdpIcloudBrowser {
             if let Ok(mut st) = self.state.lock() {
                 st.failure = None;
                 st.missing_body_session = None;
+                st.last_reserve_summary = None;
             }
             let guard = self.session.lock().await;
             let session = guard
@@ -1854,6 +1867,64 @@ impl IcloudBrowserDriver for CdpIcloudBrowser {
             Ok(())
         })
     }
+
+    fn last_reserve_summary(&self) -> Option<String> {
+        self.state
+            .lock()
+            .ok()
+            .and_then(|st| st.last_reserve_summary.clone())
+    }
+}
+
+/// 提取 `POST /hme/reserve` 的脱敏诊断摘要（仅用于日志/历史记录定位服务端响应，不改变协议判定边界）。
+fn summarize_reserve_response(
+    status: Option<u16>,
+    body: Option<&Value>,
+    expected_email: &str,
+) -> String {
+    let status_part = status
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| "none".into());
+    let Some(val) = body else {
+        return format!("status={status_part} body=invalid_json");
+    };
+    let success_part = match val.get("success").and_then(Value::as_bool) {
+        Some(true) => "true",
+        Some(false) => "false",
+        None => "missing",
+    };
+    let result_part = match val.get("result") {
+        None => "result=absent".to_string(),
+        Some(Value::Null) => "result=null".to_string(),
+        Some(Value::Object(res_obj)) => {
+            if let Some(Value::Object(hme_obj)) = res_obj.get("hme") {
+                let id_ok = hme_obj
+                    .get("anonymousId")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.trim().is_empty());
+                let hme_state = match hme_obj.get("hme").and_then(Value::as_str).map(str::trim) {
+                    Some(actual) if !actual.is_empty() => {
+                        if actual.eq_ignore_ascii_case(expected_email.trim()) {
+                            "match"
+                        } else {
+                            "mismatch"
+                        }
+                    }
+                    _ => "missing",
+                };
+                format!(
+                    "resultHme={hme_state} id={}",
+                    if id_ok { "ok" } else { "missing" }
+                )
+            } else {
+                let mut keys: Vec<&str> = res_obj.keys().map(String::as_str).collect();
+                keys.sort_unstable();
+                format!("resultKeys={}", keys.join(","))
+            }
+        }
+        Some(_) => "result=other".to_string(),
+    };
+    format!("status={status_part} success={success_part} {result_part}")
 }
 
 fn reserve_matches_candidate(post_data: Option<&str>, candidate: Option<&str>) -> bool {
@@ -1959,6 +2030,7 @@ mod tests {
             failure: None,
             submitted_candidate: submitted.map(ToString::to_string),
             reserved_candidate: None,
+            last_reserve_summary: None,
             management_requested_at: None,
             missing_body_session: None,
             fetch_fallback_armed: false,
@@ -2283,6 +2355,57 @@ mod tests {
         assert_eq!(
             st.lock().unwrap().latest.as_ref().unwrap().emails[0].label,
             "NEW"
+        );
+    }
+
+    #[test]
+    fn reserve_response_records_sanitized_summary_without_changing_acceptance() {
+        let endpoints = IcloudEndpointConfig::default();
+        let seq = AtomicU64::new(0);
+        let on_list: Arc<dyn Fn(IcloudListSnapshot) -> Result<(), IcloudError> + Send + Sync> =
+            Arc::new(|_| Ok(()));
+
+        let st_ok = empty_state(Some("ok@icloud.com"));
+        CdpIcloudBrowser::process_exchange(
+            &CapturedExchange {
+                session_id: "s-1".into(),
+                request_id: "r-ok".into(),
+                url: "https://p203-maildomainws.icloud.com.cn/v2/hme/reserve?dsid=123".into(),
+                method: "POST".into(),
+                post_data: Some(r#"{"hme":"ok@icloud.com","label":"G","note":""}"#.into()),
+                status: Some(200),
+                headers: HashMap::new(),
+                body: Some(
+                    json!({
+                        "success": true,
+                        "result": {
+                            "hme": {
+                                "anonymousId": "anon-1",
+                                "hme": "ok@icloud.com",
+                                "isActive": true
+                            }
+                        }
+                    })
+                    .to_string(),
+                ),
+                loading_failed: None,
+            },
+            &endpoints,
+            &seq,
+            &st_ok,
+            &on_list,
+            false,
+        );
+        let g = st_ok.lock().unwrap();
+        assert_eq!(g.reserved_candidate.as_deref(), Some("ok@icloud.com"));
+        assert!(g.failure.is_none());
+        let summary = g.last_reserve_summary.as_deref().unwrap_or("");
+        assert!(summary.contains("resultHme=match"));
+        assert!(summary.contains("id=ok"));
+
+        assert_eq!(
+            summarize_reserve_response(Some(200), Some(&json!({ "success": true, "result": null })), "a@icloud.com"),
+            "status=200 success=true result=null"
         );
     }
 }

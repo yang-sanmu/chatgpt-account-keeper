@@ -23,9 +23,9 @@ use crate::browser::icloud::browser::{
     IcloudListSnapshot, ICLOUD_RESOURCE_ID,
 };
 use crate::browser::icloud::model::{
-    iso_to_ms, merge_icloud_emails, ms_to_iso, next_allowed_create, now_ms, validate_delete_emails,
-    validate_icloud_config, IcloudError, IcloudStoredConfig, IcloudStoredData, PendingCreateIntent,
-    PendingDeleteIntent, HOUR_MS,
+    iso_to_ms, merge_icloud_emails_with_created, ms_to_iso, next_allowed_create, now_ms,
+    validate_delete_emails, validate_icloud_config, IcloudError, IcloudStoredConfig,
+    IcloudStoredData, PendingCreateIntent, PendingDeleteIntent, HOUR_MS,
 };
 use crate::browser::launcher::BrowserLauncher;
 use crate::browser::runs::BrowserRunRegistry;
@@ -33,6 +33,9 @@ use crate::dto::{IcloudHistoryEntryDto, IcloudLocalUpdateInput, IcloudStateDto};
 use crate::error::{codes, CoreError};
 use crate::events::CoreEvent;
 use crate::storage::repository::KeeperRepository;
+
+/// 自动申请单轮内允许连续出现“提交后经同步仍未在云端出现”的最大次数（超过后温和结束本轮，不中断调度）。
+const MAX_CONSECUTIVE_UNCONFIRMED_CREATES: usize = 2;
 
 #[derive(Debug, Clone)]
 pub struct IcloudDeleteProgress {
@@ -112,11 +115,22 @@ impl IcloudManager {
         let now = (clock)();
         let was_waiting_login = is_needs_login(&data);
         clear_expired_cooldown(&mut data, now);
+        data.prune_recent_submitted(now);
 
         if let Some(ref pd) = data.pending_delete {
             data.status = "uncertain".into();
-            data.next_run_at = None;
-            data.last_message = format!("上次删除结果待核对：{}，请先同步列表", pd.email);
+            if cfg.enabled && !was_waiting_login {
+                if data.next_run_at.unwrap_or(0) <= now {
+                    data.next_run_at = Some(compute_next_reconcile_at(&data, &cfg, now));
+                }
+                data.last_message = format!(
+                    "上次删除结果待核对：{}，将自动同步核对，自动申请不会停止",
+                    pd.email
+                );
+            } else {
+                data.next_run_at = None;
+                data.last_message = format!("上次删除结果待核对：{}，请先同步列表", pd.email);
+            }
         } else if let Some(ref pc) = data.pending_create {
             data.status = "uncertain".into();
             if cfg.enabled && !was_waiting_login {
@@ -131,8 +145,12 @@ impl IcloudManager {
                 data.next_run_at = None;
                 data.last_message = format!("上次创建结果待核对：{}，请先同步列表", pc.email);
             }
-        } else if matches!(data.status.as_str(), "running" | "deleting") {
-            data.status = "idle".into();
+        } else if matches!(data.status.as_str(), "running" | "deleting" | "paused") {
+            data.status = if data.cooldown_until.unwrap_or(0) > now {
+                "cooldown".into()
+            } else {
+                "idle".into()
+            };
         }
 
         if !can_auto_schedule(&data, &cfg) && !can_auto_reconcile(&data, &cfg) {
@@ -357,11 +375,6 @@ impl IcloudManager {
                 ));
             }
             let was_enabled = prev_cfg.enabled;
-            if next_cfg.enabled && !was_enabled && has_pending_reconcile(&guard.data) {
-                return Err(CoreError::validation(
-                    "请先同步列表，完成待核对结果后再启用自动申请",
-                ));
-            }
             clear_expired_cooldown(&mut guard.data, now);
             guard.data.set_config(&next_cfg);
             if next_cfg.enabled
@@ -377,8 +390,17 @@ impl IcloudManager {
             }
             guard.data.next_run_at = if can_auto_schedule(&guard.data, &next_cfg) {
                 Some(compute_next_schedule_at(&guard.data, &next_cfg, now))
-            } else if can_auto_reconcile(&guard.data, &next_cfg) {
-                guard.data.next_run_at
+            } else if next_cfg.enabled
+                && !is_needs_login(&guard.data)
+                && has_pending_reconcile(&guard.data)
+            {
+                Some(
+                    guard
+                        .data
+                        .next_run_at
+                        .filter(|&t| t > now)
+                        .unwrap_or_else(|| compute_next_reconcile_at(&guard.data, &next_cfg, now)),
+                )
             } else {
                 None
             };
@@ -608,19 +630,23 @@ impl IcloudManager {
         }
         let was_waiting_login = is_needs_login(d);
         let was_blocked = was_waiting_login || matches!(d.status.as_str(), "uncertain" | "paused");
+        d.prune_recent_submitted(now);
         let pending_create_email = d.pending_create.as_ref().map(|p| p.email.clone());
         let created = pending_create_email
             .as_deref()
             .is_some_and(|pe| list.emails.iter().any(|r| r.email.eq_ignore_ascii_case(pe)));
-        let mut merged = merge_icloud_emails(
-            &d.emails,
-            &list.emails,
-            if created {
-                pending_create_email.as_deref()
-            } else {
-                None
-            },
-        );
+        let mut created_set: HashSet<String> = d
+            .recent_submitted
+            .iter()
+            .map(|item| item.email.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if created {
+            if let Some(ref pe) = pending_create_email {
+                created_set.insert(pe.trim().to_ascii_lowercase());
+            }
+        }
+        let mut merged = merge_icloud_emails_with_created(&d.emails, &list.emails, &created_set);
         d.account_key = Some(list.account_key.clone());
         d.last_sync_at = Some(now);
 
@@ -639,8 +665,34 @@ impl IcloudManager {
 
         if created {
             if let Some(pc) = d.pending_create.take() {
+                d.recent_submitted
+                    .retain(|item| !item.email.eq_ignore_ascii_case(&pc.email));
                 record_history(d, now, "create", "ok", &format!("创建成功：{}", pc.email));
             }
+        }
+
+        // 若近期已提交待观察列表中的地址在后续同步里延迟出现，自动标记确认并移出观察列表
+        let mut late_confirmed = Vec::new();
+        d.recent_submitted.retain(|item| {
+            let appeared = list
+                .emails
+                .iter()
+                .any(|r| r.email.eq_ignore_ascii_case(&item.email));
+            if appeared {
+                late_confirmed.push(item.email.clone());
+                false
+            } else {
+                true
+            }
+        });
+        for email in late_confirmed {
+            record_history(
+                d,
+                now,
+                "reconcile",
+                "ok",
+                &format!("延迟同步确认创建成功：{email}"),
+            );
         }
 
         clear_expired_cooldown(d, now);
@@ -655,8 +707,8 @@ impl IcloudManager {
         if can_auto_schedule(d, &cfg) && (was_blocked || (!is_busy && d.next_run_at.is_none())) {
             d.next_run_at = Some(compute_next_schedule_at(d, &cfg, now));
         } else if !is_busy
-            && d.pending_create.is_some()
-            && d.pending_delete.is_none()
+            && has_pending_reconcile(d)
+            && !is_needs_login(d)
             && cfg.enabled
             && d.next_run_at.is_none()
         {
@@ -706,7 +758,6 @@ impl IcloudManager {
         let d = &mut guard.data;
         let cfg = d.parsed_config();
         let was_waiting_login = is_needs_login(d);
-        let was_paused = d.status == "paused";
         let kind = err.kind.as_str();
 
         if err.creation_rejected && d.pending_create.as_ref().is_some_and(|p| !p.confirmed) {
@@ -716,14 +767,33 @@ impl IcloudManager {
 
         if let Some(ref pd) = d.pending_delete.clone() {
             d.status = "uncertain".into();
-            d.next_run_at = None;
+            let mut eff_cfg = cfg;
             if kind == "account" {
-                let mut next_cfg = cfg;
-                next_cfg.enabled = false;
-                d.set_config(&next_cfg);
+                eff_cfg.enabled = false;
+                d.set_config(&eff_cfg);
+            }
+            let auto_retry =
+                eff_cfg.enabled && !was_waiting_login && !matches!(kind, "auth" | "account");
+            if auto_retry {
+                d.failures = d.failures.saturating_add(1);
+                d.next_run_at = Some(compute_next_reconcile_at(d, &eff_cfg, now));
+            } else {
+                d.next_run_at = None;
             }
             let msg = if action == "sync" {
-                format!("删除结果待核对（{}），同步失败：{}", pd.email, err.message)
+                if auto_retry {
+                    format!(
+                        "删除结果待核对（{}），同步失败（{}），将自动重试核对",
+                        pd.email, err.message
+                    )
+                } else {
+                    format!("删除结果待核对（{}），同步失败：{}", pd.email, err.message)
+                }
+            } else if auto_retry {
+                format!(
+                    "删除结果待核对：{}，已停止批量删除；将自动同步核对，自动申请不会停止",
+                    pd.email
+                )
             } else {
                 format!(
                     "删除结果待核对：{}，已停止批量删除；请同步列表确认",
@@ -747,9 +817,8 @@ impl IcloudManager {
                 eff_cfg.enabled = false;
                 d.set_config(&eff_cfg);
             }
-            let auto_retry = eff_cfg.enabled
-                && !was_waiting_login
-                && !matches!(kind, "auth" | "account" | "format");
+            let auto_retry =
+                eff_cfg.enabled && !was_waiting_login && !matches!(kind, "auth" | "account");
             if auto_retry {
                 d.failures = d.failures.saturating_add(1);
                 d.next_run_at = Some(compute_next_reconcile_at(d, &eff_cfg, now));
@@ -777,7 +846,7 @@ impl IcloudManager {
                 )
             } else {
                 format!(
-                    "自动同步后仍无法确认 {} 的创建结果，已暂停自动申请；请同步列表核对",
+                    "自动同步后仍无法确认 {} 的创建结果，请同步列表核对",
                     pc.email
                 )
             };
@@ -812,12 +881,8 @@ impl IcloudManager {
                 d.next_run_at = None;
                 d.failures = 0;
             }
-            "format" => {
-                d.status = "paused".into();
-                d.next_run_at = None;
-                d.failures = d.failures.saturating_add(1);
-            }
             _ => {
+                // 包含 format / timeout / service 等所有非鉴权异常：一律按退避自动重试，绝不因单次异常永久停掉调度
                 d.status = if d.cooldown_until.unwrap_or(0) > now {
                     "cooldown".into()
                 } else {
@@ -850,9 +915,6 @@ impl IcloudManager {
             } else {
                 "not_logged_in".into()
             };
-            d.next_run_at = None;
-        } else if was_paused && !matches!(kind, "auth" | "account") {
-            d.status = "paused".into();
             d.next_run_at = None;
         }
         record_history(d, now, action, kind, &err.message);
@@ -1086,10 +1148,12 @@ impl IcloudManager {
                         resolved = true;
                     }
                     if let Some(absent) = d.pending_create.take() {
+                        let email = absent.email.clone();
+                        d.remember_recent_submitted(absent, now);
                         let msg = format!(
                             "已同步 {} 个 iCloud 邮箱；云端未找到待核对地址 {}，已清除待核对标记",
                             list.emails.len(),
-                            absent.email
+                            email
                         );
                         record_history(d, now, "reconcile", "ok", &msg);
                         resolved = true;
@@ -1156,9 +1220,9 @@ impl IcloudManager {
                     "自动申请已开启，正在等待登录；请打开 iCloud 登录并同步列表",
                 ));
             }
-            if has_pending_reconcile(&st.data) {
+            if st.data.pending_delete.is_some() {
                 return Err(CoreError::validation(
-                    "请先同步列表核对上次操作结果，再执行自动申请",
+                    "请先同步列表核对上次删除结果，再执行自动申请",
                 ));
             }
         }
@@ -1182,7 +1246,7 @@ impl IcloudManager {
             return;
         }
         let now = self.now();
-        let (should_run, has_pending_create, next_run_at) = {
+        let (should_run, has_pending, next_run_at) = {
             let mut st = self.state.lock().unwrap();
             let cfg = st.data.parsed_config();
             if !can_auto_schedule(&st.data, &cfg) && !can_auto_reconcile(&st.data, &cfg) {
@@ -1191,7 +1255,7 @@ impl IcloudManager {
             clear_expired_cooldown(&mut st.data, now);
             (
                 true,
-                st.data.pending_create.is_some(),
+                has_pending_reconcile(&st.data),
                 st.data.next_run_at.unwrap_or(0),
             )
         };
@@ -1207,7 +1271,7 @@ impl IcloudManager {
             self.persist_and_emit();
             return;
         }
-        if has_pending_create {
+        if has_pending {
             if next_run_at > self.now() {
                 return;
             }
@@ -1291,22 +1355,46 @@ impl IcloudManager {
                 let prev_pending = self.state.lock().unwrap().data.pending_create.clone();
                 let mut list = browser.sync().await?;
                 self.accept_list(&list)?;
-                if self.state.lock().unwrap().data.pending_create.is_some() {
-                    return Err(IcloudError::new(
-                        "uncertain",
-                        "自动同步后仍无法确认上次创建结果",
-                    ));
-                }
-                if let Some(prev_p) = prev_pending {
-                    return Ok(json!({
-                        "ok": true,
-                        "email": prev_p.email,
-                        "count": 0,
-                        "reconciled": true,
-                    }));
+                let still_pending = self.state.lock().unwrap().data.pending_create.clone();
+                if let Some(absent) = still_pending {
+                    if automatic {
+                        let rec_now = self.now();
+                        {
+                            let mut st = self.state.lock().unwrap();
+                            st.data.pending_create = None;
+                            let email = absent.email.clone();
+                            st.data.remember_recent_submitted(absent, rec_now);
+                            record_history(
+                                &mut st.data,
+                                rec_now,
+                                "reconcile",
+                                "ok",
+                                &format!(
+                                    "本轮前同步未在云端找到上次待核对地址 {email}，已记入待观察并继续自动申请"
+                                ),
+                            );
+                        }
+                        self.persist_and_emit();
+                    } else {
+                        return Err(IcloudError::new(
+                            "uncertain",
+                            "自动同步后仍无法确认上次创建结果",
+                        ));
+                    }
+                } else if let Some(prev_p) = prev_pending {
+                    if !automatic {
+                        return Ok(json!({
+                            "ok": true,
+                            "email": prev_p.email,
+                            "count": 0,
+                            "reconciled": true,
+                        }));
+                    }
                 }
 
                 let mut last_email: Option<String> = None;
+                let mut consecutive_unconfirmed: usize = 0;
+                let mut unconfirmed_total: usize = 0;
                 let loop_res: Result<(), IcloudError> = async {
                     while count < target {
                         let loop_now = self.now();
@@ -1427,12 +1515,14 @@ impl IcloudManager {
                         self.persist_and_emit();
 
                         // 无论成功或异常，仅走列表核对，绝不重发创建！
+                        let mut sync_succeeded = false;
                         match self
                             .reconcile_created(&browser, creation_error.as_ref())
                             .await
                         {
                             Ok(fresh) => {
                                 list = fresh;
+                                sync_succeeded = true;
                             }
                             Err(sync_err) => {
                                 {
@@ -1470,29 +1560,121 @@ impl IcloudManager {
                         });
                         if found {
                             count += 1;
+                            consecutive_unconfirmed = 0;
                             last_email = submitted_email;
-                        }
-                        if let Some(err) = creation_error {
-                            if !found
-                                || matches!(
+                            if let Some(err) = creation_error {
+                                if matches!(
                                     err.kind.as_str(),
                                     "rate_limit" | "limit" | "auth" | "account" | "cancelled"
-                                )
-                            {
+                                ) {
+                                    return Err(err);
+                                }
+                                {
+                                    let mut st = self.state.lock().unwrap();
+                                    record_history(
+                                        &mut st.data,
+                                        self.now(),
+                                        "reconcile",
+                                        "ok",
+                                        "已自动同步确认地址创建成功，继续本轮申请",
+                                    );
+                                }
+                            }
+                        } else {
+                            // 硬终止类错误（限额/鉴权/切号/取消）立即透传；若列表本身已同步成功，顺手移出 pending_create 避免落入 uncertain
+                            if let Some(ref err) = creation_error {
+                                if matches!(
+                                    err.kind.as_str(),
+                                    "rate_limit" | "limit" | "auth" | "account" | "cancelled"
+                                ) {
+                                    if sync_succeeded
+                                        && matches!(err.kind.as_str(), "rate_limit" | "limit")
+                                    {
+                                        let rec_now = self.now();
+                                        let mut st = self.state.lock().unwrap();
+                                        if let Some(pc) = st.data.pending_create.take() {
+                                            st.data.remember_recent_submitted(pc, rec_now);
+                                        }
+                                    }
+                                    return Err(err.clone());
+                                }
+                            }
+
+                            // 列表同步本身成功且已提交地址仍未出现在云端列表：
+                            // 1) 自动申请轮次（方案 A）：移入非阻塞 recent_submitted 待观察列表，不锁 uncertain，
+                            //    连续未确认达到上限（2 次）或本轮累计上限（3 次）时温和结束本轮，保持正常调度；
+                            // 2) 手动单次申请：若 reserve 已明确成功（无 creation_error）同样移入待观察并报错提示，不锁死调度；
+                            //    若为 502/断流等未确认错误则保留 durable intent 供后续仅核对收敛。
+                            if sync_succeeded {
+                                if let Some(ref em) = submitted_email {
+                                    let diag_suffix = match browser.last_reserve_summary() {
+                                        Some(s) => format!("（{s}）"),
+                                        None => String::new(),
+                                    };
+                                    if automatic {
+                                        consecutive_unconfirmed += 1;
+                                        unconfirmed_total += 1;
+                                        let rec_now = self.now();
+                                        let hit_cap = consecutive_unconfirmed
+                                            >= MAX_CONSECUTIVE_UNCONFIRMED_CREATES;
+                                        {
+                                            let mut st = self.state.lock().unwrap();
+                                            let intent = st.data.pending_create.take().unwrap_or(
+                                                PendingCreateIntent {
+                                                    email: em.clone(),
+                                                    at: rec_now,
+                                                    confirmed: creation_error.is_none(),
+                                                },
+                                            );
+                                            st.data.remember_recent_submitted(intent, rec_now);
+                                            let msg = if hit_cap {
+                                                format!(
+                                                    "连续 {consecutive_unconfirmed} 次提交未在云端列表确认（最近：{em}{diag_suffix}），已记入待观察并结束本轮，自动申请将按计划继续"
+                                                )
+                                            } else {
+                                                format!(
+                                                    "地址 {em} 提交后经同步未在云端出现{diag_suffix}，已记入待观察并继续本轮申请"
+                                                )
+                                            };
+                                            record_history(
+                                                &mut st.data,
+                                                rec_now,
+                                                "reconcile",
+                                                "uncertain",
+                                                &msg,
+                                            );
+                                        }
+                                        self.persist_and_emit();
+                                        if hit_cap {
+                                            break;
+                                        }
+                                        continue;
+                                    } else if creation_error.is_none() {
+                                        let rec_now = self.now();
+                                        {
+                                            let mut st = self.state.lock().unwrap();
+                                            let intent = st.data.pending_create.take().unwrap_or(
+                                                PendingCreateIntent {
+                                                    email: em.clone(),
+                                                    at: rec_now,
+                                                    confirmed: true,
+                                                },
+                                            );
+                                            st.data.remember_recent_submitted(intent, rec_now);
+                                        }
+                                        return Err(IcloudError::new(
+                                            "service",
+                                            format!(
+                                                "提交已返回成功，但连续同步后云端未找到 {em}{diag_suffix}，已记入待观察列表"
+                                            ),
+                                        ));
+                                    }
+                                }
+                            }
+
+                            if let Some(err) = creation_error {
                                 return Err(err);
                             }
-                            {
-                                let mut st = self.state.lock().unwrap();
-                                record_history(
-                                    &mut st.data,
-                                    self.now(),
-                                    "reconcile",
-                                    "ok",
-                                    "已自动同步确认地址创建成功，继续本轮申请",
-                                );
-                            }
-                        }
-                        if !found {
                             return Err(IcloudError::new(
                                 "uncertain",
                                 "创建后尚未在列表中确认，请稍后同步核对",
@@ -1540,15 +1722,25 @@ impl IcloudManager {
                             } else {
                                 "，自动申请已停止"
                             };
+                            let unconf_note = if unconfirmed_total > 0 {
+                                format!("（另有 {unconfirmed_total} 次提交未在云端确认，已记入待观察）")
+                            } else {
+                                String::new()
+                            };
                             record_history(
                                 &mut st.data,
                                 now_end,
                                 "round",
                                 "cooldown",
-                                &format!("本轮已申请 {count} 个邮箱，已达到申请限额{suffix}"),
+                                &format!("本轮已申请 {count} 个邮箱{unconf_note}，已达到申请限额{suffix}"),
                             );
                         }
-                        return Ok(json!({ "ok": true, "count": count, "limited": true }));
+                        return Ok(json!({
+                            "ok": true,
+                            "count": count,
+                            "limited": true,
+                            "unconfirmed": unconfirmed_total,
+                        }));
                     }
                     return Err(err);
                 }
@@ -1565,22 +1757,32 @@ impl IcloudManager {
                     } else {
                         None
                     };
-                    if automatic && cur_cfg.mode != "single" {
+                    if automatic && (cur_cfg.mode != "single" || unconfirmed_total > 0) {
                         let suffix = if cur_cfg.enabled {
                             ""
                         } else {
                             "，自动申请已停止"
+                        };
+                        let unconf_note = if unconfirmed_total > 0 {
+                            format!("（另有 {unconfirmed_total} 次提交未在云端确认，已记入待观察）")
+                        } else {
+                            String::new()
                         };
                         record_history(
                             &mut st.data,
                             now_end,
                             "round",
                             "ok",
-                            &format!("本轮结束，已申请 {count} 个邮箱{suffix}"),
+                            &format!("本轮结束，已申请 {count} 个邮箱{unconf_note}{suffix}"),
                         );
                     }
                 }
-                Ok(json!({ "ok": true, "email": last_email, "count": count }))
+                Ok(json!({
+                    "ok": true,
+                    "email": last_email,
+                    "count": count,
+                    "unconfirmed": unconfirmed_total,
+                }))
             }
             .await;
 
@@ -1607,6 +1809,8 @@ impl IcloudManager {
                     st.data.attempts = prev_attempts;
                     st.data.next_run_at = if can_auto_schedule(&st.data, &cfg) {
                         prev_next_run
+                            .filter(|&t| t > now_done)
+                            .or_else(|| Some(compute_next_schedule_at(&st.data, &cfg, now_done)))
                     } else {
                         None
                     };
@@ -2233,15 +2437,11 @@ fn clear_expired_cooldown(data: &mut IcloudStoredData, now: i64) {
 }
 
 fn can_auto_reconcile(data: &IcloudStoredData, cfg: &IcloudStoredConfig) -> bool {
-    cfg.enabled
-        && !is_needs_login(data)
-        && data.pending_delete.is_none()
-        && data.pending_create.is_some()
-        && data.next_run_at.is_some()
+    cfg.enabled && !is_needs_login(data) && has_pending_reconcile(data) && data.next_run_at.is_some()
 }
 
 fn can_auto_schedule(data: &IcloudStoredData, cfg: &IcloudStoredConfig) -> bool {
-    cfg.enabled && !is_needs_login(data) && !has_pending_reconcile(data) && data.status != "paused"
+    cfg.enabled && !is_needs_login(data) && !has_pending_reconcile(data)
 }
 
 fn compute_next_reconcile_at(data: &IcloudStoredData, cfg: &IcloudStoredConfig, now: i64) -> i64 {
@@ -3007,6 +3207,318 @@ mod tests {
         assert_eq!(mgr.state().status, "cooldown");
         assert_eq!(mgr.state().cooldown_until, expected_300s);
         assert_eq!(mgr.state().next_run_at, expected_300s);
+
+        mgr.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn automatic_round_option_a_continues_after_phantom_create_and_never_stops_scheduler() {
+        use std::collections::VecDeque;
+
+        #[derive(Clone)]
+        enum MockCreateOutcome {
+            OkPersisted,
+            OkPhantom,
+            Err(IcloudError),
+        }
+
+        struct ScriptedRemote {
+            account_key: String,
+            emails: Vec<IcloudEmailDto>,
+            creates: usize,
+            script: VecDeque<MockCreateOutcome>,
+            sync_error: Option<IcloudError>,
+        }
+
+        struct ScriptedDriver {
+            remote: Arc<Mutex<ScriptedRemote>>,
+            hooks: IcloudBrowserHooks,
+            clock: ClockFn,
+            seq: AtomicU64,
+        }
+
+        impl IcloudBrowserDriver for ScriptedDriver {
+            fn launch<'a>(
+                &'a self,
+                _config: IcloudStoredConfig,
+                _headed: bool,
+                _operation_id: Option<String>,
+                _cancel: CancellationToken,
+            ) -> BoxFuture<'a, Result<(), IcloudError>> {
+                Box::pin(async { Ok(()) })
+            }
+
+            fn open_login<'a>(&'a self) -> BoxFuture<'a, Result<(), IcloudError>> {
+                Box::pin(async { Ok(()) })
+            }
+
+            fn sync<'a>(&'a self) -> BoxFuture<'a, Result<IcloudListSnapshot, IcloudError>> {
+                Box::pin(async move {
+                    let snap = {
+                        let r = self.remote.lock().unwrap();
+                        if let Some(err) = r.sync_error.clone() {
+                            return Err(err);
+                        }
+                        IcloudListSnapshot {
+                            account_key: r.account_key.clone(),
+                            emails: r.emails.clone(),
+                            sequence: self.seq.fetch_add(1, Ordering::SeqCst) + 1,
+                        }
+                    };
+                    (self.hooks.on_list)(snap.clone())?;
+                    Ok(snap)
+                })
+            }
+
+            fn create<'a>(
+                &'a self,
+                config: IcloudStoredConfig,
+                before_submit: Box<dyn FnOnce(String) -> Result<(), IcloudError> + Send>,
+            ) -> BoxFuture<'a, Result<String, IcloudError>> {
+                Box::pin(async move {
+                    let next_id = self.remote.lock().unwrap().creates + 1;
+                    let id = format!("script-{next_id}");
+                    let email = format!("script-{next_id}@icloud.com");
+                    before_submit(email.clone())?;
+                    let mut r = self.remote.lock().unwrap();
+                    r.creates += 1;
+                    let outcome = r
+                        .script
+                        .pop_front()
+                        .unwrap_or(MockCreateOutcome::OkPersisted);
+                    match outcome {
+                        MockCreateOutcome::OkPersisted => {
+                            r.emails.push(IcloudEmailDto {
+                                id,
+                                email: email.clone(),
+                                label: config.label,
+                                cloud_note: config.note,
+                                local_note: String::new(),
+                                usage: "unknown".into(),
+                                remote_state: "active".into(),
+                                created_at: ms_to_iso(Some((self.clock)())).unwrap(),
+                            });
+                            Ok(email)
+                        }
+                        MockCreateOutcome::OkPhantom => {
+                            // 模拟 Apple /v2/hme/reserve 返回 success:true 但未落库进 /v2/hme/list
+                            Ok(email)
+                        }
+                        MockCreateOutcome::Err(err) => Err(err),
+                    }
+                })
+            }
+
+            fn delete<'a>(
+                &'a self,
+                _row: IcloudEmailDto,
+                before_delete: Box<dyn FnOnce() -> Result<(), IcloudError> + Send>,
+            ) -> BoxFuture<'a, Result<(), IcloudError>> {
+                Box::pin(async move {
+                    before_delete()?;
+                    Ok(())
+                })
+            }
+
+            fn close<'a>(&'a self) -> BoxFuture<'a, Result<(), IcloudError>> {
+                Box::pin(async { Ok(()) })
+            }
+
+            fn last_reserve_summary(&self) -> Option<String> {
+                Some("status=200 success=true resultHme=match id=ok active=true".into())
+            }
+        }
+
+        let now = Arc::new(AtomicI64::new(1_796_777_000_000));
+        let remote = Arc::new(Mutex::new(ScriptedRemote {
+            account_key: "acct-opt-a".into(),
+            emails: Vec::new(),
+            creates: 0,
+            script: VecDeque::from([
+                MockCreateOutcome::OkPersisted,
+                MockCreateOutcome::OkPhantom,
+                MockCreateOutcome::OkPersisted,
+                MockCreateOutcome::Err(
+                    IcloudError::with_retry_at(
+                        "limit",
+                        "已达到限额",
+                        Some(1_796_777_000_000 + HOUR_MS),
+                    )
+                    .rejected(),
+                ),
+            ]),
+            sync_error: None,
+        }));
+
+        let repo = Arc::new(Mutex::new(
+            KeeperRepository::open_in_memory(Some("opt-a")).unwrap(),
+        ));
+        let (events_tx, _) = broadcast::channel(64);
+        let runs = Arc::new(BrowserRunRegistry::new(events_tx.clone()));
+        let dir = std::env::temp_dir().join(format!("icloud-opt-a-{}", uuid::Uuid::new_v4()));
+        let proxies = Arc::new(ProxyManager::new(
+            Arc::clone(&repo),
+            dir.clone(),
+            dir.clone(),
+            dir.clone(),
+        ));
+        let sealing = SealingBox::from_master_key(&MasterKey::generate());
+        let launcher = Arc::new(BrowserLauncher::new(
+            Arc::clone(&runs),
+            Arc::new(HeadlessIdentityCache::default()),
+            Arc::clone(&repo),
+            sealing,
+            proxies,
+            dir.clone(),
+        ));
+        let clock: ClockFn = Arc::new({
+            let now = Arc::clone(&now);
+            move || now.load(Ordering::SeqCst)
+        });
+        let clock_for_driver = Arc::clone(&clock);
+        let remote_for_driver = Arc::clone(&remote);
+        let mgr = IcloudManager::new(IcloudManagerOptions {
+            repo: Arc::clone(&repo),
+            browser_runs: runs,
+            launcher,
+            events_tx,
+            data_dir: dir.clone(),
+            endpoints: IcloudEndpointConfig::default(),
+            clock: Some(clock),
+            browser_factory: Some(Arc::new(move |hooks| {
+                Arc::new(ScriptedDriver {
+                    remote: Arc::clone(&remote_for_driver),
+                    hooks,
+                    clock: Arc::clone(&clock_for_driver),
+                    seq: AtomicU64::new(0),
+                })
+            })),
+        });
+
+        mgr.sync(None).await.unwrap();
+        mgr.save_config(&json!({
+            "enabled": true,
+            "mode": "until_limit",
+            "batchSize": 5,
+            "intervalMinutes": 61,
+            "label": "G",
+            "note": "",
+            "networkMode": "direct"
+        }))
+        .unwrap();
+
+        // 1) 方案 A：第 1 个成功 -> 第 2 个幽灵未落库（不锁 uncertain，继续本轮）-> 第 3 个成功 -> 第 4 个撞限额进入冷却
+        let res = mgr.run_now(None).await.unwrap();
+        assert_eq!(res["ok"], true);
+        assert_eq!(res["count"], 2);
+        assert_eq!(res["limited"], true);
+        assert_eq!(res["unconfirmed"], 1);
+        assert_eq!(mgr.state().status, "cooldown");
+        assert!(mgr.state().pending_email.is_none());
+        assert!(mgr.state().next_run_at.is_some());
+        assert_eq!(mgr.snapshot_stored_data().recent_submitted.len(), 1);
+        assert_eq!(
+            mgr.snapshot_stored_data().recent_submitted[0].email,
+            "script-2@icloud.com"
+        );
+
+        // 2) 若幽灵地址在之后延迟出现在云端列表里，后续任意同步仍应将其标为 unused 并移除观察列表
+        remote.lock().unwrap().emails.push(IcloudEmailDto {
+            id: "late-2".into(),
+            email: "script-2@icloud.com".into(),
+            label: "G".into(),
+            cloud_note: String::new(),
+            local_note: String::new(),
+            usage: "unknown".into(),
+            remote_state: "active".into(),
+            created_at: ms_to_iso(Some(now.load(Ordering::SeqCst))).unwrap(),
+        });
+        mgr.sync(None).await.unwrap();
+        assert!(mgr.snapshot_stored_data().recent_submitted.is_empty());
+        assert_eq!(
+            mgr.state()
+                .emails
+                .iter()
+                .find(|e| e.email == "script-2@icloud.com")
+                .unwrap()
+                .usage,
+            "unused"
+        );
+
+        // 3) 连续 2 次幽灵提交 -> 温和结束本轮，不进 uncertain，保持正常自动调度
+        now.fetch_add(2 * HOUR_MS, Ordering::SeqCst);
+        {
+            let mut r = remote.lock().unwrap();
+            r.script = VecDeque::from([
+                MockCreateOutcome::OkPersisted,
+                MockCreateOutcome::OkPhantom,
+                MockCreateOutcome::OkPhantom,
+            ]);
+        }
+        let res2 = mgr.run_now(None).await.unwrap();
+        assert_eq!(res2["ok"], true);
+        assert_eq!(res2["count"], 1);
+        assert_eq!(res2["unconfirmed"], 2);
+        assert_eq!(mgr.state().status, "idle");
+        assert!(mgr.state().pending_email.is_none());
+        assert!(mgr.state().next_run_at.is_some());
+
+        // 4) format 错误绝不将调度器置 paused 停死，必须保留 nextRunAt
+        remote.lock().unwrap().sync_error = Some(IcloudError::new("format", "列表格式临时异常"));
+        assert!(mgr.sync(None).await.is_err());
+        assert_ne!(mgr.state().status, "paused");
+        assert!(mgr.state().next_run_at.is_some());
+        remote.lock().unwrap().sync_error = None;
+
+        // 5) 遗留 pending_create 不再阻止 run_now，自动同步收口后继续执行本轮
+        {
+            let mut st = mgr.state.lock().unwrap();
+            st.data.pending_create = Some(PendingCreateIntent {
+                email: "stale-pending@icloud.com".into(),
+                at: now.load(Ordering::SeqCst),
+                confirmed: true,
+            });
+            st.data.status = "uncertain".into();
+        }
+        {
+            let mut r = remote.lock().unwrap();
+            r.script = VecDeque::from([
+                MockCreateOutcome::OkPersisted,
+                MockCreateOutcome::Err(
+                    IcloudError::with_retry_at(
+                        "limit",
+                        "已达到限额",
+                        Some(now.load(Ordering::SeqCst) + HOUR_MS),
+                    )
+                    .rejected(),
+                ),
+            ]);
+        }
+        let res3 = mgr.run_now(None).await.unwrap();
+        assert_eq!(res3["count"], 1);
+        assert!(mgr.state().pending_email.is_none());
+        assert!(mgr.state().next_run_at.is_some());
+
+        // 6) pending_delete 失败后自动调度核对并在 tick() 中自愈恢复调度
+        {
+            let mut st = mgr.state.lock().unwrap();
+            st.data.pending_delete = Some(PendingDeleteIntent {
+                id: "missing-del".into(),
+                email: "deleted@icloud.com".into(),
+            });
+        }
+        mgr.record_failure("delete", &IcloudError::new("timeout", "删除超时"));
+        assert_eq!(mgr.state().status, "uncertain");
+        assert!(
+            mgr.state().next_run_at.is_some(),
+            "pending_delete 同样应安排自动同步核对，不能停死自动申请调度"
+        );
+        now.fetch_add(2 * HOUR_MS, Ordering::SeqCst);
+        mgr.tick().await;
+        assert!(mgr.snapshot_stored_data().pending_delete.is_none());
+        assert_eq!(mgr.state().status, "idle");
+        assert!(mgr.state().next_run_at.is_some());
 
         mgr.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);

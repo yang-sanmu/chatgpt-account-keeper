@@ -876,7 +876,7 @@ export function IcloudPage() {
             </fieldset>
             <p className="rounded-control bg-sunken px-3.5 py-2.5 text-xs leading-5 text-muted">
               {mode === "single" ? `每隔 ${draft.intervalMinutes} 分钟申请 1 个。` : mode === "batch" ? `每轮连续申请 ${draft.batchSize ?? 5} 个，完成后等待 ${draft.intervalMinutes} 分钟开始下一轮。` : `连续逐个申请，直到 iCloud 返回限额；达到限额即结束本轮并自动同步，持续申请保持开启，冷却后继续。至少等待 ${draft.intervalMinutes} 分钟，冷却要求更久时按冷却时间等待。`}
-              {mode !== "until_limit" && "定时申请滚动一小时最多尝试 5 次，服务端限制优先。"}每个地址确认成功后才申请下一个；出错或点击停止会结束本轮。开启或保存后先等待设定间隔，也可点击“立即执行一轮”跳过本地冷却：成功至少 1 个后从本轮结束重新计时，零成功保留原冷却和下次自动申请时间。可查看上方下次自动申请时间。最小化到托盘后继续，完全退出或休眠期间停止，恢复后不集中补跑。
+              {mode !== "until_limit" && "定时申请滚动一小时最多尝试 5 次，服务端限制优先。"}若单个地址提交后同步未在云端出现，会自动记入待观察并按计划继续（本轮连续 2 次未确认则温和结束本轮），不会停止自动申请调度；仅登录失效、切换账号或手动关闭才会停止调度。开启或保存后先等待设定间隔，也可点击“立即执行一轮”跳过本地冷却：成功至少 1 个后从本轮结束重新计时，零成功保留原冷却和下次自动申请时间。可查看上方下次自动申请时间。最小化到托盘后继续，完全退出或休眠期间停止，恢复后不集中补跑。
             </p>
             <DialogFooter>
               <Button type="button" variant="ghost" disabled={working} onClick={closeConfig}>取消</Button>

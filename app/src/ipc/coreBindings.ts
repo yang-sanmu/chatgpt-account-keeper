@@ -85,18 +85,22 @@ export const commands = {
 	coreConversationsRemove: (name: string, options?: InvokeOptions) => __TAURI_INVOKE<RemoveAccountResult>("core_conversations_remove", { name }, options),
 	coreHistoryQuery: (input: HistoryQueryInput, options?: InvokeOptions) => __TAURI_INVOKE<HistoryEntryDto[]>("core_history_query", { input }, options),
 	coreHistoryListAccounts: (options?: InvokeOptions) => __TAURI_INVOKE<HistoryAccountDto[]>("core_history_list_accounts", undefined, options),
-	coreIcloudGetState: (options?: InvokeOptions) => __TAURI_INVOKE<IcloudStateDto>("core_icloud_get_state", undefined, options),
-	coreIcloudSaveConfig: (config: JsonValue, options?: InvokeOptions) => __TAURI_INVOKE<IcloudStateDto>("core_icloud_save_config", { config }, options),
-	coreIcloudOpen: (options?: InvokeOptions) => __TAURI_INVOKE<OperationDto>("core_icloud_open", undefined, options),
-	coreIcloudClose: (options?: InvokeOptions) => __TAURI_INVOKE<OperationDto>("core_icloud_close", undefined, options),
-	coreIcloudSync: (options?: InvokeOptions) => __TAURI_INVOKE<OperationDto>("core_icloud_sync", undefined, options),
-	coreIcloudCreate: (options?: InvokeOptions) => __TAURI_INVOKE<OperationDto>("core_icloud_create", undefined, options),
-	coreIcloudRunNow: (options?: InvokeOptions) => __TAURI_INVOKE<OperationDto>("core_icloud_run_now", undefined, options),
+	coreIcloudGetState: (options?: InvokeOptions) => __TAURI_INVOKE<IcloudOverviewDto>("core_icloud_get_state", undefined, options),
+	coreIcloudAddAccount: (input: IcloudAccountCreateInput, options?: InvokeOptions) => __TAURI_INVOKE<IcloudAccountStateDto>("core_icloud_add_account", { input }, options),
+	coreIcloudRenameAccount: (input: IcloudAccountRenameInput, options?: InvokeOptions) => __TAURI_INVOKE<IcloudOverviewDto>("core_icloud_rename_account", { input }, options),
+	coreIcloudRemoveAccount: (input: IcloudAccountRemoveInput, options?: InvokeOptions) => __TAURI_INVOKE<IcloudOverviewDto>("core_icloud_remove_account", { input }, options),
+	coreIcloudSaveConfig: (input: IcloudSaveConfigInput, options?: InvokeOptions) => __TAURI_INVOKE<IcloudOverviewDto>("core_icloud_save_config", { input }, options),
+	coreIcloudOpen: (input: IcloudAccountTargetInput, options?: InvokeOptions) => __TAURI_INVOKE<OperationDto>("core_icloud_open", { input }, options),
+	coreIcloudClose: (input: IcloudAccountTargetInput, options?: InvokeOptions) => __TAURI_INVOKE<OperationDto>("core_icloud_close", { input }, options),
+	coreIcloudSync: (input: IcloudAccountTargetInput, options?: InvokeOptions) => __TAURI_INVOKE<OperationDto>("core_icloud_sync", { input }, options),
+	coreIcloudCreate: (input: IcloudAccountTargetInput, options?: InvokeOptions) => __TAURI_INVOKE<OperationDto>("core_icloud_create", { input }, options),
+	coreIcloudRunNow: (input: IcloudAccountTargetInput, options?: InvokeOptions) => __TAURI_INVOKE<OperationDto>("core_icloud_run_now", { input }, options),
+	coreIcloudPlanDelete: (input: IcloudPlanDeleteInput, options?: InvokeOptions) => __TAURI_INVOKE<IcloudPlanDeletePreviewDto>("core_icloud_plan_delete", { input }, options),
 	coreIcloudDelete: (input: IcloudDeleteInput, options?: InvokeOptions) => __TAURI_INVOKE<OperationDto>("core_icloud_delete", { input }, options),
-	coreIcloudCancelDelete: (options?: InvokeOptions) => __TAURI_INVOKE<IcloudStateDto>("core_icloud_cancel_delete", undefined, options),
-	coreIcloudStop: (options?: InvokeOptions) => __TAURI_INVOKE<IcloudStateDto>("core_icloud_stop", undefined, options),
-	coreIcloudUpdateLocal: (input: IcloudLocalUpdateInput, options?: InvokeOptions) => __TAURI_INVOKE<IcloudStateDto>("core_icloud_update_local", { input }, options),
-	coreIcloudAcknowledge: (options?: InvokeOptions) => __TAURI_INVOKE<IcloudStateDto>("core_icloud_acknowledge", undefined, options),
+	coreIcloudCancelDelete: (options?: InvokeOptions) => __TAURI_INVOKE<IcloudOverviewDto>("core_icloud_cancel_delete", undefined, options),
+	coreIcloudStop: (input: IcloudAccountTargetInput, options?: InvokeOptions) => __TAURI_INVOKE<IcloudOverviewDto>("core_icloud_stop", { input }, options),
+	coreIcloudUpdateLocal: (input: IcloudLocalUpdateInput, options?: InvokeOptions) => __TAURI_INVOKE<IcloudOverviewDto>("core_icloud_update_local", { input }, options),
+	coreIcloudAcknowledge: (input: IcloudAccountTargetInput, options?: InvokeOptions) => __TAURI_INVOKE<IcloudOverviewDto>("core_icloud_acknowledge", { input }, options),
 	coreProfilesScan: (options?: InvokeOptions) => __TAURI_INVOKE<OperationDto>("core_profiles_scan", undefined, options),
 	coreProfilesCleanCache: (input: ProfileCleanInput, options?: InvokeOptions) => __TAURI_INVOKE<OperationDto>("core_profiles_clean_cache", { input }, options),
 	coreProfilesArchiveOrphan: (name: string, options?: InvokeOptions) => __TAURI_INVOKE<OperationDto>("core_profiles_archive_orphan", { name }, options),
@@ -406,7 +410,7 @@ export type CoreBootstrapDto = {
 	temporaryWindows: TemporaryWindowResultDto[],
 	temporaryWindowsTrash: TemporaryWindowTrashItemDto[],
 	temporaryWindowHomepagePresets: TemporaryWindowHomepagePresetDto[],
-	icloud?: IcloudStateDto | null,
+	icloud?: IcloudOverviewDto | null,
 	groups: GroupDto[],
 	proxies: CoreProxyStateDto,
 	conversations: { [key in string]: ConversationSetDto },
@@ -600,6 +604,43 @@ export type HistoryRoundDto = {
 	at: string | null,
 };
 
+export type IcloudAccountCreateInput = {
+	displayName: string,
+};
+
+export type IcloudAccountRemoveInput = {
+	accountId: string,
+	purgeProfile?: boolean | null,
+};
+
+export type IcloudAccountRenameInput = {
+	accountId: string,
+	displayName: string,
+};
+
+export type IcloudAccountStateDto = {
+	accountId: string,
+	displayName: string,
+	sortOrder: number,
+	profileRel: string,
+	config: IcloudConfigDto,
+	status: string,
+	busy: boolean,
+	browserOpen: boolean,
+	bound: boolean,
+	nextRunAt: string | null,
+	cooldownUntil: string | null,
+	lastSyncAt: string | null,
+	lastMessage: string,
+	pendingEmail: string | null,
+	emails: IcloudEmailDto[],
+	history: IcloudHistoryEntryDto[],
+};
+
+export type IcloudAccountTargetInput = {
+	accountId: string,
+};
+
 export type IcloudConfigDto = {
 	enabled: boolean,
 	mode?: string | null,
@@ -612,6 +653,7 @@ export type IcloudConfigDto = {
 
 export type IcloudDeleteInput = {
 	emails: string[],
+	syncUnmatched?: boolean | null,
 };
 
 export type IcloudEmailDto = {
@@ -633,24 +675,39 @@ export type IcloudHistoryEntryDto = {
 };
 
 export type IcloudLocalUpdateInput = {
-	ids: string[],
+	items: IcloudUpdateLocalItem[],
 	usage?: string | null,
 	localNote?: string | null,
 };
 
-export type IcloudStateDto = {
-	config: IcloudConfigDto,
-	status: string,
-	busy: boolean,
-	browserOpen: boolean,
-	bound: boolean,
-	nextRunAt: string | null,
-	cooldownUntil: string | null,
-	lastSyncAt: string | null,
-	lastMessage: string,
-	pendingEmail: string | null,
-	emails: IcloudEmailDto[],
-	history: IcloudHistoryEntryDto[],
+export type IcloudOverviewDto = {
+	accounts: IcloudAccountStateDto[],
+};
+
+export type IcloudPlanDeleteGroupDto = {
+	accountId: string,
+	displayName: string,
+	emails: string[],
+};
+
+export type IcloudPlanDeleteInput = {
+	emails: string[],
+};
+
+export type IcloudPlanDeletePreviewDto = {
+	total: number,
+	groups: IcloudPlanDeleteGroupDto[],
+	unmatched: string[],
+};
+
+export type IcloudSaveConfigInput = {
+	accountId: string,
+	config: JsonValue,
+};
+
+export type IcloudUpdateLocalItem = {
+	accountId: string,
+	id: string,
 };
 
 export type ImportCustomProxyInput = {

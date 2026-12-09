@@ -12,7 +12,7 @@ import {
   makeProfileScan,
   tauri,
 } from "@/test/harness";
-import type { Operation } from "@/ipc/types";
+import type { IcloudAccountState, IcloudOverviewState, Operation } from "@/ipc/types";
 import { __resetKeeperStoreForTests, useKeeperStore } from "../keeperStore";
 import { selectVisibleAccounts } from "../accountModel";
 
@@ -957,5 +957,207 @@ describe("Profile 操作后即时刷新", () => {
     }));
     expect(store().profileScan?.archives).toHaveLength(0);
     expect(store().profileScan?.totals.archiveCount).toBe(0);
+  });
+});
+
+describe("iCloud 多账号 IPC 与状态管理", () => {
+  const makeIcloudAccount = (overrides: Partial<IcloudAccountState> = {}): IcloudAccountState => ({
+    accountId: "icloud_primary",
+    displayName: "默认 iCloud",
+    sortOrder: 0,
+    profileRel: "icloud-profiles/primary",
+    config: {
+      enabled: false,
+      mode: "single",
+      intervalMinutes: 15,
+      label: "G",
+      note: "",
+      networkMode: "direct",
+    },
+    status: "idle",
+    busy: false,
+    browserOpen: false,
+    bound: true,
+    nextRunAt: null,
+    cooldownUntil: null,
+    lastSyncAt: null,
+    lastMessage: "",
+    pendingEmail: null,
+    emails: [],
+    history: [],
+    ...overrides,
+  });
+
+  it("支持增删改账号、单账号配置/停止/核对与跨账号更新本地属性", async () => {
+    const primary = makeIcloudAccount();
+    const secondary = makeIcloudAccount({
+      accountId: "icloud_second",
+      displayName: "美区小号",
+      sortOrder: 1,
+      profileRel: "icloud-profiles/icloud_second",
+    });
+    const received: Record<string, unknown> = {};
+
+    tauri.emitBootstrap(makeBootstrap({ icloud: { accounts: [primary] } }));
+    expect(store().icloud?.accounts.map((a) => a.accountId)).toEqual(["icloud_primary"]);
+
+    tauri.onMethod("icloud.addAccount", (params) => {
+      received.addAccount = params;
+      return secondary;
+    });
+    const added = await store().addIcloudAccount("美区小号");
+    expect(received.addAccount).toEqual({ displayName: "美区小号" });
+    expect(added.accountId).toBe("icloud_second");
+    expect(store().icloud?.accounts.map((a) => a.accountId)).toEqual([
+      "icloud_primary",
+      "icloud_second",
+    ]);
+
+    tauri.onMethod("icloud.renameAccount", (params) => {
+      received.renameAccount = params;
+      return {
+        accounts: [primary, { ...secondary, displayName: "主力小号" }],
+      } satisfies IcloudOverviewState;
+    });
+    await store().renameIcloudAccount("icloud_second", "主力小号");
+    expect(received.renameAccount).toEqual({
+      accountId: "icloud_second",
+      displayName: "主力小号",
+    });
+    expect(store().icloud?.accounts[1]?.displayName).toBe("主力小号");
+
+    tauri.onMethod("icloud.saveConfig", (params) => {
+      received.saveConfig = params;
+      return {
+        accounts: [primary, { ...secondary, config: params.config as IcloudAccountState["config"] }],
+      } satisfies IcloudOverviewState;
+    });
+    await store().saveIcloudConfig("icloud_second", {
+      ...secondary.config,
+      enabled: true,
+      intervalMinutes: 30,
+    });
+    expect(received.saveConfig).toMatchObject({
+      accountId: "icloud_second",
+      config: { enabled: true, intervalMinutes: 30 },
+    });
+    expect(store().icloud?.accounts[1]?.config.enabled).toBe(true);
+
+    tauri.onMethod("icloud.stop", (params) => {
+      received.stop = params;
+      return {
+        accounts: [primary, { ...secondary, config: { ...secondary.config, enabled: false } }],
+      } satisfies IcloudOverviewState;
+    });
+    await store().stopIcloudAccount("icloud_second");
+    expect(received.stop).toEqual({ accountId: "icloud_second" });
+    expect(store().icloud?.accounts[1]?.config.enabled).toBe(false);
+
+    tauri.onMethod("icloud.acknowledge", (params) => {
+      received.acknowledge = params;
+      return { accounts: [primary, secondary] } satisfies IcloudOverviewState;
+    });
+    await store().acknowledgeIcloudAccount("icloud_second");
+    expect(received.acknowledge).toEqual({ accountId: "icloud_second" });
+
+    tauri.onMethod("icloud.updateLocal", (params) => {
+      received.updateLocal = params;
+      return { accounts: [primary, secondary] } satisfies IcloudOverviewState;
+    });
+    await store().updateIcloudLocal({
+      items: [
+        { accountId: "icloud_primary", id: "e1" },
+        { accountId: "icloud_second", id: "e2" },
+      ],
+      usage: "used",
+    });
+    expect(received.updateLocal).toEqual({
+      items: [
+        { accountId: "icloud_primary", id: "e1" },
+        { accountId: "icloud_second", id: "e2" },
+      ],
+      usage: "used",
+    });
+
+    tauri.onMethod("icloud.removeAccount", (params) => {
+      received.removeAccount = params;
+      return { accounts: [primary] } satisfies IcloudOverviewState;
+    });
+    await store().removeIcloudAccount("icloud_second", true);
+    expect(received.removeAccount).toEqual({ accountId: "icloud_second", purgeProfile: true });
+    expect(store().icloud?.accounts.map((a) => a.accountId)).toEqual(["icloud_primary"]);
+  });
+
+  it("支持跨账号删除预览、带 syncUnmatched 提交、取消与 icloud.changed 事件同步", async () => {
+    let deleteParams: unknown;
+    tauri.onMethod("icloud.planDelete", (params) => ({
+      total: (params.emails as string[]).length,
+      groups: [
+        { accountId: "icloud_primary", displayName: "默认 iCloud", emails: ["a@icloud.com"] },
+      ],
+      unmatched: ["b@icloud.com"],
+    }));
+
+    const plan = await store().planIcloudDelete(["a@icloud.com", "b@icloud.com"]);
+    expect(plan).toEqual({
+      total: 2,
+      groups: [
+        { accountId: "icloud_primary", displayName: "默认 iCloud", emails: ["a@icloud.com"] },
+      ],
+      unmatched: ["b@icloud.com"],
+    });
+
+    tauri.onMethod("icloud.delete", (params) => {
+      deleteParams = params;
+      return makeOperation({
+        id: "op-multi-del",
+        kind: "icloud-delete",
+        resourceId: "icloud_batch_delete",
+        state: "running",
+      });
+    });
+    await store().startIcloudDelete(["a@icloud.com", "b@icloud.com"], { syncUnmatched: false });
+    expect(deleteParams).toEqual({
+      emails: ["a@icloud.com", "b@icloud.com"],
+      syncUnmatched: false,
+    });
+
+    const afterCancel: IcloudOverviewState = {
+      accounts: [makeIcloudAccount({ status: "idle", lastMessage: "已停止批量删除" })],
+    };
+    tauri.onMethod("icloud.cancelDelete", () => afterCancel);
+    const cancelled = await store().cancelIcloudDelete();
+    expect(cancelled).toEqual(afterCancel);
+    expect(store().icloud).toEqual(afterCancel);
+
+    const pushed: IcloudOverviewState = {
+      accounts: [
+        makeIcloudAccount({ lastMessage: "账号一已同步" }),
+        makeIcloudAccount({ accountId: "icloud_2", displayName: "二号", sortOrder: 1 }),
+      ],
+    };
+    tauri.emitAgentEvent("icloud.changed", pushed);
+    expect(store().icloud).toEqual(pushed);
+  });
+
+  it("addIcloudAccount 若晚于更新后的 icloud.changed 返回，不会用旧快照覆盖较新状态", async () => {
+    const primary = makeIcloudAccount();
+    const initialCreated = makeIcloudAccount({
+      accountId: "icloud_race",
+      displayName: "新账号",
+      sortOrder: 1,
+      status: "not_logged_in",
+    });
+    const fresherFromEvent = { ...initialCreated, status: "idle" as const, lastMessage: "已登录" };
+
+    tauri.emitBootstrap(makeBootstrap({ icloud: { accounts: [primary] } }));
+    tauri.onMethod("icloud.addAccount", () => {
+      tauri.emitAgentEvent("icloud.changed", { accounts: [primary, fresherFromEvent] });
+      return initialCreated;
+    });
+
+    await store().addIcloudAccount("新账号");
+    expect(store().icloud?.accounts[1]?.status).toBe("idle");
+    expect(store().icloud?.accounts[1]?.lastMessage).toBe("已登录");
   });
 });

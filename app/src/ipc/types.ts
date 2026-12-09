@@ -681,9 +681,26 @@ export interface IcloudEmail {
   createdAt: string;
 }
 
+export interface IcloudHistoryEntry {
+  at: string;
+  action: string;
+  outcome: string;
+  message: string;
+}
+
+export type IcloudAccountStatus =
+  | "not_logged_in"
+  | "idle"
+  | "running"
+  | "deleting"
+  | "cooldown"
+  | "needs_login"
+  | "paused"
+  | "uncertain";
+
 export interface IcloudState {
   config: IcloudConfig;
-  status: "not_logged_in" | "idle" | "running" | "deleting" | "cooldown" | "needs_login" | "paused" | "uncertain";
+  status: IcloudAccountStatus;
   busy: boolean;
   browserOpen: boolean;
   bound: boolean;
@@ -693,20 +710,71 @@ export interface IcloudState {
   lastMessage: string;
   pendingEmail: string | null;
   emails: IcloudEmail[];
-  history: {
-    at: string;
-    action: string;
-    outcome: string;
-    message: string;
-  }[];
+  history: IcloudHistoryEntry[];
+}
+
+export interface IcloudAccountState extends IcloudState {
+  accountId: string;
+  displayName: string;
+  sortOrder: number;
+  profileRel: string;
+}
+
+export interface IcloudOverviewState {
+  accounts: IcloudAccountState[];
+}
+
+export interface IcloudAccountCreateParams {
+  displayName: string;
+}
+
+export interface IcloudAccountRenameParams {
+  accountId: string;
+  displayName: string;
+}
+
+export interface IcloudAccountRemoveParams {
+  accountId: string;
+  purgeProfile?: boolean;
+}
+
+export interface IcloudAccountTargetParams {
+  accountId: string;
+}
+
+export interface IcloudSaveConfigParams {
+  accountId: string;
+  config: IcloudConfig;
 }
 
 export interface IcloudDeleteParams {
   emails: [string, ...string[]];
+  syncUnmatched?: boolean;
+}
+
+export interface IcloudPlanDeleteParams {
+  emails: [string, ...string[]];
+}
+
+export interface IcloudDeletePlanGroup {
+  accountId: string;
+  displayName: string;
+  emails: string[];
+}
+
+export interface IcloudDeletePlan {
+  total: number;
+  groups: IcloudDeletePlanGroup[];
+  unmatched: string[];
+}
+
+export interface IcloudUpdateLocalItem {
+  accountId: string;
+  id: string;
 }
 
 export interface IcloudLocalParams {
-  ids: [string, ...string[]];
+  items: [IcloudUpdateLocalItem, ...IcloudUpdateLocalItem[]];
   usage?: "unknown" | "unused" | "used";
   localNote?: string;
 }
@@ -1146,7 +1214,7 @@ export interface BootstrapResult {
   temporaryWindows?: TemporaryWindowArray;
   temporaryWindowsTrash?: TemporaryWindowTrashArray;
   temporaryWindowHomepagePresets?: TemporaryWindowHomepagePresetArray;
-  icloud?: IcloudState;
+  icloud?: IcloudOverviewState | null;
   groups: GroupArray;
   proxies: ProxyStateResult;
   conversations: ConversationMap;
@@ -1221,7 +1289,7 @@ interface EventEnvelopeBase {
 }
 
 export type AgentEventEnvelope =
-  | (EventEnvelopeBase & { name: "icloud.changed"; payload: IcloudState })
+  | (EventEnvelopeBase & { name: "icloud.changed"; payload: IcloudOverviewState })
   | (EventEnvelopeBase & { name: "temporaryWindows.changed"; payload: TemporaryWindowArray })
   | (EventEnvelopeBase & { name: "temporaryWindowsTrash.changed"; payload: TemporaryWindowTrashArray })
   | (EventEnvelopeBase & {
@@ -1252,18 +1320,22 @@ export type AgentEventEnvelope =
     });
 
 export interface IpcMethodContracts {
-  "icloud.getState": { params: Record<string, never>; result: IcloudState };
-  "icloud.saveConfig": { params: IcloudConfig; result: IcloudState };
-  "icloud.open": { params: Record<string, never>; result: Operation };
-  "icloud.close": { params: Record<string, never>; result: Operation };
-  "icloud.sync": { params: Record<string, never>; result: Operation };
-  "icloud.create": { params: Record<string, never>; result: Operation };
-  "icloud.runNow": { params: Record<string, never>; result: Operation };
+  "icloud.getState": { params: Record<string, never>; result: IcloudOverviewState };
+  "icloud.addAccount": { params: IcloudAccountCreateParams; result: IcloudAccountState };
+  "icloud.renameAccount": { params: IcloudAccountRenameParams; result: IcloudOverviewState };
+  "icloud.removeAccount": { params: IcloudAccountRemoveParams; result: IcloudOverviewState };
+  "icloud.saveConfig": { params: IcloudSaveConfigParams; result: IcloudOverviewState };
+  "icloud.open": { params: IcloudAccountTargetParams; result: Operation };
+  "icloud.close": { params: IcloudAccountTargetParams; result: Operation };
+  "icloud.sync": { params: IcloudAccountTargetParams; result: Operation };
+  "icloud.create": { params: IcloudAccountTargetParams; result: Operation };
+  "icloud.runNow": { params: IcloudAccountTargetParams; result: Operation };
+  "icloud.planDelete": { params: IcloudPlanDeleteParams; result: IcloudDeletePlan };
   "icloud.delete": { params: IcloudDeleteParams; result: Operation };
-  "icloud.cancelDelete": { params: Record<string, never>; result: IcloudState };
-  "icloud.stop": { params: Record<string, never>; result: IcloudState };
-  "icloud.updateLocal": { params: IcloudLocalParams; result: IcloudState };
-  "icloud.acknowledge": { params: Record<string, never>; result: IcloudState };
+  "icloud.cancelDelete": { params: Record<string, never>; result: IcloudOverviewState };
+  "icloud.stop": { params: IcloudAccountTargetParams; result: IcloudOverviewState };
+  "icloud.updateLocal": { params: IcloudLocalParams; result: IcloudOverviewState };
+  "icloud.acknowledge": { params: IcloudAccountTargetParams; result: IcloudOverviewState };
   "temporaryWindows.list": { params: Record<string, never>; result: TemporaryWindowArray };
   "temporaryWindows.save": { params: TemporaryWindowSaveParams; result: TemporaryWindowResult };
   "temporaryWindows.open": { params: IdParams; result: Operation };

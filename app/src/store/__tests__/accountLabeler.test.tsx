@@ -74,4 +74,59 @@ describe("账号标签的回退链", () => {
     expect(result.current(undefined)).toEqual({ label: "—", known: false });
     expect(result.current("")).toEqual({ label: "—", known: false });
   });
+
+  it("iCloud 多账号按 accountId 返回带名称的已知标签", () => {
+    act(() => {
+      tauri.emitAgentEvent("icloud.changed", {
+        accounts: [
+          {
+            accountId: "icloud_primary",
+            displayName: "默认 iCloud",
+            sortOrder: 0,
+            profileRel: "icloud-profiles/primary",
+            config: { enabled: false, intervalMinutes: 15, label: "G", note: "", networkMode: "direct" },
+            status: "idle",
+            busy: false,
+            browserOpen: false,
+            bound: true,
+            nextRunAt: null,
+            cooldownUntil: null,
+            lastSyncAt: null,
+            lastMessage: "",
+            pendingEmail: null,
+            emails: [],
+            history: [],
+          },
+          {
+            accountId: "icloud_second",
+            displayName: "美区小号",
+            sortOrder: 1,
+            profileRel: "icloud-profiles/icloud_second",
+            config: { enabled: false, intervalMinutes: 15, label: "G", note: "", networkMode: "direct" },
+            status: "idle",
+            busy: false,
+            browserOpen: false,
+            bound: false,
+            nextRunAt: null,
+            cooldownUntil: null,
+            lastSyncAt: null,
+            lastMessage: "",
+            pendingEmail: null,
+            emails: [],
+            history: [],
+          },
+        ],
+      });
+    });
+
+    const { result } = renderHook(() => useAccountLabeler());
+    expect(result.current("icloud_primary")).toEqual({
+      label: "iCloud · 默认 iCloud",
+      known: true,
+    });
+    expect(result.current("icloud_second")).toEqual({
+      label: "iCloud · 美区小号",
+      known: true,
+    });
+  });
 });

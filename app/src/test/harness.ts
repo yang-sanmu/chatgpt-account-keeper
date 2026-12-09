@@ -331,26 +331,63 @@ const CORE_COMMAND_TO_METHOD: Record<
   },
   core_history_list_accounts: { method: "history.listAccounts", toParams: () => ({}) },
   core_icloud_get_state: { method: "icloud.getState", toParams: () => ({}) },
+  core_icloud_add_account: {
+    method: "icloud.addAccount",
+    toParams: (args) => (args?.input ?? {}) as Record<string, unknown>,
+  },
+  core_icloud_rename_account: {
+    method: "icloud.renameAccount",
+    toParams: (args) => (args?.input ?? {}) as Record<string, unknown>,
+  },
+  core_icloud_remove_account: {
+    method: "icloud.removeAccount",
+    toParams: (args) => (args?.input ?? {}) as Record<string, unknown>,
+  },
   core_icloud_save_config: {
     method: "icloud.saveConfig",
-    toParams: (args) => (args?.config ?? {}) as Record<string, unknown>,
+    toParams: (args) => (args?.input ?? {}) as Record<string, unknown>,
   },
-  core_icloud_open: { method: "icloud.open", toParams: () => ({}) },
-  core_icloud_close: { method: "icloud.close", toParams: () => ({}) },
-  core_icloud_sync: { method: "icloud.sync", toParams: () => ({}) },
-  core_icloud_create: { method: "icloud.create", toParams: () => ({}) },
-  core_icloud_run_now: { method: "icloud.runNow", toParams: () => ({}) },
+  core_icloud_open: {
+    method: "icloud.open",
+    toParams: (args) => (args?.input ?? {}) as Record<string, unknown>,
+  },
+  core_icloud_close: {
+    method: "icloud.close",
+    toParams: (args) => (args?.input ?? {}) as Record<string, unknown>,
+  },
+  core_icloud_sync: {
+    method: "icloud.sync",
+    toParams: (args) => (args?.input ?? {}) as Record<string, unknown>,
+  },
+  core_icloud_create: {
+    method: "icloud.create",
+    toParams: (args) => (args?.input ?? {}) as Record<string, unknown>,
+  },
+  core_icloud_run_now: {
+    method: "icloud.runNow",
+    toParams: (args) => (args?.input ?? {}) as Record<string, unknown>,
+  },
+  core_icloud_plan_delete: {
+    method: "icloud.planDelete",
+    toParams: (args) => (args?.input ?? {}) as Record<string, unknown>,
+  },
   core_icloud_delete: {
     method: "icloud.delete",
     toParams: (args) => (args?.input ?? {}) as Record<string, unknown>,
   },
   core_icloud_cancel_delete: { method: "icloud.cancelDelete", toParams: () => ({}) },
-  core_icloud_stop: { method: "icloud.stop", toParams: () => ({}) },
+  core_icloud_stop: {
+    method: "icloud.stop",
+    toParams: (args) => (args?.input ?? {}) as Record<string, unknown>,
+  },
   core_icloud_update_local: {
     method: "icloud.updateLocal",
     toParams: (args) => (args?.input ?? {}) as Record<string, unknown>,
   },
-  core_icloud_acknowledge: { method: "icloud.acknowledge", toParams: () => ({}) },
+  core_icloud_acknowledge: {
+    method: "icloud.acknowledge",
+    toParams: (args) => (args?.input ?? {}) as Record<string, unknown>,
+  },
   core_profiles_scan: { method: "profiles.scan", toParams: () => ({}) },
   core_profiles_clean_cache: {
     method: "profiles.cleanCache",

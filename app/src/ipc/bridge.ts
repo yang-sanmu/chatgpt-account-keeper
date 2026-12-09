@@ -41,10 +41,15 @@ import {
   type EnvironmentUpdateInput as CoreEnvironmentUpdateInput,
   type GroupPatch as CoreGroupPatch,
   type HistoryQueryInput as CoreHistoryQueryInput,
+  type IcloudAccountCreateInput as CoreIcloudAccountCreateInput,
+  type IcloudAccountRemoveInput as CoreIcloudAccountRemoveInput,
+  type IcloudAccountRenameInput as CoreIcloudAccountRenameInput,
+  type IcloudAccountTargetInput as CoreIcloudAccountTargetInput,
   type IcloudDeleteInput as CoreIcloudDeleteInput,
   type IcloudLocalUpdateInput as CoreIcloudLocalUpdateInput,
+  type IcloudPlanDeleteInput as CoreIcloudPlanDeleteInput,
+  type IcloudSaveConfigInput as CoreIcloudSaveConfigInput,
   type ImportCustomProxyInput as CoreImportCustomProxyInput,
-  type JsonValue as CoreJsonValue,
   type LoginStartInput as CoreLoginStartInput,
   type MailSettingsPatch as CoreMailSettingsPatch,
   type MailTestInput as CoreMailTestInput,
@@ -396,20 +401,46 @@ export async function agentCall<M extends IpcMethod>(
         return (await coreCommands.coreHistoryListAccounts()) as unknown as IpcResult<M>;
       case "icloud.getState":
         return (await coreCommands.coreIcloudGetState()) as unknown as IpcResult<M>;
+      case "icloud.addAccount":
+        return (await coreCommands.coreIcloudAddAccount(
+          raw as unknown as CoreIcloudAccountCreateInput
+        )) as unknown as IpcResult<M>;
+      case "icloud.renameAccount":
+        return (await coreCommands.coreIcloudRenameAccount(
+          raw as unknown as CoreIcloudAccountRenameInput
+        )) as unknown as IpcResult<M>;
+      case "icloud.removeAccount":
+        return (await coreCommands.coreIcloudRemoveAccount(
+          raw as unknown as CoreIcloudAccountRemoveInput
+        )) as unknown as IpcResult<M>;
       case "icloud.saveConfig":
         return (await coreCommands.coreIcloudSaveConfig(
-          raw as unknown as CoreJsonValue
+          raw as unknown as CoreIcloudSaveConfigInput
         )) as unknown as IpcResult<M>;
       case "icloud.open":
-        return (await coreCommands.coreIcloudOpen()) as unknown as IpcResult<M>;
+        return (await coreCommands.coreIcloudOpen(
+          raw as unknown as CoreIcloudAccountTargetInput
+        )) as unknown as IpcResult<M>;
       case "icloud.close":
-        return (await coreCommands.coreIcloudClose()) as unknown as IpcResult<M>;
+        return (await coreCommands.coreIcloudClose(
+          raw as unknown as CoreIcloudAccountTargetInput
+        )) as unknown as IpcResult<M>;
       case "icloud.sync":
-        return (await coreCommands.coreIcloudSync()) as unknown as IpcResult<M>;
+        return (await coreCommands.coreIcloudSync(
+          raw as unknown as CoreIcloudAccountTargetInput
+        )) as unknown as IpcResult<M>;
       case "icloud.create":
-        return (await coreCommands.coreIcloudCreate()) as unknown as IpcResult<M>;
+        return (await coreCommands.coreIcloudCreate(
+          raw as unknown as CoreIcloudAccountTargetInput
+        )) as unknown as IpcResult<M>;
       case "icloud.runNow":
-        return (await coreCommands.coreIcloudRunNow()) as unknown as IpcResult<M>;
+        return (await coreCommands.coreIcloudRunNow(
+          raw as unknown as CoreIcloudAccountTargetInput
+        )) as unknown as IpcResult<M>;
+      case "icloud.planDelete":
+        return (await coreCommands.coreIcloudPlanDelete(
+          raw as unknown as CoreIcloudPlanDeleteInput
+        )) as unknown as IpcResult<M>;
       case "icloud.delete":
         return (await coreCommands.coreIcloudDelete(
           raw as unknown as CoreIcloudDeleteInput
@@ -417,13 +448,17 @@ export async function agentCall<M extends IpcMethod>(
       case "icloud.cancelDelete":
         return (await coreCommands.coreIcloudCancelDelete()) as unknown as IpcResult<M>;
       case "icloud.stop":
-        return (await coreCommands.coreIcloudStop()) as unknown as IpcResult<M>;
+        return (await coreCommands.coreIcloudStop(
+          raw as unknown as CoreIcloudAccountTargetInput
+        )) as unknown as IpcResult<M>;
       case "icloud.updateLocal":
         return (await coreCommands.coreIcloudUpdateLocal(
           raw as unknown as CoreIcloudLocalUpdateInput
         )) as unknown as IpcResult<M>;
       case "icloud.acknowledge":
-        return (await coreCommands.coreIcloudAcknowledge()) as unknown as IpcResult<M>;
+        return (await coreCommands.coreIcloudAcknowledge(
+          raw as unknown as CoreIcloudAccountTargetInput
+        )) as unknown as IpcResult<M>;
       case "profiles.scan":
         return (await coreCommands.coreProfilesScan()) as unknown as IpcResult<M>;
       case "profiles.cleanCache":

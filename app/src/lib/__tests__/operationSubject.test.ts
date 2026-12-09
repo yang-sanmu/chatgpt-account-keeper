@@ -10,6 +10,7 @@ import type { ProxyNode } from "@/ipc/types";
 
 const KNOWN_ACCOUNTS: Record<string, string> = {
   "acc-1": "ba***7@i***d.com",
+  "icloud_second": "iCloud · 美区小号",
 };
 
 const lookup = {
@@ -112,6 +113,22 @@ describe("其它资源类型", () => {
     expect(
       resolveOperationSubject(makeOperation({ kind: "proxy-test-all" }), lookup).title
     ).toBe("全局");
+  });
+
+  it("iCloud 单账号任务展示具体账号名，跨账号批量删除回退为统一标题", () => {
+    expect(
+      resolveOperationSubject(
+        makeOperation({ kind: "icloud-sync", resourceId: "icloud_second" }),
+        lookup
+      )
+    ).toEqual({ title: "iCloud · 美区小号", action: "同步邮箱", deletedAccount: false });
+
+    expect(
+      resolveOperationSubject(
+        makeOperation({ kind: "icloud-delete", resourceId: "icloud_batch_delete" }),
+        lookup
+      )
+    ).toEqual({ title: "iCloud 隐私邮箱", action: "删除邮箱", deletedAccount: false });
   });
 });
 

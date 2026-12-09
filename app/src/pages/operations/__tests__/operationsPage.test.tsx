@@ -78,18 +78,26 @@ describe("历史任务的完成态展示", () => {
 
   it("进行中的 iCloud 批量删除任务支持在任务中心停止", async () => {
     tauri.onMethod("icloud.cancelDelete", () => ({
-      config: { enabled: true, intervalMinutes: 61, label: "G", note: "", networkMode: "direct" },
-      status: "deleting",
-      bound: true,
-      busy: true,
-      browserOpen: false,
-      nextRunAt: null,
-      cooldownUntil: null,
-      lastSyncAt: null,
-      lastMessage: "正在停止批量删除",
-      pendingEmail: null,
-      emails: [],
-      history: [],
+      accounts: [
+        {
+          accountId: "icloud_primary",
+          displayName: "默认 iCloud",
+          sortOrder: 0,
+          profileRel: "icloud-profiles/primary",
+          config: { enabled: true, intervalMinutes: 61, label: "G", note: "", networkMode: "direct" },
+          status: "deleting",
+          bound: true,
+          busy: true,
+          browserOpen: false,
+          nextRunAt: null,
+          cooldownUntil: null,
+          lastSyncAt: null,
+          lastMessage: "正在停止批量删除",
+          pendingEmail: null,
+          emails: [],
+          history: [],
+        },
+      ],
     }));
     act(() => {
       tauri.emitBootstrap(

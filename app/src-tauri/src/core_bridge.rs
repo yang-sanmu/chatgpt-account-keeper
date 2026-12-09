@@ -8,7 +8,11 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::{Duration, Instant};
 
-use keeper_core::browser::{is_terminal_login_status, IcloudDeleteProgress, LoginOptions};
+use keeper_core::browser::{
+    is_terminal_login_status, IcloudDeleteProgress, LoginOptions, ICLOUD_RESOURCE_ID,
+    ICLOUD_RESOURCE_PREFIX,
+};
+use keeper_core::browser::icloud::validate_delete_emails;
 use keeper_core::dto::{
     AccountCredentialsInput, AccountInspectInput, AccountPatch, AccountPlanQueryInput,
     AccountPromoQueryInput, AccountRefreshStatusInput, AccountReloginInput, AccountStatusResultDto,
@@ -18,12 +22,14 @@ use keeper_core::dto::{
     ConversationUpsertInput, CoreBootstrapDto, CoreProxyStateDto, CoreSchedulerStateDto,
     CreateAccountInput, CreateGroupInput, EnvironmentResetInput, EnvironmentStateResultDto,
     EnvironmentUpdateInput, GroupDto, GroupPatch, HistoryAccountDto, HistoryEntryDto,
-    HistoryQueryInput, IcloudDeleteInput, IcloudLocalUpdateInput, IcloudStateDto,
-    ImportCustomProxyInput, JsonValue, LoginStartInput, LoginTaskDto, MailSettingsDto,
-    MailSettingsPatch, MailTestInput, OpenPageEntryDto, OperationDto, OperationListInput,
-    ProfileCleanInput, QueueSnapshotDto, RefreshSubscriptionsInput, RemoveAccountInput,
-    RemoveAccountResult, RemoveGroupResult, SchedulerActionResultDto, SelectorCheckInput,
-    SetNodeDirectOutboundInput, TemporaryWindowClearDataInput,
+    HistoryQueryInput, IcloudAccountCreateInput, IcloudAccountRemoveInput,
+    IcloudAccountRenameInput, IcloudAccountStateDto, IcloudAccountTargetInput, IcloudDeleteInput,
+    IcloudLocalUpdateInput, IcloudOverviewDto, IcloudPlanDeleteInput, IcloudPlanDeletePreviewDto,
+    IcloudSaveConfigInput, ImportCustomProxyInput, JsonValue, LoginStartInput, LoginTaskDto,
+    MailSettingsDto, MailSettingsPatch, MailTestInput, OpenPageEntryDto, OperationDto,
+    OperationListInput, ProfileCleanInput, QueueSnapshotDto, RefreshSubscriptionsInput,
+    RemoveAccountInput, RemoveAccountResult, RemoveGroupResult, SchedulerActionResultDto,
+    SelectorCheckInput, SetNodeDirectOutboundInput, TemporaryWindowClearDataInput,
     TemporaryWindowHomepagePresetAddInput, TemporaryWindowHomepagePresetDto,
     TemporaryWindowRestoreInput, TemporaryWindowResultDto, TemporaryWindowSaveInput,
     TemporaryWindowTrashItemDto, UpdateSubscriptionInput,
@@ -76,6 +82,10 @@ struct ExitProgressPayload {
     message: String,
     elapsed_seconds: u64,
     can_force: bool,
+}
+
+fn is_icloud_browser_run_id(account_id: Option<&str>) -> bool {
+    account_id.is_some_and(|id| id == ICLOUD_RESOURCE_ID || id.starts_with(ICLOUD_RESOURCE_PREFIX))
 }
 
 const LIFECYCLE_IDLE: u8 = 0;
@@ -176,14 +186,14 @@ impl CoreState {
                             .then(|| evt.payload.get("accountId").and_then(|v| v.as_str()))
                             .flatten();
                         let is_tmp_run = run_account_id.is_some_and(|id| id.starts_with("tmp_"));
-                        let is_icloud_run = run_account_id == Some("icloud_primary");
+                        let is_icloud_run = is_icloud_browser_run_id(run_account_id);
                         state.emit_event(&app, &core_ref, evt.name, &evt.payload);
                         if is_tmp_run {
                             core_ref.temporary_windows().emit_changed();
                         }
                         if is_icloud_run {
-                            let icloud_state = core_ref.icloud().state();
-                            state.emit_event(&app, &core_ref, "icloud.changed", &icloud_state);
+                            let icloud_overview = core_ref.icloud().overview();
+                            state.emit_event(&app, &core_ref, "icloud.changed", &icloud_overview);
                         }
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
@@ -1583,6 +1593,42 @@ where
     )
 }
 
+#[allow(clippy::too_many_arguments)]
+fn try_spawn_tracked_json<T, F, Fut>(
+    app: &AppHandle,
+    state: &Arc<CoreState>,
+    core: &Arc<KeeperCore>,
+    kind: &str,
+    resource_id: Option<String>,
+    blocks_update: bool,
+    initial_message: Option<String>,
+    work: F,
+) -> Result<OperationDto, ApiError>
+where
+    T: serde::Serialize + Send + 'static,
+    F: FnOnce(String) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = Result<T, keeper_core::error::CoreError>> + Send + 'static,
+{
+    state.ensure_event_forwarder(app, core);
+    core.operations()
+        .try_spawn_tracked(
+            kind,
+            OperationDeclareOptions {
+                resource_id,
+                stage: Some("running".into()),
+                message: initial_message,
+                progress: Some(0.0),
+                blocks_update,
+                ..Default::default()
+            },
+            move |handle| async move {
+                let value = work(handle.id().to_string()).await?;
+                Ok(TrackedOutcome::succeeded(to_json_value(&value)))
+            },
+        )
+        .map_err(ApiError::from)
+}
+
 #[tauri::command]
 #[specta::specta]
 pub fn core_browser_runs_list(
@@ -2433,10 +2479,61 @@ pub fn core_history_list_accounts(
 pub fn core_icloud_get_state(
     app: AppHandle,
     state: State<'_, Arc<CoreState>>,
-) -> Result<IcloudStateDto, ApiError> {
+) -> Result<IcloudOverviewDto, ApiError> {
     let core = state.require_core()?;
     state.ensure_event_forwarder(&app, &core);
-    Ok(core.icloud().state())
+    Ok(core.icloud().overview())
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn core_icloud_add_account(
+    app: AppHandle,
+    state: State<'_, Arc<CoreState>>,
+    input: IcloudAccountCreateInput,
+) -> Result<IcloudAccountStateDto, ApiError> {
+    let core = state.require_core()?;
+    core.ensure_not_draining().map_err(ApiError::from)?;
+    state.ensure_event_forwarder(&app, &core);
+    core.icloud()
+        .add_account(&input.display_name)
+        .map_err(ApiError::from)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn core_icloud_rename_account(
+    app: AppHandle,
+    state: State<'_, Arc<CoreState>>,
+    input: IcloudAccountRenameInput,
+) -> Result<IcloudOverviewDto, ApiError> {
+    let core = state.require_core()?;
+    core.ensure_not_draining().map_err(ApiError::from)?;
+    state.ensure_event_forwarder(&app, &core);
+    core.icloud()
+        .rename_account(&input.account_id, &input.display_name)
+        .map_err(ApiError::from)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn core_icloud_remove_account(
+    app: AppHandle,
+    state: State<'_, Arc<CoreState>>,
+    input: IcloudAccountRemoveInput,
+) -> Result<IcloudOverviewDto, ApiError> {
+    let core = state.require_core()?;
+    core.ensure_not_draining().map_err(ApiError::from)?;
+    state.ensure_event_forwarder(&app, &core);
+    let core_bg = Arc::clone(&core);
+    let account_id = input.account_id;
+    let purge_profile = input.purge_profile == Some(true);
+    tokio::task::spawn_blocking(move || {
+        core_bg.icloud().remove_account(&account_id, purge_profile)
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("移除 iCloud 账号任务异常：{e}")))?
+    .map_err(ApiError::from)
 }
 
 #[tauri::command]
@@ -2444,14 +2541,16 @@ pub fn core_icloud_get_state(
 pub async fn core_icloud_save_config(
     app: AppHandle,
     state: State<'_, Arc<CoreState>>,
-    config: JsonValue,
-) -> Result<IcloudStateDto, ApiError> {
+    input: IcloudSaveConfigInput,
+) -> Result<IcloudOverviewDto, ApiError> {
     let core = state.require_core()?;
     core.ensure_not_draining().map_err(ApiError::from)?;
     state.ensure_event_forwarder(&app, &core);
-    let val = serde_json::to_value(&config)
+    let val = serde_json::to_value(&input.config)
         .map_err(|e| ApiError::validation(format!("iCloud 配置格式无效：{e}")))?;
-    core.icloud().save_config(&val).map_err(ApiError::from)
+    core.icloud()
+        .save_config(&input.account_id, &val)
+        .map_err(ApiError::from)
 }
 
 #[tauri::command]
@@ -2459,20 +2558,28 @@ pub async fn core_icloud_save_config(
 pub async fn core_icloud_open(
     app: AppHandle,
     state: State<'_, Arc<CoreState>>,
+    input: IcloudAccountTargetInput,
 ) -> Result<OperationDto, ApiError> {
     let core = state.require_core()?;
     core.ensure_not_draining().map_err(ApiError::from)?;
+    let worker = core
+        .icloud()
+        .get_worker(&input.account_id)
+        .map_err(ApiError::from)?;
+    let account_id = worker.account_id().to_string();
+    let display_name = worker.display_name();
     let core_bg = Arc::clone(&core);
-    Ok(spawn_tracked_json(
+    let aid_bg = account_id.clone();
+    try_spawn_tracked_json(
         &app,
         &state,
         &core,
         "icloud-open",
-        Some("icloud_primary".into()),
+        Some(account_id),
         true,
-        Some("正在打开 iCloud 登录浏览器".into()),
-        move |op_id| async move { core_bg.icloud().open(Some(op_id)).await },
-    ))
+        Some(format!("正在打开 iCloud 登录浏览器（{display_name}）")),
+        move |op_id| async move { core_bg.icloud().open(&aid_bg, Some(op_id)).await },
+    )
 }
 
 #[tauri::command]
@@ -2480,18 +2587,26 @@ pub async fn core_icloud_open(
 pub async fn core_icloud_close(
     app: AppHandle,
     state: State<'_, Arc<CoreState>>,
+    input: IcloudAccountTargetInput,
 ) -> Result<OperationDto, ApiError> {
     let core = state.require_core()?;
+    let worker = core
+        .icloud()
+        .get_worker(&input.account_id)
+        .map_err(ApiError::from)?;
+    let account_id = worker.account_id().to_string();
+    let display_name = worker.display_name();
     let core_bg = Arc::clone(&core);
+    let aid_bg = account_id.clone();
     Ok(spawn_tracked_json(
         &app,
         &state,
         &core,
         "icloud-close",
-        Some("icloud_primary".into()),
+        Some(account_id),
         true,
-        Some("正在关闭 iCloud 浏览器".into()),
-        move |_| async move { core_bg.icloud().close().await },
+        Some(format!("正在关闭 iCloud 浏览器（{display_name}）")),
+        move |_| async move { core_bg.icloud().close(&aid_bg).await },
     ))
 }
 
@@ -2500,20 +2615,28 @@ pub async fn core_icloud_close(
 pub async fn core_icloud_sync(
     app: AppHandle,
     state: State<'_, Arc<CoreState>>,
+    input: IcloudAccountTargetInput,
 ) -> Result<OperationDto, ApiError> {
     let core = state.require_core()?;
     core.ensure_not_draining().map_err(ApiError::from)?;
+    let worker = core
+        .icloud()
+        .get_worker(&input.account_id)
+        .map_err(ApiError::from)?;
+    let account_id = worker.account_id().to_string();
+    let display_name = worker.display_name();
     let core_bg = Arc::clone(&core);
-    Ok(spawn_tracked_json(
+    let aid_bg = account_id.clone();
+    try_spawn_tracked_json(
         &app,
         &state,
         &core,
         "icloud-sync",
-        Some("icloud_primary".into()),
+        Some(account_id),
         true,
-        Some("正在同步 iCloud 隐藏邮件列表".into()),
-        move |op_id| async move { core_bg.icloud().sync(Some(op_id)).await },
-    ))
+        Some(format!("正在同步 iCloud 隐藏邮件列表（{display_name}）")),
+        move |op_id| async move { core_bg.icloud().sync(&aid_bg, Some(op_id)).await },
+    )
 }
 
 #[tauri::command]
@@ -2521,20 +2644,28 @@ pub async fn core_icloud_sync(
 pub async fn core_icloud_create(
     app: AppHandle,
     state: State<'_, Arc<CoreState>>,
+    input: IcloudAccountTargetInput,
 ) -> Result<OperationDto, ApiError> {
     let core = state.require_core()?;
     core.ensure_not_draining().map_err(ApiError::from)?;
+    let worker = core
+        .icloud()
+        .get_worker(&input.account_id)
+        .map_err(ApiError::from)?;
+    let account_id = worker.account_id().to_string();
+    let display_name = worker.display_name();
     let core_bg = Arc::clone(&core);
-    Ok(spawn_tracked_json(
+    let aid_bg = account_id.clone();
+    try_spawn_tracked_json(
         &app,
         &state,
         &core,
         "icloud-create",
-        Some("icloud_primary".into()),
+        Some(account_id),
         true,
-        Some("正在申请 1 个 iCloud 隐藏邮件地址".into()),
-        move |op_id| async move { core_bg.icloud().create(Some(op_id)).await },
-    ))
+        Some(format!("正在申请 1 个 iCloud 隐藏邮件地址（{display_name}）")),
+        move |op_id| async move { core_bg.icloud().create(&aid_bg, Some(op_id)).await },
+    )
 }
 
 #[tauri::command]
@@ -2542,20 +2673,42 @@ pub async fn core_icloud_create(
 pub async fn core_icloud_run_now(
     app: AppHandle,
     state: State<'_, Arc<CoreState>>,
+    input: IcloudAccountTargetInput,
 ) -> Result<OperationDto, ApiError> {
     let core = state.require_core()?;
     core.ensure_not_draining().map_err(ApiError::from)?;
+    let worker = core
+        .icloud()
+        .get_worker(&input.account_id)
+        .map_err(ApiError::from)?;
+    let account_id = worker.account_id().to_string();
+    let display_name = worker.display_name();
     let core_bg = Arc::clone(&core);
-    Ok(spawn_tracked_json(
+    let aid_bg = account_id.clone();
+    try_spawn_tracked_json(
         &app,
         &state,
         &core,
         "icloud-runNow",
-        Some("icloud_primary".into()),
+        Some(account_id),
         true,
-        Some("正在立即执行一轮 iCloud 自动申请".into()),
-        move |op_id| async move { core_bg.icloud().run_now(Some(op_id)).await },
-    ))
+        Some(format!("正在立即执行一轮 iCloud 自动申请（{display_name}）")),
+        move |op_id| async move { core_bg.icloud().run_now(&aid_bg, Some(op_id)).await },
+    )
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn core_icloud_plan_delete(
+    app: AppHandle,
+    state: State<'_, Arc<CoreState>>,
+    input: IcloudPlanDeleteInput,
+) -> Result<IcloudPlanDeletePreviewDto, ApiError> {
+    let core = state.require_core()?;
+    state.ensure_event_forwarder(&app, &core);
+    core.icloud()
+        .plan_delete(&input.emails)
+        .map_err(ApiError::from)
 }
 
 #[tauri::command]
@@ -2569,63 +2722,69 @@ pub async fn core_icloud_delete(
     core.ensure_not_draining().map_err(ApiError::from)?;
     state.ensure_event_forwarder(&app, &core);
 
-    let total = input.emails.len();
+    let addresses = validate_delete_emails(&input.emails)
+        .map_err(|e| ApiError::from(keeper_core::error::CoreError::from(e)))?;
+    let total = addresses.len();
     let bg_core = Arc::clone(&core);
-    let op = core.operations().spawn_tracked(
-        "icloud-delete",
-        OperationDeclareOptions {
-            resource_id: Some("icloud_primary".into()),
-            stage: Some("queued".into()),
-            message: Some(format!("等待删除 {total} 个邮箱")),
-            progress: Some(0.0),
-            blocks_update: true,
-            ..Default::default()
-        },
-        move |handle| async move {
-            let h_prog = handle.clone();
-            let on_progress = Arc::new(move |patch: IcloudDeleteProgress| {
-                h_prog.update(OperationUpdate {
-                    state: patch.state,
-                    stage: Some(Some(patch.stage)),
-                    progress: Some(Some(patch.progress)),
-                    message: Some(Some(patch.message)),
-                    result: Some(to_json_value(&patch.result)),
-                    blocks_update: patch.blocks_update,
-                    ..Default::default()
+    let op = core
+        .operations()
+        .try_spawn_tracked(
+            "icloud-delete",
+            OperationDeclareOptions {
+                resource_id: Some("icloud_batch_delete".into()),
+                stage: Some("queued".into()),
+                message: Some(format!("等待删除 {total} 个邮箱")),
+                progress: Some(0.0),
+                blocks_update: true,
+                ..Default::default()
+            },
+            move |handle| async move {
+                let h_prog = handle.clone();
+                let on_progress = Arc::new(move |patch: IcloudDeleteProgress| {
+                    h_prog.update(OperationUpdate {
+                        state: patch.state,
+                        stage: Some(Some(patch.stage)),
+                        progress: Some(Some(patch.progress)),
+                        message: Some(Some(patch.message)),
+                        result: Some(to_json_value(&patch.result)),
+                        blocks_update: patch.blocks_update,
+                        ..Default::default()
+                    });
                 });
-            });
 
-            let val = bg_core
-                .icloud()
-                .delete(
-                    &input.emails,
-                    Some(handle.id().to_string()),
-                    Some(on_progress),
-                )
-                .await?;
-            let cancelled = val.get("cancelled").and_then(|v| v.as_bool()) == Some(true);
-            let result_val = to_json_value(&val);
-            if cancelled {
-                Ok(TrackedOutcome {
-                    state: Some("cancelled".into()),
-                    stage: Some(Some("cancelled".into())),
-                    message: None,
-                    progress: None,
-                    result: result_val,
-                })
-            } else {
-                let count = val.get("count").and_then(|v| v.as_u64()).unwrap_or(0);
-                let skipped = val.get("skipped").and_then(|v| v.as_u64()).unwrap_or(0);
-                Ok(TrackedOutcome {
-                    state: Some("succeeded".into()),
-                    stage: Some(Some("complete".into())),
-                    message: Some(format!("删除完成：已删除 {count} 个，跳过 {skipped} 个")),
-                    progress: Some(1.0),
-                    result: result_val,
-                })
-            }
-        },
-    );
+                let val = bg_core
+                    .icloud()
+                    .delete(
+                        &addresses,
+                        input.sync_unmatched,
+                        Some(handle.id().to_string()),
+                        Some(on_progress),
+                    )
+                    .await?;
+                let cancelled = val.get("cancelled").and_then(|v| v.as_bool()) == Some(true);
+                let result_val = to_json_value(&val);
+                if cancelled {
+                    Ok(TrackedOutcome {
+                        state: Some("cancelled".into()),
+                        stage: Some(Some("cancelled".into())),
+                        message: None,
+                        progress: None,
+                        result: result_val,
+                    })
+                } else {
+                    let count = val.get("count").and_then(|v| v.as_u64()).unwrap_or(0);
+                    let skipped = val.get("skipped").and_then(|v| v.as_u64()).unwrap_or(0);
+                    Ok(TrackedOutcome {
+                        state: Some("succeeded".into()),
+                        stage: Some(Some("complete".into())),
+                        message: Some(format!("删除完成：已删除 {count} 个，跳过 {skipped} 个")),
+                        progress: Some(1.0),
+                        result: result_val,
+                    })
+                }
+            },
+        )
+        .map_err(ApiError::from)?;
 
     Ok(op)
 }
@@ -2635,7 +2794,7 @@ pub async fn core_icloud_delete(
 pub fn core_icloud_cancel_delete(
     app: AppHandle,
     state: State<'_, Arc<CoreState>>,
-) -> Result<IcloudStateDto, ApiError> {
+) -> Result<IcloudOverviewDto, ApiError> {
     let core = state.require_core()?;
     state.ensure_event_forwarder(&app, &core);
     core.icloud().cancel_delete().map_err(ApiError::from)
@@ -2646,10 +2805,11 @@ pub fn core_icloud_cancel_delete(
 pub fn core_icloud_stop(
     app: AppHandle,
     state: State<'_, Arc<CoreState>>,
-) -> Result<IcloudStateDto, ApiError> {
+    input: IcloudAccountTargetInput,
+) -> Result<IcloudOverviewDto, ApiError> {
     let core = state.require_core()?;
     state.ensure_event_forwarder(&app, &core);
-    core.icloud().stop().map_err(ApiError::from)
+    core.icloud().stop(&input.account_id).map_err(ApiError::from)
 }
 
 #[tauri::command]
@@ -2658,7 +2818,7 @@ pub fn core_icloud_update_local(
     app: AppHandle,
     state: State<'_, Arc<CoreState>>,
     input: IcloudLocalUpdateInput,
-) -> Result<IcloudStateDto, ApiError> {
+) -> Result<IcloudOverviewDto, ApiError> {
     let core = state.require_core()?;
     core.ensure_not_draining().map_err(ApiError::from)?;
     state.ensure_event_forwarder(&app, &core);
@@ -2670,11 +2830,14 @@ pub fn core_icloud_update_local(
 pub fn core_icloud_acknowledge(
     app: AppHandle,
     state: State<'_, Arc<CoreState>>,
-) -> Result<IcloudStateDto, ApiError> {
+    input: IcloudAccountTargetInput,
+) -> Result<IcloudOverviewDto, ApiError> {
     let core = state.require_core()?;
     core.ensure_not_draining().map_err(ApiError::from)?;
     state.ensure_event_forwarder(&app, &core);
-    core.icloud().acknowledge().map_err(ApiError::from)
+    core.icloud()
+        .acknowledge(&input.account_id)
+        .map_err(ApiError::from)
 }
 
 // -----------------------------------------------------------------------------
@@ -3478,12 +3641,16 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
             core_history_query,
             core_history_list_accounts,
             core_icloud_get_state,
+            core_icloud_add_account,
+            core_icloud_rename_account,
+            core_icloud_remove_account,
             core_icloud_save_config,
             core_icloud_open,
             core_icloud_close,
             core_icloud_sync,
             core_icloud_create,
             core_icloud_run_now,
+            core_icloud_plan_delete,
             core_icloud_delete,
             core_icloud_cancel_delete,
             core_icloud_stop,
@@ -3936,6 +4103,85 @@ mod tests {
         assert!(!work_ran.load(Ordering::SeqCst));
 
         core.drain_and_shutdown(true, "update").await.unwrap();
+        drop(core);
+        state.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn icloud_browser_run_id_matches_primary_and_prefixed_accounts() {
+        assert!(is_icloud_browser_run_id(Some("icloud_primary")));
+        assert!(is_icloud_browser_run_id(Some("icloud_a1b2c3d4e5f6")));
+        assert!(!is_icloud_browser_run_id(Some("tmp_123456")));
+        assert!(!is_icloud_browser_run_id(Some("acc-1")));
+        assert!(!is_icloud_browser_run_id(None));
+    }
+
+    #[test]
+    fn core_state_icloud_multi_account_bridge_lifecycle() {
+        let root = std::env::temp_dir().join(format!(
+            "keeper-bridge-icloud-multi-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let paths = AppPaths::from_roots(
+            root.join("config"),
+            root.join("data"),
+            root.join("cache"),
+            root.join("state"),
+            true,
+            None,
+        );
+        let state = CoreState::new(paths, DesktopSettings::default(), "0.3.0".into());
+        let core = state.try_open_core().unwrap();
+
+        let boot = core.bootstrap().unwrap();
+        assert_eq!(boot.icloud.as_ref().map(|o| o.accounts.len()), Some(0));
+
+        let acc1 = core.icloud().add_account("主力 iCloud").unwrap();
+        let acc2 = core.icloud().add_account("美区小号").unwrap();
+        assert!(is_icloud_browser_run_id(Some(&acc1.account_id)));
+        assert!(is_icloud_browser_run_id(Some(&acc2.account_id)));
+
+        let renamed = core
+            .icloud()
+            .rename_account(&acc2.account_id, "日区备用")
+            .unwrap();
+        assert_eq!(renamed.accounts.len(), 2);
+        assert_eq!(renamed.accounts[1].display_name, "日区备用");
+
+        let saved = core
+            .icloud()
+            .save_config(
+                &acc1.account_id,
+                &serde_json::json!({
+                    "enabled": true,
+                    "mode": "batch",
+                    "batchSize": 5,
+                    "intervalMinutes": 60,
+                    "label": "Work",
+                    "note": "",
+                    "networkMode": "direct"
+                }),
+            )
+            .unwrap();
+        assert!(saved.accounts[0].config.enabled);
+        assert_eq!(saved.accounts[0].config.interval_minutes, 60);
+
+        let plan = core
+            .icloud()
+            .plan_delete(&["missing@icloud.com".into()])
+            .unwrap();
+        assert_eq!(plan.total, 1);
+        assert!(plan.groups.is_empty());
+        assert_eq!(plan.unmatched, vec!["missing@icloud.com"]);
+
+        let after_remove = core
+            .icloud()
+            .remove_account(&acc2.account_id, true)
+            .unwrap();
+        assert_eq!(after_remove.accounts.len(), 1);
+        assert_eq!(after_remove.accounts[0].account_id, acc1.account_id);
+
         drop(core);
         state.shutdown();
         let _ = std::fs::remove_dir_all(&root);

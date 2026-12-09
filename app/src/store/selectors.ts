@@ -264,6 +264,7 @@ export function useAccountLabeler(): (id: string | null | undefined) => {
   const revealed = useKeeperStore((state) => state.emailsRevealed);
   const temporaryWindows = useKeeperStore((state) => state.temporaryWindows);
   const temporaryWindowsTrash = useKeeperStore((state) => state.temporaryWindowsTrash);
+  const icloudAccounts = useKeeperStore((state) => state.icloud?.accounts);
 
   return useCallback(
     (id) => {
@@ -272,13 +273,17 @@ export function useAccountLabeler(): (id: string | null | undefined) => {
         temporaryWindows.find((window) => window.id === id) ??
         temporaryWindowsTrash.find((window) => window.id === id);
       if (temporary) return { label: temporary.name, known: true };
+      const icloudAccount = icloudAccounts?.find((account) => account.accountId === id);
+      if (icloudAccount) {
+        return { label: `iCloud · ${icloudAccount.displayName}`, known: true };
+      }
       const account = records[id]?.effective;
       if (!account) return { label: shortId(id), known: false };
       if (account.email) return { label: displayEmail(account.email, revealed), known: true };
       if (account.note.trim().length > 0) return { label: account.note, known: true };
       return { label: shortId(id), known: true };
     },
-    [records, revealed, temporaryWindows, temporaryWindowsTrash]
+    [records, revealed, temporaryWindows, temporaryWindowsTrash, icloudAccounts]
   );
 }
 

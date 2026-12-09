@@ -13,7 +13,7 @@ import { StatusDot } from "@/components/ui/status-dot";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, DialogFooter } from "@/components/ui/dialog";
 import { AlertDialog, AlertDialogContent, AlertDialogHeader, AlertDialogTitle, AlertDialogDescription, AlertDialogFooter, AlertDialogCancel } from "@/components/ui/alert-dialog";
 import { agentCall, newCommandId } from "@/ipc/bridge";
-import type { IcloudConfig, IcloudEmail, IcloudState, Operation } from "@/ipc/types";
+import type { IcloudAccountState, IcloudConfig, IcloudEmail, IcloudOverviewState, IcloudState, Operation } from "@/ipc/types";
 import { useKeeperStore } from "@/store/keeperStore";
 import { notify } from "@/lib/notify";
 import { cn } from "@/lib/utils";
@@ -110,7 +110,8 @@ function parseBatchProgress(message: string | undefined, config: IcloudConfig): 
 }
 
 export function IcloudPage() {
-  const state = useKeeperStore(s => s.icloud);
+  const overview = useKeeperStore(s => s.icloud);
+  const state: IcloudAccountState | null = overview?.accounts[0] ?? null;
   const connection = useKeeperStore(s => s.connection);
   const draining = useKeeperStore(s => s.draining);
   const operations = useKeeperStore(s => s.operations);
@@ -152,7 +153,7 @@ export function IcloudPage() {
   const isRunning = activeAction !== null || (state?.busy === true && !(state.status === "deleting" && latestDeleteTerminal)) || state?.status === "running" || isDeletingBackground;
   const needsLogin = !!state && (!state.bound || ["not_logged_in", "needs_login"].includes(state.status));
   const mode = draft?.mode ?? "single";
-  const setSnapshot = (value: IcloudState) => useKeeperStore.setState({ icloud: value });
+  const setSnapshot = (value: IcloudOverviewState) => useKeeperStore.setState({ icloud: value });
   const refresh = async () => {
     try { setSnapshot(await agentCall("icloud.getState", {})); setLoadError(false); }
     catch (error) { setLoadError(true); notify.error("读取 iCloud 状态失败", error); }
@@ -173,21 +174,22 @@ export function IcloudPage() {
     if (state) setDraft(state.config);
   };
   const perform = async (action: keyof typeof ACTION) => {
+    if (!state) return;
     if (action === "runNow" && dirty) {
       notify.error("请先保存或取消申请设置，再立即执行一轮");
       return;
     }
     setWorking(true);
     setActiveAction(action);
-    try { await runOperation(`icloud.${action}`, {}); notify.success(`${ACTION[action]}完成`); }
+    try { await runOperation(`icloud.${action}`, { accountId: state.accountId }); notify.success(`${ACTION[action]}完成`); }
     catch (error) { notify.error(`${ACTION[action]}失败`, error); }
     finally { await refresh(); setWorking(false); setActiveAction(null); }
   };
   const save = async (event: React.FormEvent) => {
-    event.preventDefault(); if (!draft) return;
+    event.preventDefault(); if (!draft || !state) return;
     setWorking(true);
     try {
-      setSnapshot(await agentCall("icloud.saveConfig", draft, await newCommandId()));
+      setSnapshot(await agentCall("icloud.saveConfig", { accountId: state.accountId, config: draft }, await newCommandId()));
       setDirty(false);
       setConfigOpen(false);
       notify.success("申请设置已保存");
@@ -196,12 +198,23 @@ export function IcloudPage() {
     finally { setWorking(false); }
   };
   const stop = async () => {
-    try { const value = await agentCall("icloud.stop", {}, await newCommandId()); setSnapshot(value); setDraft(value.config); setDirty(false); }
+    if (!state) return;
+    try {
+      const value = await agentCall("icloud.stop", { accountId: state.accountId }, await newCommandId());
+      setSnapshot(value);
+      const nextAcc = value.accounts.find(acc => acc.accountId === state.accountId) ?? value.accounts[0];
+      if (nextAcc) setDraft(nextAcc.config);
+      setDirty(false);
+    }
     catch (error) { notify.error("停止自动申请失败", error); }
   };
   const update = async (ids: string[], patch: { usage?: IcloudEmail["usage"]; localNote?: string }) => {
-    if (!ids.length) return;
-    setSnapshot(await agentCall("icloud.updateLocal", { ids: ids as [string, ...string[]], ...patch }, await newCommandId()));
+    if (!ids.length || !state) return;
+    const items = ids.map(id => ({ accountId: state.accountId, id })) as [
+      { accountId: string; id: string },
+      ...{ accountId: string; id: string }[]
+    ];
+    setSnapshot(await agentCall("icloud.updateLocal", { items, ...patch }, await newCommandId()));
   };
   const rows = state?.emails ?? [];
   const selectedRows = rows.filter(row => selected.has(row.id));
@@ -321,13 +334,13 @@ export function IcloudPage() {
 
   return <Page>
     <PageHeader title="iCloud 隐私邮箱" description="使用独立 Chrome Profile 登录，持续申请并管理隐藏邮件地址。" actions={<>
-      <Button size="sm" variant="outline" disabled={disabled || busy} onClick={() => void perform("open")}>
+      <Button size="sm" variant="outline" disabled={disabled || busy || !state} onClick={() => void perform("open")}>
         {activeAction === "open" ? <Loader2 className="size-3.5 animate-spin" /> : <ExternalLink className="size-3.5" />}打开 iCloud / 登录
       </Button>
       <Button size="sm" variant="outline" disabled={!connection.connected || busy || !state?.browserOpen} onClick={() => void perform("close")}>
         {activeAction === "close" ? <Loader2 className="size-3.5 animate-spin" /> : <Square className="size-3.5" />}关闭浏览器
       </Button>
-      <Button size="sm" variant="outline" disabled={disabled || busy} onClick={() => void perform("sync")}>
+      <Button size="sm" variant="outline" disabled={disabled || busy || !state} onClick={() => void perform("sync")}>
         <RefreshCw className={cn("size-3.5", activeAction === "sync" && "animate-spin")} />同步列表
       </Button>
       <Button size="sm" variant="outline" disabled={!state} onClick={openConfig}>
@@ -344,7 +357,8 @@ export function IcloudPage() {
         <Button size="sm" variant="ghost" className="h-7 px-2 text-xs" onClick={() => void refresh()}>重试读取</Button>
       </div>}
 
-      {!state && !loadError && <p className="flex items-center gap-2 text-xs text-muted"><Loader2 className="size-4 animate-spin" />正在读取 iCloud 配置…</p>}
+      {!overview && !loadError && <p className="flex items-center gap-2 text-xs text-muted"><Loader2 className="size-4 animate-spin" />正在读取 iCloud 配置…</p>}
+      {overview && !state && !loadError && <p className="text-xs text-muted">尚未添加 iCloud 账号。</p>}
 
       {state && indicator && (
         <div
@@ -892,7 +906,7 @@ export function IcloudPage() {
       <DialogFooter><Button disabled={working || disabled} onClick={async () => { if (!edit) return; setWorking(true); try { await update([edit.id], { localNote: edit.note }); setEdit(null); } catch (error) { notify.error("保存本地备注失败", error); } finally { setWorking(false); } }}>保存本地备注</Button></DialogFooter>
     </DialogContent></Dialog>
 
-    <AlertDialog open={acknowledge} onOpenChange={setAcknowledge}><AlertDialogContent><AlertDialogHeader><AlertDialogTitle>确认已核对创建结果</AlertDialogTitle><AlertDialogDescription>请先在 iCloud 中查找待核对地址，或直接点击“同步列表核对”。继续会清除本地待核对标记，允许下一次申请；若此前已开启自动申请，将在设定间隔后恢复调度。</AlertDialogDescription></AlertDialogHeader><AlertDialogFooter><AlertDialogCancel disabled={working}>返回</AlertDialogCancel><Button disabled={working} onClick={async () => { setWorking(true); try { setSnapshot(await agentCall("icloud.acknowledge", {}, await newCommandId())); setAcknowledge(false); } catch (error) { notify.error("确认失败", error); } finally { setWorking(false); } }}>已核对，允许继续</Button></AlertDialogFooter></AlertDialogContent></AlertDialog>
+    <AlertDialog open={acknowledge} onOpenChange={setAcknowledge}><AlertDialogContent><AlertDialogHeader><AlertDialogTitle>确认已核对创建结果</AlertDialogTitle><AlertDialogDescription>请先在 iCloud 中查找待核对地址，或直接点击“同步列表核对”。继续会清除本地待核对标记，允许下一次申请；若此前已开启自动申请，将在设定间隔后恢复调度。</AlertDialogDescription></AlertDialogHeader><AlertDialogFooter><AlertDialogCancel disabled={working}>返回</AlertDialogCancel><Button disabled={working} onClick={async () => { if (!state) return; setWorking(true); try { setSnapshot(await agentCall("icloud.acknowledge", { accountId: state.accountId }, await newCommandId())); setAcknowledge(false); } catch (error) { notify.error("确认失败", error); } finally { setWorking(false); } }}>已核对，允许继续</Button></AlertDialogFooter></AlertDialogContent></AlertDialog>
   </Page>;
 }
 

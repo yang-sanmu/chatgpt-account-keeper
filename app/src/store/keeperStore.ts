@@ -74,7 +74,11 @@ import type {
   ExitProgress,
   Group,
   HistoryAccount,
-  IcloudState,
+  IcloudAccountState,
+  IcloudConfig,
+  IcloudDeletePlan,
+  IcloudLocalParams,
+  IcloudOverviewState,
   IpcParams,
   Operation,
   OperationMethod,
@@ -201,7 +205,7 @@ interface KeeperState {
   temporaryWindows: TemporaryWindowResult[];
   temporaryWindowsTrash: TemporaryWindowTrashItem[];
   temporaryWindowHomepagePresets: TemporaryWindowHomepagePreset[];
-  icloud: IcloudState | null;
+  icloud: IcloudOverviewState | null;
   dismissedIcloudDeleteOpId: string | null;
   proxies: ProxyState;
   conversations: Record<string, ConversationSet>;
@@ -308,8 +312,20 @@ interface KeeperActions {
     method: M,
     params: IpcParams<M>
   ) => Promise<Operation>;
-  startIcloudDelete: (emails: [string, ...string[]]) => Promise<Operation>;
-  cancelIcloudDelete: () => Promise<IcloudState>;
+  refreshIcloud: () => Promise<IcloudOverviewState>;
+  addIcloudAccount: (displayName: string) => Promise<IcloudAccountState>;
+  renameIcloudAccount: (accountId: string, displayName: string) => Promise<IcloudOverviewState>;
+  removeIcloudAccount: (accountId: string, purgeProfile?: boolean) => Promise<IcloudOverviewState>;
+  saveIcloudConfig: (accountId: string, config: IcloudConfig) => Promise<IcloudOverviewState>;
+  stopIcloudAccount: (accountId: string) => Promise<IcloudOverviewState>;
+  acknowledgeIcloudAccount: (accountId: string) => Promise<IcloudOverviewState>;
+  updateIcloudLocal: (params: IcloudLocalParams) => Promise<IcloudOverviewState>;
+  planIcloudDelete: (emails: [string, ...string[]]) => Promise<IcloudDeletePlan>;
+  startIcloudDelete: (
+    emails: [string, ...string[]],
+    options?: { syncUnmatched?: boolean }
+  ) => Promise<Operation>;
+  cancelIcloudDelete: () => Promise<IcloudOverviewState>;
   dismissIcloudDeleteNotice: (operationId: string) => void;
 }
 
@@ -385,6 +401,14 @@ function rememberEarlyTerminal(operation: Operation): void {
 
 function operationFailure(operation: Operation): unknown {
   return operation.error ?? new Error(operation.message ?? `操作${operation.state}`);
+}
+
+function isIcloudOverview(value: unknown): value is IcloudOverviewState {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    Array.isArray((value as { accounts?: unknown }).accounts)
+  );
 }
 
 function asRecord(value: unknown): Record<string, unknown> {
@@ -596,7 +620,7 @@ export const useKeeperStore = create<KeeperStore>()((set, get) => {
         temporaryWindows: snapshot.temporaryWindows ?? [],
         temporaryWindowsTrash: snapshot.temporaryWindowsTrash ?? [],
         temporaryWindowHomepagePresets: snapshot.temporaryWindowHomepagePresets ?? [],
-        icloud: snapshot.icloud ?? null,
+        icloud: isIcloudOverview(snapshot.icloud) ? snapshot.icloud : null,
         proxies: snapshot.proxies ?? state.proxies,
         conversations: snapshot.conversations ?? state.conversations,
         scheduler,
@@ -642,7 +666,7 @@ export const useKeeperStore = create<KeeperStore>()((set, get) => {
     }
     void agentCall("icloud.getState", {})
       .then((icloud) => {
-        if (icloud) set({ icloud });
+        if (isIcloudOverview(icloud)) set({ icloud });
       })
       .catch(() => {});
   }
@@ -783,7 +807,9 @@ export const useKeeperStore = create<KeeperStore>()((set, get) => {
       }
 
       case "icloud.changed": {
-        set({ icloud: envelope.payload });
+        if (isIcloudOverview(envelope.payload)) {
+          set({ icloud: envelope.payload });
+        }
         break;
       }
       case "temporaryWindows.changed": {
@@ -1560,11 +1586,96 @@ export const useKeeperStore = create<KeeperStore>()((set, get) => {
       });
     },
 
-    startIcloudDelete: async (emails) => {
+    refreshIcloud: async () => {
+      const value = await agentCall("icloud.getState", {});
+      if (isIcloudOverview(value)) set({ icloud: value });
+      return value;
+    },
+
+    addIcloudAccount: async (displayName) => {
+      const created = await agentCall("icloud.addAccount", { displayName }, await newCommandId());
+      set((state) => {
+        const existing = state.icloud?.accounts ?? [];
+        if (existing.some((acc) => acc.accountId === created.accountId)) {
+          return state;
+        }
+        const nextAccounts = [...existing, created].sort(
+          (a, b) => a.sortOrder - b.sortOrder || a.accountId.localeCompare(b.accountId)
+        );
+        return { icloud: { accounts: nextAccounts } };
+      });
+      return created;
+    },
+
+    renameIcloudAccount: async (accountId, displayName) => {
+      const value = await agentCall(
+        "icloud.renameAccount",
+        { accountId, displayName },
+        await newCommandId()
+      );
+      if (isIcloudOverview(value)) set({ icloud: value });
+      return value;
+    },
+
+    removeIcloudAccount: async (accountId, purgeProfile) => {
+      const value = await agentCall(
+        "icloud.removeAccount",
+        {
+          accountId,
+          ...(purgeProfile !== undefined ? { purgeProfile } : {}),
+        },
+        await newCommandId()
+      );
+      if (isIcloudOverview(value)) set({ icloud: value });
+      return value;
+    },
+
+    saveIcloudConfig: async (accountId, config) => {
+      const value = await agentCall(
+        "icloud.saveConfig",
+        { accountId, config },
+        await newCommandId()
+      );
+      if (isIcloudOverview(value)) set({ icloud: value });
+      return value;
+    },
+
+    stopIcloudAccount: async (accountId) => {
+      const value = await agentCall("icloud.stop", { accountId }, await newCommandId());
+      if (isIcloudOverview(value)) set({ icloud: value });
+      return value;
+    },
+
+    acknowledgeIcloudAccount: async (accountId) => {
+      const value = await agentCall("icloud.acknowledge", { accountId }, await newCommandId());
+      if (isIcloudOverview(value)) set({ icloud: value });
+      return value;
+    },
+
+    updateIcloudLocal: async (params) => {
+      const value = await agentCall("icloud.updateLocal", params, await newCommandId());
+      if (isIcloudOverview(value)) set({ icloud: value });
+      return value;
+    },
+
+    planIcloudDelete: async (emails) => {
+      return await agentCall("icloud.planDelete", { emails });
+    },
+
+    startIcloudDelete: async (emails, options) => {
       awaitingDeleteSubmit++;
       try {
         const commandId = await newCommandId();
-        const initial = await agentCall("icloud.delete", { emails }, commandId);
+        const initial = await agentCall(
+          "icloud.delete",
+          {
+            emails,
+            ...(options?.syncUnmatched !== undefined
+              ? { syncUnmatched: options.syncUnmatched }
+              : {}),
+          },
+          commandId
+        );
         if (
           !initial ||
           typeof initial !== "object" ||
@@ -1614,7 +1725,7 @@ export const useKeeperStore = create<KeeperStore>()((set, get) => {
 
     cancelIcloudDelete: async () => {
       const value = await agentCall("icloud.cancelDelete", {}, await newCommandId());
-      set({ icloud: value });
+      if (isIcloudOverview(value)) set({ icloud: value });
       return value;
     },
 

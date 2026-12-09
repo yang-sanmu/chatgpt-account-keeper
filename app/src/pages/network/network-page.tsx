@@ -244,7 +244,13 @@ export function NetworkPage() {
     state.temporaryWindows.some((window) => window.state !== "closed")
   );
   const icloudBusy = useKeeperStore(
-    (state) => Boolean(state.icloud?.busy || state.icloud?.browserOpen)
+    (state) =>
+      Boolean(state.icloud?.accounts.some((account) => account.busy || account.browserOpen)) ||
+      state.operations.some(
+        (op) =>
+          op.kind === "icloud-delete" &&
+          (op.state === "queued" || op.state === "running" || op.state === "waiting_user")
+      )
   );
   const runtimeLocked = busy || temporaryBusy || icloudBusy;
 

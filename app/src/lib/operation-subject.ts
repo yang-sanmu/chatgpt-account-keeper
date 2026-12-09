@@ -30,6 +30,12 @@ export function resolveOperationSubject(
   const resourceId = operation.resourceId;
   if (operation.kind.startsWith("icloud-") || operation.kind === "icloud") {
     const labels: Record<string, string> = { "icloud-open": "打开 iCloud", "icloud-close": "关闭 iCloud", "icloud-sync": "同步邮箱", "icloud-create": "申请邮箱", "icloud-delete": "删除邮箱", "icloud-runNow": "立即执行自动申请", icloud: "iCloud 浏览器" };
+    if (resourceId && resourceId !== "icloud_batch_delete") {
+      const { label, known } = lookup.account(resourceId);
+      if (known) {
+        return { title: label, action: labels[operation.kind] ?? action, deletedAccount: false };
+      }
+    }
     return { title: "iCloud 隐私邮箱", action: labels[operation.kind] ?? action, deletedAccount: false };
   }
 

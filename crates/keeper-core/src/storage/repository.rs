@@ -2178,21 +2178,179 @@ impl KeeperRepository {
             .ok_or_else(|| CoreError::internal("重置环境配置后未能读取记录"))
     }
 
-    // --- 临时窗口、回收站与主页预设 ---
+    // --- 临时窗口、分组、回收站与主页预设 ---
+
+    pub fn list_temporary_window_groups(
+        &self,
+    ) -> Result<Vec<crate::dto::TemporaryWindowGroupDto>, CoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, name, sort_order, created_at, updated_at
+             FROM temporary_window_groups
+             ORDER BY sort_order ASC, created_at ASC, rowid ASC",
+        )?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok(crate::dto::TemporaryWindowGroupDto {
+                    id: row.get(0)?,
+                    name: row.get(1)?,
+                    sort_order: row.get(2)?,
+                    created_at: row.get(3)?,
+                    updated_at: row.get(4)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn get_temporary_window_group(
+        &self,
+        id: &str,
+    ) -> Result<Option<crate::dto::TemporaryWindowGroupDto>, CoreError> {
+        self.conn
+            .query_row(
+                "SELECT id, name, sort_order, created_at, updated_at
+                 FROM temporary_window_groups WHERE id = ?1",
+                [id],
+                |row| {
+                    Ok(crate::dto::TemporaryWindowGroupDto {
+                        id: row.get(0)?,
+                        name: row.get(1)?,
+                        sort_order: row.get(2)?,
+                        created_at: row.get(3)?,
+                        updated_at: row.get(4)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    pub fn temporary_window_group_exists(&self, id: &str) -> Result<bool, CoreError> {
+        let found: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT 1 FROM temporary_window_groups WHERE id = ?1",
+                [id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(found.is_some())
+    }
+
+    pub fn has_temporary_windows_in_group(&self, id: &str) -> Result<bool, CoreError> {
+        let found: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT 1 FROM temporary_windows WHERE group_id = ?1 LIMIT 1",
+                [id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(found.is_some())
+    }
+
+    pub fn create_temporary_window_group(
+        &mut self,
+        id: &str,
+        name: &str,
+        now: &str,
+    ) -> Result<crate::dto::TemporaryWindowGroupDto, CoreError> {
+        let tx = self.conn.transaction()?;
+        let max_order: i32 = tx.query_row(
+            "SELECT COALESCE(MAX(sort_order), -1) FROM temporary_window_groups",
+            [],
+            |r| r.get(0),
+        )?;
+        let sort_order = max_order.saturating_add(1);
+        tx.execute(
+            "INSERT INTO temporary_window_groups(id, name, sort_order, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![id, name, sort_order, now, now],
+        )
+        .map_err(|err| {
+            if err.to_string().contains("UNIQUE") {
+                CoreError::validation("分组名称已存在")
+            } else {
+                CoreError::from(err)
+            }
+        })?;
+        tx.commit()?;
+        Ok(crate::dto::TemporaryWindowGroupDto {
+            id: id.to_string(),
+            name: name.to_string(),
+            sort_order,
+            created_at: now.to_string(),
+            updated_at: now.to_string(),
+        })
+    }
+
+    pub fn rename_temporary_window_group(
+        &self,
+        id: &str,
+        name: &str,
+        now: &str,
+    ) -> Result<Option<crate::dto::TemporaryWindowGroupDto>, CoreError> {
+        let changed = self
+            .conn
+            .execute(
+                "UPDATE temporary_window_groups SET name = ?1, updated_at = ?2 WHERE id = ?3",
+                params![name, now, id],
+            )
+            .map_err(|err| {
+                if err.to_string().contains("UNIQUE") {
+                    CoreError::validation("分组名称已存在")
+                } else {
+                    CoreError::from(err)
+                }
+            })?;
+        if changed == 0 {
+            return Ok(None);
+        }
+        self.get_temporary_window_group(id)
+    }
+
+    pub fn remove_temporary_window_group(&self, id: &str) -> Result<bool, CoreError> {
+        // ON DELETE SET NULL 自动将所属窗口的 group_id 置为 NULL（未分组）
+        let changed = self
+            .conn
+            .execute("DELETE FROM temporary_window_groups WHERE id = ?1", [id])?;
+        Ok(changed > 0)
+    }
+
+    pub fn move_temporary_windows_to_group(
+        &mut self,
+        ids: &[String],
+        group_id: Option<&str>,
+    ) -> Result<usize, CoreError> {
+        let tx = self.conn.transaction()?;
+        let mut updated = 0usize;
+        {
+            let mut stmt = tx.prepare("UPDATE temporary_windows SET group_id = ?1 WHERE id = ?2")?;
+            for id in ids {
+                updated += stmt.execute(params![group_id, id])?;
+            }
+        }
+        tx.commit()?;
+        Ok(updated)
+    }
 
     pub fn list_temporary_windows(
         &self,
     ) -> Result<Vec<crate::browser::StoredTemporaryWindow>, CoreError> {
         let mut stmt = self
             .conn
-            .prepare("SELECT config_json FROM temporary_windows ORDER BY rowid")?;
+            .prepare("SELECT group_id, config_json FROM temporary_windows ORDER BY rowid")?;
         let rows = stmt
-            .query_map([], |row| row.get::<_, String>(0))?
+            .query_map([], |row| {
+                Ok((row.get::<_, Option<String>>(0)?, row.get::<_, String>(1)?))
+            })?
             .collect::<Result<Vec<_>, _>>()?;
         let mut out = Vec::with_capacity(rows.len());
-        for raw in rows {
-            let parsed = serde_json::from_str(&raw)
+        for (group_id, raw) in rows {
+            let mut parsed: crate::browser::StoredTemporaryWindow = serde_json::from_str(&raw)
                 .map_err(|e| CoreError::internal(format!("解析临时窗口配置失败：{e}")))?;
+            // group_id 列是权威来源（删除分组时 ON DELETE SET NULL 直接维护该列）
+            parsed.group_id = group_id.filter(|g| !g.is_empty());
             out.push(parsed);
         }
         Ok(out)
@@ -2202,18 +2360,21 @@ impl KeeperRepository {
         &self,
         id: &str,
     ) -> Result<Option<crate::browser::StoredTemporaryWindow>, CoreError> {
-        let raw: Option<String> = self
+        let row: Option<(Option<String>, String)> = self
             .conn
             .query_row(
-                "SELECT config_json FROM temporary_windows WHERE id = ?1",
+                "SELECT group_id, config_json FROM temporary_windows WHERE id = ?1",
                 [id],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()?;
-        match raw {
-            Some(s) => serde_json::from_str(&s)
-                .map(Some)
-                .map_err(|e| CoreError::internal(format!("解析临时窗口配置失败：{e}"))),
+        match row {
+            Some((group_id, s)) => {
+                let mut parsed: crate::browser::StoredTemporaryWindow = serde_json::from_str(&s)
+                    .map_err(|e| CoreError::internal(format!("解析临时窗口配置失败：{e}")))?;
+                parsed.group_id = group_id.filter(|g| !g.is_empty());
+                Ok(Some(parsed))
+            }
             None => Ok(None),
         }
     }
@@ -2225,13 +2386,42 @@ impl KeeperRepository {
         let json_str = serde_json::to_string(value)
             .map_err(|e| CoreError::internal(format!("序列化临时窗口配置失败：{e}")))?;
         self.conn.execute(
-            "INSERT INTO temporary_windows(id, proxy_id, config_json) VALUES (?1, ?2, ?3)
+            "INSERT INTO temporary_windows(id, proxy_id, group_id, config_json) VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT(id) DO UPDATE SET
                proxy_id = excluded.proxy_id,
+               group_id = excluded.group_id,
                config_json = excluded.config_json",
-            params![value.id, value.proxy_id, json_str],
+            params![value.id, value.proxy_id, value.group_id, json_str],
         )?;
         Ok(())
+    }
+
+    /// 仅更新运行期探测/清理产生的 `config_json`，保留数据库当前 `group_id` 列，
+    /// 避免并发 `move_to_group` / `remove_group` 被回写覆盖或触发外键冲突。
+    pub fn save_temporary_window_preserving_group(
+        &self,
+        value: &crate::browser::StoredTemporaryWindow,
+    ) -> Result<Option<String>, CoreError> {
+        let current_group: Option<Option<String>> = self
+            .conn
+            .query_row(
+                "SELECT group_id FROM temporary_windows WHERE id = ?1",
+                [&value.id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(group_id) = current_group else {
+            return Ok(None);
+        };
+        let mut synced = value.clone();
+        synced.group_id = group_id.clone().filter(|g| !g.is_empty());
+        let json_str = serde_json::to_string(&synced)
+            .map_err(|e| CoreError::internal(format!("序列化临时窗口配置失败：{e}")))?;
+        self.conn.execute(
+            "UPDATE temporary_windows SET config_json = ?1 WHERE id = ?2",
+            params![json_str, value.id],
+        )?;
+        Ok(synced.group_id)
     }
 
     pub fn list_temporary_window_trash(
@@ -2325,8 +2515,8 @@ impl KeeperRepository {
             .map_err(|e| CoreError::internal(format!("序列化临时窗口配置失败：{e}")))?;
         let tx = self.conn.transaction()?;
         tx.execute(
-            "INSERT INTO temporary_windows(id, proxy_id, config_json) VALUES (?1, ?2, ?3)",
-            params![value.id, value.proxy_id, json_str],
+            "INSERT INTO temporary_windows(id, proxy_id, group_id, config_json) VALUES (?1, ?2, ?3, ?4)",
+            params![value.id, value.proxy_id, value.group_id, json_str],
         )?;
         tx.execute("DELETE FROM temporary_windows_trash WHERE id = ?1", [id])?;
         tx.commit()?;

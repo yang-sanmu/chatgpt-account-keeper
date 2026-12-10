@@ -813,6 +813,7 @@ impl KeeperCore {
         let proxies = self.proxies.get_state()?;
         let open_pages = self.open_pages.list_open_pages();
         let temporary_windows = self.temporary_windows.list()?;
+        let temporary_window_groups = self.temporary_windows.list_groups()?;
         let temporary_windows_trash = self.temporary_windows.list_trash()?;
         let temporary_window_homepage_presets = self.temporary_windows.list_homepage_presets()?;
         let icloud = Some(self.icloud.overview());
@@ -854,6 +855,7 @@ impl KeeperCore {
             statuses,
             open_pages,
             temporary_windows,
+            temporary_window_groups,
             temporary_windows_trash,
             temporary_window_homepage_presets,
             icloud,

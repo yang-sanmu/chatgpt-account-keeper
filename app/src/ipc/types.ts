@@ -833,6 +833,7 @@ export interface ChromeProfileScanResult {
 export interface ChromeProfileImportItem {
   directory: string;
   name: string;
+  groupId?: string | null;
   note?: string;
   homepage?: string;
   proxyId: string;
@@ -850,9 +851,34 @@ export interface ChromeProfileImportParams {
   items: [ChromeProfileImportItem, ...ChromeProfileImportItem[]];
 }
 
+export interface TemporaryWindowGroup {
+  id: string;
+  name: string;
+  sortOrder: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type TemporaryWindowGroupArray = TemporaryWindowGroup[];
+
+export interface TemporaryWindowGroupCreateParams {
+  name: string;
+}
+
+export interface TemporaryWindowGroupRenameParams {
+  id: string;
+  name: string;
+}
+
+export interface TemporaryWindowMoveGroupParams {
+  ids: string[];
+  groupId: string | null;
+}
+
 export interface TemporaryWindowSaveParams {
   id?: string;
   name: string;
+  groupId?: string | null;
   note?: string;
   homepage?: string;
   browserEngine?: "chrome" | "edge";
@@ -867,6 +893,7 @@ export interface TemporaryWindowSaveParams {
 export interface TemporaryWindowResult {
   id: string;
   name: string;
+  groupId?: string | null;
   note: string;
   homepage: string;
   browserEngine?: "chrome" | "edge";
@@ -892,6 +919,8 @@ export type TemporaryWindowArray = TemporaryWindowResult[];
 export interface TemporaryWindowTrashItem {
   id: string;
   name: string;
+  groupId?: string | null;
+  groupName?: string | null;
   note: string;
   homepage: string;
   browserEngine?: "chrome" | "edge";
@@ -1216,6 +1245,7 @@ export interface BootstrapResult {
   };
   openPages: OpenPageMap;
   temporaryWindows?: TemporaryWindowArray;
+  temporaryWindowGroups?: TemporaryWindowGroupArray;
   temporaryWindowsTrash?: TemporaryWindowTrashArray;
   temporaryWindowHomepagePresets?: TemporaryWindowHomepagePresetArray;
   icloud?: IcloudOverviewState | null;
@@ -1265,6 +1295,7 @@ export interface AccountIdParams {
 export type EventName =
   | "icloud.changed"
   | "temporaryWindows.changed"
+  | "temporaryWindowGroups.changed"
   | "temporaryWindowsTrash.changed"
   | "temporaryWindowsHomepagePresets.changed"
   | "account.changed"
@@ -1295,6 +1326,7 @@ interface EventEnvelopeBase {
 export type AgentEventEnvelope =
   | (EventEnvelopeBase & { name: "icloud.changed"; payload: IcloudOverviewState })
   | (EventEnvelopeBase & { name: "temporaryWindows.changed"; payload: TemporaryWindowArray })
+  | (EventEnvelopeBase & { name: "temporaryWindowGroups.changed"; payload: TemporaryWindowGroupArray })
   | (EventEnvelopeBase & { name: "temporaryWindowsTrash.changed"; payload: TemporaryWindowTrashArray })
   | (EventEnvelopeBase & {
       name: "temporaryWindowsHomepagePresets.changed";
@@ -1364,6 +1396,26 @@ export interface IpcMethodContracts {
   "temporaryWindows.removeHomepagePreset": {
     params: IdParams;
     result: TemporaryWindowHomepagePresetArray;
+  };
+  "temporaryWindows.listGroups": {
+    params: Record<string, never>;
+    result: TemporaryWindowGroupArray;
+  };
+  "temporaryWindows.createGroup": {
+    params: TemporaryWindowGroupCreateParams;
+    result: TemporaryWindowGroup;
+  };
+  "temporaryWindows.renameGroup": {
+    params: TemporaryWindowGroupRenameParams;
+    result: TemporaryWindowGroup;
+  };
+  "temporaryWindows.removeGroup": {
+    params: IdParams;
+    result: TemporaryWindowGroupArray;
+  };
+  "temporaryWindows.moveToGroup": {
+    params: TemporaryWindowMoveGroupParams;
+    result: TemporaryWindowArray;
   };
   "environments.get": { params: AccountIdParams; result: EnvironmentStateResult };
   "environments.update": { params: EnvironmentUpdateParams; result: EnvironmentStateResult };

@@ -75,6 +75,11 @@ export const commands = {
 	coreTemporaryWindowsListHomepagePresets: (options?: InvokeOptions) => __TAURI_INVOKE<TemporaryWindowHomepagePresetDto[]>("core_temporary_windows_list_homepage_presets", undefined, options),
 	coreTemporaryWindowsAddHomepagePreset: (input: TemporaryWindowHomepagePresetAddInput, options?: InvokeOptions) => __TAURI_INVOKE<TemporaryWindowHomepagePresetDto[]>("core_temporary_windows_add_homepage_preset", { input }, options),
 	coreTemporaryWindowsRemoveHomepagePreset: (id: string, options?: InvokeOptions) => __TAURI_INVOKE<TemporaryWindowHomepagePresetDto[]>("core_temporary_windows_remove_homepage_preset", { id }, options),
+	coreTemporaryWindowsListGroups: (options?: InvokeOptions) => __TAURI_INVOKE<TemporaryWindowGroupDto[]>("core_temporary_windows_list_groups", undefined, options),
+	coreTemporaryWindowsCreateGroup: (input: TemporaryWindowGroupCreateInput, options?: InvokeOptions) => __TAURI_INVOKE<TemporaryWindowGroupDto>("core_temporary_windows_create_group", { input }, options),
+	coreTemporaryWindowsRenameGroup: (input: TemporaryWindowGroupRenameInput, options?: InvokeOptions) => __TAURI_INVOKE<TemporaryWindowGroupDto>("core_temporary_windows_rename_group", { input }, options),
+	coreTemporaryWindowsRemoveGroup: (id: string, options?: InvokeOptions) => __TAURI_INVOKE<TemporaryWindowGroupDto[]>("core_temporary_windows_remove_group", { id }, options),
+	coreTemporaryWindowsMoveToGroup: (input: TemporaryWindowMoveGroupInput, options?: InvokeOptions) => __TAURI_INVOKE<TemporaryWindowResultDto[]>("core_temporary_windows_move_to_group", { input }, options),
 	coreBrowserStartLogin: (input: LoginStartInput, options?: InvokeOptions) => __TAURI_INVOKE<OperationDto>("core_browser_start_login", { input }, options),
 	coreBrowserGetTask: (taskId: string, options?: InvokeOptions) => __TAURI_INVOKE<LoginTaskDto>("core_browser_get_task", { taskId }, options),
 	coreAccountsRunNow: (id: string, options?: InvokeOptions) => __TAURI_INVOKE<OperationDto>("core_accounts_run_now", { id }, options),
@@ -349,6 +354,7 @@ export type BrowserRunListResultDto = {
 export type ChromeProfileImportItemInput = {
 	directory: string,
 	name: string,
+	groupId?: string | null,
 	note?: string | null,
 	homepage?: string | null,
 	proxyId: string,
@@ -408,6 +414,7 @@ export type CoreBootstrapDto = {
 	statuses: { [key in string]: JsonValue },
 	openPages: { [key in string]: OpenPageEntryDto },
 	temporaryWindows: TemporaryWindowResultDto[],
+	temporaryWindowGroups: TemporaryWindowGroupDto[],
 	temporaryWindowsTrash: TemporaryWindowTrashItemDto[],
 	temporaryWindowHomepagePresets: TemporaryWindowHomepagePresetDto[],
 	icloud?: IcloudOverviewDto | null,
@@ -1056,6 +1063,23 @@ export type TemporaryWindowClearDataInput = {
 	clearLinkedAccounts?: boolean | null,
 };
 
+export type TemporaryWindowGroupCreateInput = {
+	name: string,
+};
+
+export type TemporaryWindowGroupDto = {
+	id: string,
+	name: string,
+	sortOrder: number,
+	createdAt: string,
+	updatedAt: string,
+};
+
+export type TemporaryWindowGroupRenameInput = {
+	id: string,
+	name: string,
+};
+
 export type TemporaryWindowHomepagePresetAddInput = {
 	label?: string | null,
 	url: string,
@@ -1068,6 +1092,11 @@ export type TemporaryWindowHomepagePresetDto = {
 	createdAt: string,
 };
 
+export type TemporaryWindowMoveGroupInput = {
+	ids: string[],
+	groupId?: string | null,
+};
+
 export type TemporaryWindowRestoreInput = {
 	id: string,
 	proxyId?: string | null,
@@ -1076,6 +1105,7 @@ export type TemporaryWindowRestoreInput = {
 export type TemporaryWindowResultDto = {
 	id: string,
 	name: string,
+	groupId?: string | null,
 	note: string,
 	homepage: string,
 	browserEngine?: string | null,
@@ -1099,6 +1129,7 @@ export type TemporaryWindowResultDto = {
 export type TemporaryWindowSaveInput = {
 	id?: string | null,
 	name: string,
+	groupId?: string | null,
 	note?: string | null,
 	homepage?: string | null,
 	browserEngine?: string | null,
@@ -1118,6 +1149,8 @@ export type TemporaryWindowSiteAccountsDto = {
 export type TemporaryWindowTrashItemDto = {
 	id: string,
 	name: string,
+	groupId?: string | null,
+	groupName?: string | null,
 	note: string,
 	homepage: string,
 	browserEngine?: string | null,

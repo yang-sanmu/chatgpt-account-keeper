@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { memo, useMemo, useState } from "react";
 import { ChevronDown, Copy, Pencil, Users } from "lucide-react";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Button } from "@/components/ui/button";
@@ -23,7 +23,7 @@ interface LinkedAccountsSlotProps {
  * 无论关联 0 个还是数十个账号，卡片纵向高度保持完全一致；
  * 完整账号列表通过 Popover 浮层查看与一键复制，避免撑变形卡片网格。
  */
-export function LinkedAccountsSlot({
+export const LinkedAccountsSlot = memo(function LinkedAccountsSlot({
   windowName,
   linkedAccounts,
   siteFilter,
@@ -238,4 +238,4 @@ export function LinkedAccountsSlot({
       </PopoverContent>
     </Popover>
   );
-}
+});

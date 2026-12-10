@@ -30,9 +30,10 @@ use keeper_core::dto::{
     OperationListInput, ProfileCleanInput, QueueSnapshotDto, RefreshSubscriptionsInput,
     RemoveAccountInput, RemoveAccountResult, RemoveGroupResult, SchedulerActionResultDto,
     SelectorCheckInput, SetNodeDirectOutboundInput, TemporaryWindowClearDataInput,
+    TemporaryWindowGroupCreateInput, TemporaryWindowGroupDto, TemporaryWindowGroupRenameInput,
     TemporaryWindowHomepagePresetAddInput, TemporaryWindowHomepagePresetDto,
-    TemporaryWindowRestoreInput, TemporaryWindowResultDto, TemporaryWindowSaveInput,
-    TemporaryWindowTrashItemDto, UpdateSubscriptionInput,
+    TemporaryWindowMoveGroupInput, TemporaryWindowRestoreInput, TemporaryWindowResultDto,
+    TemporaryWindowSaveInput, TemporaryWindowTrashItemDto, UpdateSubscriptionInput,
 };
 use keeper_core::error::{codes, ApiError};
 use keeper_core::mail::MailTestResultDto;
@@ -2193,6 +2194,77 @@ pub fn core_temporary_windows_remove_homepage_preset(
         .map_err(ApiError::from)
 }
 
+#[tauri::command]
+#[specta::specta]
+pub fn core_temporary_windows_list_groups(
+    state: State<'_, Arc<CoreState>>,
+) -> Result<Vec<TemporaryWindowGroupDto>, ApiError> {
+    let core = state.require_core()?;
+    core.temporary_windows()
+        .list_groups()
+        .map_err(ApiError::from)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn core_temporary_windows_create_group(
+    app: AppHandle,
+    state: State<'_, Arc<CoreState>>,
+    input: TemporaryWindowGroupCreateInput,
+) -> Result<TemporaryWindowGroupDto, ApiError> {
+    let core = state.require_core()?;
+    core.ensure_not_draining().map_err(ApiError::from)?;
+    state.ensure_event_forwarder(&app, &core);
+    core.temporary_windows()
+        .create_group(&input.name)
+        .map_err(ApiError::from)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn core_temporary_windows_rename_group(
+    app: AppHandle,
+    state: State<'_, Arc<CoreState>>,
+    input: TemporaryWindowGroupRenameInput,
+) -> Result<TemporaryWindowGroupDto, ApiError> {
+    let core = state.require_core()?;
+    core.ensure_not_draining().map_err(ApiError::from)?;
+    state.ensure_event_forwarder(&app, &core);
+    core.temporary_windows()
+        .rename_group(&input.id, &input.name)
+        .map_err(ApiError::from)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn core_temporary_windows_remove_group(
+    app: AppHandle,
+    state: State<'_, Arc<CoreState>>,
+    id: String,
+) -> Result<Vec<TemporaryWindowGroupDto>, ApiError> {
+    let core = state.require_core()?;
+    core.ensure_not_draining().map_err(ApiError::from)?;
+    state.ensure_event_forwarder(&app, &core);
+    core.temporary_windows()
+        .remove_group(&id)
+        .map_err(ApiError::from)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn core_temporary_windows_move_to_group(
+    app: AppHandle,
+    state: State<'_, Arc<CoreState>>,
+    input: TemporaryWindowMoveGroupInput,
+) -> Result<Vec<TemporaryWindowResultDto>, ApiError> {
+    let core = state.require_core()?;
+    core.ensure_not_draining().map_err(ApiError::from)?;
+    state.ensure_event_forwarder(&app, &core);
+    core.temporary_windows()
+        .move_to_group(&input.ids, input.group_id.as_deref())
+        .map_err(ApiError::from)
+}
+
 // -----------------------------------------------------------------------------
 // 交互式登录 / 自动对话 / 选择器自检 / 自动重登 / 会话集 / 历史 / iCloud 隐私邮箱
 // -----------------------------------------------------------------------------
@@ -3630,6 +3702,11 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
             core_temporary_windows_list_homepage_presets,
             core_temporary_windows_add_homepage_preset,
             core_temporary_windows_remove_homepage_preset,
+            core_temporary_windows_list_groups,
+            core_temporary_windows_create_group,
+            core_temporary_windows_rename_group,
+            core_temporary_windows_remove_group,
+            core_temporary_windows_move_to_group,
             core_browser_start_login,
             core_browser_get_task,
             core_accounts_run_now,

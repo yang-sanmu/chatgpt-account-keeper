@@ -407,6 +407,7 @@ pub struct CoreBootstrapDto {
     pub statuses: BTreeMap<String, JsonValue>,
     pub open_pages: BTreeMap<String, OpenPageEntryDto>,
     pub temporary_windows: Vec<TemporaryWindowResultDto>,
+    pub temporary_window_groups: Vec<TemporaryWindowGroupDto>,
     pub temporary_windows_trash: Vec<TemporaryWindowTrashItemDto>,
     pub temporary_window_homepage_presets: Vec<TemporaryWindowHomepagePresetDto>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -841,6 +842,41 @@ pub struct EnvironmentResetInput {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 #[cfg_attr(feature = "specta", derive(specta::Type))]
+pub struct TemporaryWindowGroupDto {
+    pub id: String,
+    pub name: String,
+    pub sort_order: i32,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+pub struct TemporaryWindowGroupCreateInput {
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+pub struct TemporaryWindowGroupRenameInput {
+    pub id: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+pub struct TemporaryWindowMoveGroupInput {
+    pub ids: Vec<String>,
+    #[serde(default)]
+    pub group_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
 pub struct TemporaryWindowSiteAccountsDto {
     pub site: String,
     pub accounts: Vec<String>,
@@ -854,6 +890,9 @@ pub struct TemporaryWindowSaveInput {
     #[cfg_attr(feature = "specta", specta(optional))]
     pub id: Option<String>,
     pub name: String,
+    #[serde(default, deserialize_with = "deserialize_nullable_patch")]
+    #[cfg_attr(feature = "specta", specta(optional, type = Option<String>))]
+    pub group_id: Option<Option<String>>,
     #[serde(default)]
     #[cfg_attr(feature = "specta", specta(optional))]
     pub note: Option<String>,
@@ -887,6 +926,9 @@ pub struct TemporaryWindowSaveInput {
 pub struct TemporaryWindowResultDto {
     pub id: String,
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "specta", specta(optional))]
+    pub group_id: Option<String>,
     pub note: String,
     pub homepage: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -923,6 +965,12 @@ pub struct TemporaryWindowResultDto {
 pub struct TemporaryWindowTrashItemDto {
     pub id: String,
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "specta", specta(optional))]
+    pub group_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "specta", specta(optional))]
+    pub group_name: Option<String>,
     pub note: String,
     pub homepage: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1050,6 +1098,9 @@ pub struct ChromeProfileScanResultDto {
 pub struct ChromeProfileImportItemInput {
     pub directory: String,
     pub name: String,
+    #[serde(default)]
+    #[cfg_attr(feature = "specta", specta(optional))]
+    pub group_id: Option<String>,
     #[serde(default)]
     #[cfg_attr(feature = "specta", specta(optional))]
     pub note: Option<String>,

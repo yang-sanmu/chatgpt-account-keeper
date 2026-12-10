@@ -323,6 +323,7 @@ fn account_environments_optimistic_versioning_and_bootstrap_snapshot() {
     let snap = core.bootstrap().unwrap();
     assert_eq!(snap.accounts.len(), 1);
     assert!(snap.temporary_windows.is_empty());
+    assert!(snap.temporary_window_groups.is_empty());
     assert!(snap.temporary_windows_trash.is_empty());
     assert!(snap.temporary_window_homepage_presets.is_empty());
 
@@ -499,6 +500,7 @@ async fn temporary_windows_crud_recycle_bin_presets_and_chrome_profile_import() 
                 items: vec![ChromeProfileImportItemInput {
                     directory: "Default".into(),
                     name: "导入工作窗".into(),
+                    group_id: None,
                     note: None,
                     homepage: Some("https://chatgpt.com/".into()),
                     proxy_id: "node-us".into(),
@@ -546,6 +548,104 @@ async fn temporary_windows_crud_recycle_bin_presets_and_chrome_profile_import() 
 
     // 等待可能的后台清理结束并关库
     tokio::time::sleep(Duration::from_millis(20)).await;
+    let _ = core.shutdown_async().await;
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn temporary_window_groups_crud_move_and_trash_fallback() {
+    let (root, core) = make_isolated_core();
+    seed_proxy_node(core.paths(), "node-us", "美西节点");
+
+    let mgr = core.temporary_windows();
+
+    // 保留名称校验
+    assert_eq!(
+        mgr.create_group("未分组").unwrap_err().code,
+        codes::VALIDATION_FAILED
+    );
+    assert_eq!(
+        mgr.create_group("全部分组").unwrap_err().code,
+        codes::VALIDATION_FAILED
+    );
+    assert_eq!(
+        mgr.create_group("   ").unwrap_err().code,
+        codes::VALIDATION_FAILED
+    );
+
+    // 创建、重复名拦截（忽略大小写）、重命名
+    let g_work = mgr.create_group("Work").unwrap();
+    assert_eq!(
+        mgr.create_group("work").unwrap_err().code,
+        codes::VALIDATION_FAILED
+    );
+    let g_shop = mgr.create_group("电商").unwrap();
+    let g_work_renamed = mgr.rename_group(&g_work.id, "工作主力").unwrap();
+    assert_eq!(g_work_renamed.name, "工作主力");
+
+    // 创建未分组窗口与指定分组窗口
+    let w_ungrouped = mgr
+        .save(&TemporaryWindowSaveInput {
+            name: "默认未分组窗".into(),
+            proxy_id: "node-us".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(w_ungrouped.group_id, None);
+
+    let w_grouped = mgr
+        .save(&TemporaryWindowSaveInput {
+            name: "工作窗".into(),
+            group_id: Some(Some(g_work.id.clone())),
+            proxy_id: "node-us".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(w_grouped.group_id.as_deref(), Some(g_work.id.as_str()));
+
+    // 编辑时不传 group_id 应保持原分组；显式传 Some(None) 应移回未分组
+    let w_kept = mgr
+        .save(&TemporaryWindowSaveInput {
+            id: Some(w_grouped.id.clone()),
+            name: "工作窗-改名".into(),
+            proxy_id: "node-us".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(w_kept.group_id.as_deref(), Some(g_work.id.as_str()));
+
+    // 批量移动到指定分组
+    let moved = mgr
+        .move_to_group(&[w_ungrouped.id.clone(), w_grouped.id.clone()], Some(&g_shop.id))
+        .unwrap();
+    assert!(moved
+        .iter()
+        .all(|w| w.group_id.as_deref() == Some(g_shop.id.as_str())));
+
+    // 将一个窗口移入回收站，再删除该分组：
+    // - 活跃窗口自动回落至未分组
+    // - 回收站窗口恢复时因原分组已删，也安全回落至未分组而非外键报错
+    mgr.remove(&w_grouped.id).await.unwrap();
+    let trash_before = mgr.list_trash().unwrap();
+    assert_eq!(trash_before[0].group_id.as_deref(), Some(g_shop.id.as_str()));
+    assert_eq!(trash_before[0].group_name.as_deref(), Some("电商"));
+
+    let remaining_groups = mgr.remove_group(&g_shop.id).unwrap();
+    assert_eq!(remaining_groups.len(), 1);
+    assert_eq!(remaining_groups[0].id, g_work.id);
+
+    let active_after_del = mgr.list().unwrap();
+    assert_eq!(active_after_del.len(), 1);
+    assert_eq!(active_after_del[0].id, w_ungrouped.id);
+    assert_eq!(active_after_del[0].group_id, None);
+
+    let trash_after_del = mgr.list_trash().unwrap();
+    assert_eq!(trash_after_del[0].group_id, None);
+    assert_eq!(trash_after_del[0].group_name, None);
+
+    let restored = mgr.restore(&w_grouped.id, None).await.unwrap();
+    assert_eq!(restored.group_id, None);
+
     let _ = core.shutdown_async().await;
     let _ = fs::remove_dir_all(&root);
 }

@@ -296,6 +296,26 @@ const CORE_COMMAND_TO_METHOD: Record<
     method: "temporaryWindows.removeHomepagePreset",
     toParams: (args) => ({ id: args?.id }),
   },
+  core_temporary_windows_list_groups: {
+    method: "temporaryWindows.listGroups",
+    toParams: () => ({}),
+  },
+  core_temporary_windows_create_group: {
+    method: "temporaryWindows.createGroup",
+    toParams: (args) => (args?.input ?? {}) as Record<string, unknown>,
+  },
+  core_temporary_windows_rename_group: {
+    method: "temporaryWindows.renameGroup",
+    toParams: (args) => (args?.input ?? {}) as Record<string, unknown>,
+  },
+  core_temporary_windows_remove_group: {
+    method: "temporaryWindows.removeGroup",
+    toParams: (args) => ({ id: args?.id }),
+  },
+  core_temporary_windows_move_to_group: {
+    method: "temporaryWindows.moveToGroup",
+    toParams: (args) => (args?.input ?? {}) as Record<string, unknown>,
+  },
   core_browser_start_login: {
     method: "browser.startLogin",
     toParams: (args) => (args?.input ?? {}) as Record<string, unknown>,

@@ -88,6 +88,7 @@ import type {
   QueueSnapshot,
   SchedulerState,
   StartupInfo,
+  TemporaryWindowGroup,
   TemporaryWindowHomepagePreset,
   TemporaryWindowResult,
   TemporaryWindowTrashItem,
@@ -126,6 +127,9 @@ export type NavKey =
   | "settings";
 
 export type ProfileAction = "detach" | "archive" | "purge";
+
+export const TEMP_WINDOW_GROUP_UNGROUPED = "__ungrouped__";
+export const TEMP_WINDOW_GROUP_ALL = "__all__";
 
 const TERMINAL_OPERATION_STATES: ReadonlySet<string> = new Set([
   "succeeded",
@@ -204,6 +208,8 @@ interface KeeperState {
 
   groups: Group[];
   temporaryWindows: TemporaryWindowResult[];
+  temporaryWindowGroups: TemporaryWindowGroup[];
+  temporaryWindowActiveGroup: string;
   temporaryWindowsTrash: TemporaryWindowTrashItem[];
   temporaryWindowHomepagePresets: TemporaryWindowHomepagePreset[];
   icloud: IcloudOverviewState | null;
@@ -252,6 +258,7 @@ interface KeeperActions {
   teardown: () => void;
 
   setNav: (nav: NavKey) => void;
+  setTemporaryWindowActiveGroup: (groupKey: string) => void;
   toggleSidebar: () => void;
   openHistoryFor: (accountId: string) => void;
   openHistoryDrawer: (accountId: string) => void;
@@ -346,6 +353,8 @@ const INITIAL_STATE: KeeperState = {
 
   groups: [],
   temporaryWindows: [],
+  temporaryWindowGroups: [],
+  temporaryWindowActiveGroup: TEMP_WINDOW_GROUP_UNGROUPED,
   temporaryWindowsTrash: [],
   temporaryWindowHomepagePresets: [],
   icloud: null,
@@ -428,6 +437,57 @@ function optionalBoolean(value: unknown): boolean | undefined {
 
 function optionalNumber(value: unknown): number | undefined {
   return typeof value === "number" && Number.isFinite(value) ? value : undefined;
+}
+
+function shallowEqualValue(a: unknown, b: unknown): boolean {
+  if (Object.is(a, b)) return true;
+  if (Array.isArray(a) && Array.isArray(b)) {
+    return a.length === b.length && a.every((item, idx) => shallowEqualValue(item, b[idx]));
+  }
+  if (a && b && typeof a === "object" && typeof b === "object") {
+    const ra = a as Record<string, unknown>;
+    const rb = b as Record<string, unknown>;
+    for (const k of Object.keys(ra)) {
+      if (!shallowEqualValue(ra[k], rb[k])) return false;
+    }
+    for (const k of Object.keys(rb)) {
+      if (!Object.hasOwn(ra, k) && rb[k] !== undefined) return false;
+    }
+    return true;
+  }
+  return false;
+}
+
+/// 结构共享归并：单条临时窗口状态变更时保留其余未变更条目的对象引用，避免整页卡片无效重渲染。
+export function reconcileById<T extends { id: string }>(
+  prev: readonly T[],
+  next: readonly T[],
+  isEqual: (a: T, b: T) => boolean = shallowEqualValue
+): T[] {
+  if (prev.length === 0) return next.length === 0 ? (prev as T[]) : [...next];
+  const prevById = new Map<string, T>();
+  for (const item of prev) prevById.set(item.id, item);
+  let allSame = prev.length === next.length;
+  const merged: T[] = new Array(next.length);
+  for (let i = 0; i < next.length; i += 1) {
+    const incoming = next[i]!;
+    const existing = prevById.get(incoming.id);
+    const chosen = existing && isEqual(existing, incoming) ? existing : incoming;
+    merged[i] = chosen;
+    if (allSame && prev[i] !== chosen) allSame = false;
+  }
+  return allSame ? (prev as T[]) : merged;
+}
+
+export function resolveActiveTempGroup(
+  current: string,
+  groups: readonly TemporaryWindowGroup[]
+): string {
+  if (current === TEMP_WINDOW_GROUP_UNGROUPED) return current;
+  if (current === TEMP_WINDOW_GROUP_ALL) {
+    return groups.length > 0 ? current : TEMP_WINDOW_GROUP_UNGROUPED;
+  }
+  return groups.some((g) => g.id === current) ? current : TEMP_WINDOW_GROUP_UNGROUPED;
 }
 
 /// 把 accountStatus.changed / openPage.changed / scheduler.accountChanged 的裸 payload
@@ -618,8 +678,22 @@ export const useKeeperStore = create<KeeperStore>()((set, get) => {
         accountIds: ids,
         selectedAccountIds: selected,
         groups: snapshot.groups ?? state.groups,
-        temporaryWindows: snapshot.temporaryWindows ?? [],
-        temporaryWindowsTrash: snapshot.temporaryWindowsTrash ?? [],
+        temporaryWindows: reconcileById(
+          state.temporaryWindows,
+          snapshot.temporaryWindows ?? []
+        ),
+        temporaryWindowGroups: reconcileById(
+          state.temporaryWindowGroups,
+          snapshot.temporaryWindowGroups ?? []
+        ),
+        temporaryWindowActiveGroup: resolveActiveTempGroup(
+          state.temporaryWindowActiveGroup,
+          snapshot.temporaryWindowGroups ?? []
+        ),
+        temporaryWindowsTrash: reconcileById(
+          state.temporaryWindowsTrash,
+          snapshot.temporaryWindowsTrash ?? []
+        ),
         temporaryWindowHomepagePresets: snapshot.temporaryWindowHomepagePresets ?? [],
         icloud: isIcloudOverview(snapshot.icloud) ? snapshot.icloud : null,
         proxies: snapshot.proxies ?? state.proxies,
@@ -814,11 +888,34 @@ export const useKeeperStore = create<KeeperStore>()((set, get) => {
         break;
       }
       case "temporaryWindows.changed": {
-        set({ temporaryWindows: envelope.payload });
+        set((state) => {
+          const next = reconcileById(state.temporaryWindows, envelope.payload);
+          return next === state.temporaryWindows ? state : { temporaryWindows: next };
+        });
+        break;
+      }
+      case "temporaryWindowGroups.changed": {
+        set((state) => {
+          const nextGroups = reconcileById(state.temporaryWindowGroups, envelope.payload);
+          const nextActive = resolveActiveTempGroup(state.temporaryWindowActiveGroup, nextGroups);
+          if (
+            nextGroups === state.temporaryWindowGroups &&
+            nextActive === state.temporaryWindowActiveGroup
+          ) {
+            return state;
+          }
+          return {
+            temporaryWindowGroups: nextGroups,
+            temporaryWindowActiveGroup: nextActive,
+          };
+        });
         break;
       }
       case "temporaryWindowsTrash.changed": {
-        set({ temporaryWindowsTrash: envelope.payload });
+        set((state) => {
+          const next = reconcileById(state.temporaryWindowsTrash, envelope.payload);
+          return next === state.temporaryWindowsTrash ? state : { temporaryWindowsTrash: next };
+        });
         break;
       }
       case "temporaryWindowsHomepagePresets.changed": {
@@ -1739,6 +1836,15 @@ export const useKeeperStore = create<KeeperStore>()((set, get) => {
 
     dismissIcloudDeleteNotice: (operationId) => {
       set({ dismissedIcloudDeleteOpId: operationId });
+    },
+
+    setTemporaryWindowActiveGroup: (groupKey) => {
+      set((state) => {
+        const resolved = resolveActiveTempGroup(groupKey, state.temporaryWindowGroups);
+        return resolved === state.temporaryWindowActiveGroup
+          ? state
+          : { temporaryWindowActiveGroup: resolved };
+      });
     },
   };
 });

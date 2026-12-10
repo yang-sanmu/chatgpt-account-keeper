@@ -40,12 +40,12 @@ export function PageHeader({
   );
 }
 
-export type PageBodyProps = React.HTMLAttributes<HTMLDivElement>;
+export type PageBodyProps = React.ComponentProps<"div">;
 
 /// 页面的唯一纵向滚动容器。
-export function PageBody({ className, children, ...props }: PageBodyProps) {
+export function PageBody({ className, children, ref, ...props }: PageBodyProps) {
   return (
-    <div className={cn("scroll-slim min-h-0 flex-1 overflow-y-auto", className)} {...props}>
+    <div ref={ref} className={cn("scroll-slim min-h-0 flex-1 overflow-y-auto", className)} {...props}>
       {children}
     </div>
   );

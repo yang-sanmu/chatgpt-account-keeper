@@ -33,8 +33,12 @@ export interface SelectOption {
   searchText?: string;
 }
 
+const EMPTY_LINKED_ACCOUNTS: TemporaryWindowSiteAccounts[] = [];
+
 export function windowLinkedAccounts(window: { linkedAccounts?: TemporaryWindowSiteAccounts[] }): TemporaryWindowSiteAccounts[] {
-  return Array.isArray(window.linkedAccounts) ? window.linkedAccounts : [];
+  return Array.isArray(window.linkedAccounts) && window.linkedAccounts.length > 0
+    ? window.linkedAccounts
+    : EMPTY_LINKED_ACCOUNTS;
 }
 
 export function parseAccountTokens(raw: string): string[] {

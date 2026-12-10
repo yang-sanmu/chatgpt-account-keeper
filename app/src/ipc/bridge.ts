@@ -62,7 +62,10 @@ import {
   type SelectorCheckInput as CoreSelectorCheckInput,
   type SetNodeDirectOutboundInput as CoreSetNodeDirectOutboundInput,
   type TemporaryWindowClearDataInput as CoreTemporaryWindowClearDataInput,
+  type TemporaryWindowGroupCreateInput as CoreTemporaryWindowGroupCreateInput,
+  type TemporaryWindowGroupRenameInput as CoreTemporaryWindowGroupRenameInput,
   type TemporaryWindowHomepagePresetAddInput as CoreTemporaryWindowHomepagePresetAddInput,
+  type TemporaryWindowMoveGroupInput as CoreTemporaryWindowMoveGroupInput,
   type TemporaryWindowRestoreInput as CoreTemporaryWindowRestoreInput,
   type TemporaryWindowSaveInput as CoreTemporaryWindowSaveInput,
   type TestAllNodesInput as CoreTestAllNodesInput,
@@ -361,6 +364,24 @@ export async function agentCall<M extends IpcMethod>(
       case "temporaryWindows.removeHomepagePreset":
         return (await coreCommands.coreTemporaryWindowsRemoveHomepagePreset(
           String(raw.id ?? "")
+        )) as unknown as IpcResult<M>;
+      case "temporaryWindows.listGroups":
+        return (await coreCommands.coreTemporaryWindowsListGroups()) as unknown as IpcResult<M>;
+      case "temporaryWindows.createGroup":
+        return (await coreCommands.coreTemporaryWindowsCreateGroup(
+          raw as unknown as CoreTemporaryWindowGroupCreateInput
+        )) as unknown as IpcResult<M>;
+      case "temporaryWindows.renameGroup":
+        return (await coreCommands.coreTemporaryWindowsRenameGroup(
+          raw as unknown as CoreTemporaryWindowGroupRenameInput
+        )) as unknown as IpcResult<M>;
+      case "temporaryWindows.removeGroup":
+        return (await coreCommands.coreTemporaryWindowsRemoveGroup(
+          String(raw.id ?? "")
+        )) as unknown as IpcResult<M>;
+      case "temporaryWindows.moveToGroup":
+        return (await coreCommands.coreTemporaryWindowsMoveToGroup(
+          raw as unknown as CoreTemporaryWindowMoveGroupInput
         )) as unknown as IpcResult<M>;
       case "browser.startLogin":
         return (await coreCommands.coreBrowserStartLogin(

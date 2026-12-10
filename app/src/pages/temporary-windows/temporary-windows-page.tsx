@@ -1,20 +1,16 @@
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
 import {
-  AlertTriangle,
-  Copy,
+  CheckSquare,
   Download,
-  Eraser,
-  ExternalLink,
-  Globe,
+  Folder,
+  FolderInput,
   Loader2,
   PanelsTopLeft,
-  Pencil,
   Plus,
   RefreshCw,
   RotateCcw,
   Search,
   SearchX,
-  Square,
   Trash2,
   X,
 } from "lucide-react";
@@ -24,11 +20,11 @@ import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
-import { Badge, type BadgeProps } from "@/components/ui/badge";
+import { Badge } from "@/components/ui/badge";
 import { EmptyState } from "@/components/ui/empty-state";
 import { RelativeTime } from "@/components/ui/relative-time";
 import { SearchableSelect } from "@/components/ui/searchable-select";
-import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
+import { TooltipProvider } from "@/components/ui/tooltip";
 import { proxyNodeLabels, proxyNodeOptions } from "@/lib/proxy-node-labels";
 import { StatusDot, type StatusDotProps } from "@/components/ui/status-dot";
 import {
@@ -50,6 +46,8 @@ import {
 } from "@/components/ui/alert-dialog";
 import { agentCall, newCommandId } from "@/ipc/bridge";
 import type {
+  ProxyNode,
+  TemporaryWindowGroup,
   TemporaryWindowResult,
   TemporaryWindowSaveParams,
   TemporaryWindowTrashItem,
@@ -57,7 +55,13 @@ import type {
 import { formatDateTime } from "@/lib/format";
 import { notify } from "@/lib/notify";
 import { cn } from "@/lib/utils";
-import { useKeeperStore } from "@/store/keeperStore";
+import {
+  reconcileById,
+  resolveActiveTempGroup,
+  TEMP_WINDOW_GROUP_ALL,
+  TEMP_WINDOW_GROUP_UNGROUPED,
+  useKeeperStore,
+} from "@/store/keeperStore";
 import {
   ACCOUNT_FILTER_ALL,
   SITE_FILTER_ALL,
@@ -76,6 +80,19 @@ import { LinkedAccountsEditor } from "./linked-accounts-editor";
 import { LinkedAccountsSlot } from "./linked-accounts-slot";
 import { HomepagePresetPicker, isValidOptionalHomepage } from "./homepage-preset-picker";
 import { ChromeImportDialog } from "./chrome-import-dialog";
+import { VirtualizedWindowGrid } from "./virtualized-window-grid";
+import { TemporaryWindowCard } from "./window-card";
+import {
+  ALL_GROUPS_LABEL,
+  UNGROUPED_LABEL,
+  TemporaryWindowGroupDeleteDialog,
+  TemporaryWindowGroupFormDialog,
+  TemporaryWindowGroupTabs,
+  buildGroupSelectOptions,
+  groupKeyOf,
+  type GroupDialogState,
+  type GroupTabStats,
+} from "./window-groups";
 
 type WindowAction =
   | "open"
@@ -99,6 +116,8 @@ interface TemporaryWindowDraft {
   sessionKey: number;
   id?: string;
   name: string;
+  groupId: string | null;
+  initialGroupId: string | null;
   note: string;
   homepage: string;
   browserEngine: BrowserEngine;
@@ -170,12 +189,17 @@ function browserEngineShortLabel(engine: BrowserEngine): string {
   return engine === "edge" ? "Edge" : "Chrome";
 }
 
-function createDraft(window?: TemporaryWindowResult): TemporaryWindowDraft {
+function createDraft(
+  window?: TemporaryWindowResult,
+  defaultGroupId: string | null = null
+): TemporaryWindowDraft {
   const sessionKey = ++draftSessionSeq;
   if (!window) {
     return {
       sessionKey,
       name: "",
+      groupId: defaultGroupId,
+      initialGroupId: null,
       note: "",
       homepage: "",
       browserEngine: "chrome",
@@ -190,10 +214,13 @@ function createDraft(window?: TemporaryWindowResult): TemporaryWindowDraft {
     };
   }
   const linked = windowLinkedAccounts(window);
+  const currentGroupId = window.groupId ?? null;
   return {
     sessionKey,
     id: window.id,
     name: window.name,
+    groupId: currentGroupId,
+    initialGroupId: currentGroupId,
     note: window.note,
     homepage: window.homepage,
     browserEngine: windowBrowserEngine(window),
@@ -233,74 +260,111 @@ const ACTION_LABELS: Record<WindowAction, string> = {
   purgeTrash: "彻底删除",
 };
 
-const STATE_LABELS: Record<TemporaryWindowResult["state"], string> = {
-  closed: "已关闭",
-  busy: "处理中",
-  open: "已打开",
-  close_failed: "关闭失败",
-};
+const EMPTY_OP_MAP: ReadonlyMap<string, string> = new Map();
+const EMPTY_WINDOWS: readonly TemporaryWindowResult[] = [];
+const EMPTY_IDS: ReadonlySet<string> = new Set();
 
-function getWindowStatusMeta(
-  window: TemporaryWindowResult,
-  isBusy: boolean
-): {
-  label: string;
-  dot: NonNullable<StatusDotProps["status"]>;
-  badgeVariant: NonNullable<BadgeProps["variant"]>;
-  cardBorderClass: string;
-} {
-  if (isBusy) {
-    return {
-      label: "处理中",
-      dot: "busy",
-      badgeVariant: "info",
-      cardBorderClass: "border-accent/60 ring-1 ring-accent/25",
-    };
-  }
-  if (window.state === "close_failed") {
-    return {
-      label: STATE_LABELS.close_failed,
-      dot: "failed",
-      badgeVariant: "danger",
-      cardBorderClass: "border-danger/60 ring-1 ring-danger/25",
-    };
-  }
-  if (window.state === "open") {
-    return {
-      label: STATE_LABELS.open,
-      dot: "ok",
-      badgeVariant: "ok",
-      cardBorderClass: "border-ok/50 ring-1 ring-ok/20",
-    };
-  }
-  return {
-    label: STATE_LABELS.closed,
-    dot: "unknown",
-    badgeVariant: "neutral",
-    cardBorderClass: "border-subtle hover:border-line",
-  };
+function isWindowOpen(window: TemporaryWindowResult): boolean {
+  return (
+    window.state === "open" ||
+    window.state === "close_failed" ||
+    (window.state === "busy" && window.openedAt !== null)
+  );
 }
 
-function formatLatencyBadge(ms: number | null, ok: boolean | null) {
-  if (ok === false) {
-    return <span className="text-2xs text-danger tabular">测速失败</span>;
-  }
-  if (ok !== true || ms === null) return null;
-  const colorClass = ms < 200 ? "text-ok" : ms < 500 ? "text-warn" : "text-danger";
-  return <span className={cn("font-mono text-2xs tabular", colorClass)}>{ms}ms</span>;
+function buildSearchHaystack(
+  item: {
+    name: string;
+    note: string;
+    homepage: string;
+    browserEngine?: BrowserEngine;
+    timezone: string | null;
+    locale: string | null;
+    exitIp: string | null;
+    linkedAccounts?: TemporaryWindowResult["linkedAccounts"];
+  },
+  nodeName: string,
+  groupName?: string | null
+): string {
+  const linkedText = windowLinkedAccounts(item)
+    .flatMap((entry) => [entry.site, ...entry.accounts])
+    .join(" ");
+  return [
+    item.name,
+    item.note,
+    item.homepage,
+    browserEngineLabel(windowBrowserEngine(item)),
+    item.timezone ?? "",
+    item.locale ?? "",
+    item.exitIp ?? "",
+    nodeName,
+    groupName ?? "",
+    linkedText,
+  ]
+    .join(" ")
+    .toLocaleLowerCase();
+}
+
+/** 仅订阅临时窗口活跃任务，账号巡检/iCloud/代理测速等其他任务不会触发本页重渲染。 */
+function useActiveTempWindowOps(): ReadonlyMap<string, string> {
+  const cacheRef = useRef<ReadonlyMap<string, string>>(EMPTY_OP_MAP);
+  return useKeeperStore((state) => {
+    const prev = cacheRef.current;
+    let matchedCount = 0;
+    let changed = false;
+    let seen: Set<string> | null = null;
+    for (const op of state.operations) {
+      if (
+        op.resourceId &&
+        (op.state === "queued" || op.state === "running") &&
+        (op.kind.startsWith("temporary-window-") || op.resourceId.startsWith("tmp_"))
+      ) {
+        if (prev.size > 0) {
+          seen ??= new Set();
+          if (seen.has(op.resourceId)) continue;
+          seen.add(op.resourceId);
+        }
+        matchedCount += 1;
+        if (prev.get(op.resourceId) !== op.kind) {
+          changed = true;
+          break;
+        }
+      }
+    }
+    if (!changed && matchedCount === prev.size) return prev;
+    const next = new Map<string, string>();
+    for (const op of state.operations) {
+      if (
+        op.resourceId &&
+        (op.state === "queued" || op.state === "running") &&
+        (op.kind.startsWith("temporary-window-") || op.resourceId.startsWith("tmp_")) &&
+        !next.has(op.resourceId)
+      ) {
+        next.set(op.resourceId, op.kind);
+      }
+    }
+    cacheRef.current = next.size === 0 ? EMPTY_OP_MAP : next;
+    return cacheRef.current;
+  });
 }
 
 export function TemporaryWindowsPage() {
   const windows = useKeeperStore((state) => state.temporaryWindows);
+  const groups = useKeeperStore((state) => state.temporaryWindowGroups);
+  const activeGroupKey = useKeeperStore((state) => state.temporaryWindowActiveGroup);
+  const setActiveGroupKey = useKeeperStore((state) => state.setTemporaryWindowActiveGroup);
   const trashItems = useKeeperStore((state) => state.temporaryWindowsTrash);
   const homepagePresets = useKeeperStore((state) => state.temporaryWindowHomepagePresets);
   const proxies = useKeeperStore((state) => state.proxies);
   const connection = useKeeperStore((state) => state.connection);
   const draining = useKeeperStore((state) => state.draining);
-  const operations = useKeeperStore((state) => state.operations);
   const runOperation = useKeeperStore((state) => state.runOperation);
+  const activeOpKinds = useActiveTempWindowOps();
+
+  const pageBodyRef = useRef<HTMLDivElement | null>(null);
 
   const [query, setQuery] = useState("");
+  const deferredQuery = useDeferredValue(query);
   const [statusFilter, setStatusFilter] = useState<StatusFilter>("all");
   const [siteFilter, setSiteFilter] = useState<string>(SITE_FILTER_ALL);
   const [accountFilter, setAccountFilter] = useState<string>(ACCOUNT_FILTER_ALL);
@@ -308,6 +372,8 @@ export function TemporaryWindowsPage() {
   const [loadError, setLoadError] = useState(false);
   const [draft, setDraft] = useState<TemporaryWindowDraft | null>(null);
   const [saving, setSaving] = useState(false);
+  const [groupDialog, setGroupDialog] = useState<GroupDialogState | null>(null);
+  const [deletingGroup, setDeletingGroup] = useState<TemporaryWindowGroup | null>(null);
   const [pending, setPending] = useState<Map<string, WindowAction>>(new Map());
   const [emptyingTrash, setEmptyingTrash] = useState(false);
   const [confirmation, setConfirmation] = useState<ConfirmationState | null>(null);
@@ -318,11 +384,45 @@ export function TemporaryWindowsPage() {
     proxyId: string;
   } | null>(null);
   const [chromeImportOpen, setChromeImportOpen] = useState(false);
+  const [selectionMode, setSelectionMode] = useState(false);
+  const [selectedIds, setSelectedIds] = useState<ReadonlySet<string>>(EMPTY_IDS);
+  const [batchTargetGroup, setBatchTargetGroup] = useState<string>(TEMP_WINDOW_GROUP_UNGROUPED);
+  const [batchMoving, setBatchMoving] = useState(false);
 
   const disabled = !connection.connected || draining;
   const isTrashView = statusFilter === "trash";
-  const usableNodes = proxies.nodes.filter((node) => node.enabled && !node.missing);
-  const nodeLabels = proxyNodeLabels(proxies);
+
+  const proxyNodeById = useMemo(() => {
+    const map = new Map<string, ProxyNode>();
+    for (const node of proxies.nodes) map.set(node.id, node);
+    return map;
+  }, [proxies.nodes]);
+  const usableNodes = useMemo(
+    () => proxies.nodes.filter((node) => node.enabled && !node.missing),
+    [proxies.nodes]
+  );
+  const nodeLabels = useMemo(() => proxyNodeLabels(proxies), [proxies]);
+  const groupNameById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const group of groups) map.set(group.id, group.name);
+    return map;
+  }, [groups]);
+  const groupSelectOptions = useMemo(() => buildGroupSelectOptions(groups), [groups]);
+
+  const resolvedActiveGroupKey = useMemo(() => {
+    if (activeGroupKey === TEMP_WINDOW_GROUP_UNGROUPED) return TEMP_WINDOW_GROUP_UNGROUPED;
+    if (activeGroupKey === TEMP_WINDOW_GROUP_ALL) {
+      return groups.length > 0 ? TEMP_WINDOW_GROUP_ALL : TEMP_WINDOW_GROUP_UNGROUPED;
+    }
+    return groupNameById.has(activeGroupKey) ? activeGroupKey : TEMP_WINDOW_GROUP_UNGROUPED;
+  }, [activeGroupKey, groups.length, groupNameById]);
+
+  const isAllGroupsView = !isTrashView && resolvedActiveGroupKey === TEMP_WINDOW_GROUP_ALL;
+  const defaultCreateGroupId =
+    resolvedActiveGroupKey !== TEMP_WINDOW_GROUP_UNGROUPED &&
+    resolvedActiveGroupKey !== TEMP_WINDOW_GROUP_ALL
+      ? resolvedActiveGroupKey
+      : null;
 
   const filterSource = isTrashView ? trashItems : windows;
   const knownSites = useMemo(
@@ -353,44 +453,49 @@ export function TemporaryWindowsPage() {
     }
   }, [siteFilter, accountFilter, siteFilterOptions, accountFilterOptions]);
 
-  const activeOp = (windowId: string) =>
-    operations.find(
-      (op) => op.resourceId === windowId && ["queued", "running"].includes(op.state)
-    );
-
-  const busy = (window: TemporaryWindowResult) =>
-    pending.has(window.id) || window.state === "busy" || Boolean(activeOp(window.id));
-
   const trashBusy = (id: string) =>
-    emptyingTrash || pending.has(id) || Boolean(activeOp(id));
+    emptyingTrash || pending.has(id) || activeOpKinds.has(id);
 
-  const isProbing = (window: TemporaryWindowResult) =>
-    pending.get(window.id) === "detectRegion" ||
-    activeOp(window.id)?.kind === "temporary-window-detectRegion";
+  const isNodeUnavailable = useCallback(
+    (proxyId: string) => {
+      const node = proxyNodeById.get(proxyId);
+      return !node || node.missing || !node.enabled;
+    },
+    [proxyNodeById]
+  );
 
-  const isNodeUnavailable = (proxyId: string) => {
-    const node = proxies.nodes.find((item) => item.id === proxyId);
-    return !node || node.missing || !node.enabled;
-  };
-
-  const isWindowOpen = (window: TemporaryWindowResult) =>
-    window.state === "open" ||
-    window.state === "close_failed" ||
-    (window.state === "busy" && window.openedAt !== null);
-
-  const refresh = async () => {
+  const refresh = useCallback(async () => {
     setLoading(true);
     try {
-      const [listResult, trashResult, presetsResult] = await Promise.all([
+      const [listResult, groupsResult, trashResult, presetsResult] = await Promise.all([
         agentCall("temporaryWindows.list", {}),
+        agentCall("temporaryWindows.listGroups", {}).catch(() => null),
         agentCall("temporaryWindows.listTrash", {}).catch(() => null),
         agentCall("temporaryWindows.listHomepagePresets", {}).catch(() => null),
       ]);
-      useKeeperStore.setState((state) => ({
-        temporaryWindows: Array.isArray(listResult) ? listResult : state.temporaryWindows,
-        ...(Array.isArray(trashResult) ? { temporaryWindowsTrash: trashResult } : {}),
-        ...(Array.isArray(presetsResult) ? { temporaryWindowHomepagePresets: presetsResult } : {}),
-      }));
+      useKeeperStore.setState((state) => {
+        const nextGroups = Array.isArray(groupsResult)
+          ? reconcileById(state.temporaryWindowGroups, groupsResult)
+          : state.temporaryWindowGroups;
+        return {
+          temporaryWindows: Array.isArray(listResult)
+            ? reconcileById(state.temporaryWindows, listResult)
+            : state.temporaryWindows,
+          ...(Array.isArray(groupsResult)
+            ? {
+                temporaryWindowGroups: nextGroups,
+                temporaryWindowActiveGroup: resolveActiveTempGroup(
+                  state.temporaryWindowActiveGroup,
+                  nextGroups
+                ),
+              }
+            : {}),
+          ...(Array.isArray(trashResult)
+            ? { temporaryWindowsTrash: reconcileById(state.temporaryWindowsTrash, trashResult) }
+            : {}),
+          ...(Array.isArray(presetsResult) ? { temporaryWindowHomepagePresets: presetsResult } : {}),
+        };
+      });
       setLoadError(false);
     } catch (error) {
       setLoadError(true);
@@ -398,11 +503,21 @@ export function TemporaryWindowsPage() {
     } finally {
       setLoading(false);
     }
-  };
+  }, []);
 
   useEffect(() => {
     if (connection.connected) void refresh();
-  }, [connection.connected]);
+  }, [connection.connected, refresh]);
+
+  const handleSelectGroup = useCallback(
+    (groupKey: string) => {
+      setActiveGroupKey(groupKey);
+      setStatusFilter((prev) => (prev === "trash" ? "all" : prev));
+      setSelectedIds(EMPTY_IDS);
+      if (pageBodyRef.current) pageBodyRef.current.scrollTop = 0;
+    },
+    [setActiveGroupKey]
+  );
 
   const closeConfirmation = () => {
     setConfirmation(null);
@@ -410,7 +525,7 @@ export function TemporaryWindowsPage() {
     setDangerConfirmed(false);
   };
 
-  const perform = async (
+  const perform = useCallback(async (
     action: "open" | "close" | "detectRegion" | "clearData" | "remove",
     window: TemporaryWindowResult,
     options?: { clearLinkedAccounts?: boolean }
@@ -454,7 +569,7 @@ export function TemporaryWindowsPage() {
         return next;
       });
     }
-  };
+  }, [runOperation]);
 
   const performRestore = async (item: TemporaryWindowTrashItem, proxyId?: string) => {
     setPending((current) => new Map(current).set(item.id, "restore"));
@@ -566,6 +681,8 @@ export function TemporaryWindowsPage() {
   );
 
   const homepageValid = draft === null || isValidOptionalHomepage(draft.homepage);
+  const resolvedDraftGroupId =
+    draft?.groupId && groupNameById.has(draft.groupId) ? draft.groupId : null;
 
   const save = async (event: React.FormEvent) => {
     event.preventDefault();
@@ -574,6 +691,9 @@ export function TemporaryWindowsPage() {
     try {
       const includeLinkedAccounts =
         linkedAccountsResult.value.length > 0 || draft.hadLinkedAccounts;
+      const includeGroupId = draft.id
+        ? resolvedDraftGroupId !== draft.initialGroupId
+        : resolvedDraftGroupId !== null;
       const payload: TemporaryWindowSaveParams = {
         ...(draft.id
           ? { id: draft.id }
@@ -581,6 +701,7 @@ export function TemporaryWindowsPage() {
             ? { browserEngine: "edge" }
             : {}),
         name: draft.name,
+        ...(includeGroupId ? { groupId: resolvedDraftGroupId } : {}),
         note: draft.note,
         homepage: draft.homepage.trim(),
         proxyId: draft.proxyId,
@@ -597,7 +718,18 @@ export function TemporaryWindowsPage() {
           : [...state.temporaryWindows, saved],
       }));
       setDraft(null);
-      notify.success("临时窗口已保存");
+      const savedGroupKey = groupKeyOf(saved.groupId);
+      const targetGroupLabel = saved.groupId
+        ? (groupNameById.get(saved.groupId) ?? UNGROUPED_LABEL)
+        : UNGROUPED_LABEL;
+      if (
+        resolvedActiveGroupKey !== TEMP_WINDOW_GROUP_ALL &&
+        savedGroupKey !== resolvedActiveGroupKey
+      ) {
+        notify.success("临时窗口已保存", `已归入「${targetGroupLabel}」分组`);
+      } else {
+        notify.success("临时窗口已保存");
+      }
       const savedTimezoneMode = saved.timezoneMode ?? "auto";
       const savedLocaleMode = saved.localeMode ?? "auto";
       const needsDetect =
@@ -613,7 +745,7 @@ export function TemporaryWindowsPage() {
     }
   };
 
-  const handleCopyText = async (label: string, text: string) => {
+  const handleCopyText = useCallback(async (label: string, text: string) => {
     if (!navigator.clipboard?.writeText) {
       notify.error(`复制${label}失败`, "当前环境不支持剪贴板写入");
       return;
@@ -624,7 +756,207 @@ export function TemporaryWindowsPage() {
     } catch (error) {
       notify.error(`复制${label}失败`, error);
     }
-  };
+  }, []);
+
+  const handleMoveWindowsToGroup = useCallback(
+    async (ids: string[], groupId: string | null, silentSuccess = false): Promise<number> => {
+      if (ids.length === 0) return 0;
+      try {
+        const updatedList = await agentCall(
+          "temporaryWindows.moveToGroup",
+          { ids, groupId },
+          await newCommandId()
+        );
+        let movedCount = ids.length;
+        if (Array.isArray(updatedList)) {
+          const requestedIds = new Set(ids);
+          movedCount = updatedList.reduce(
+            (count, item) => count + (requestedIds.has(item.id) ? 1 : 0),
+            0
+          );
+          useKeeperStore.setState((state) => ({
+            temporaryWindows: reconcileById(state.temporaryWindows, updatedList),
+          }));
+        }
+        if (!silentSuccess) {
+          const targetLabel = groupId
+            ? (groupNameById.get(groupId) ?? UNGROUPED_LABEL)
+            : UNGROUPED_LABEL;
+          notify.success(
+            movedCount === 1 ? "已移动分组" : `已移动 ${movedCount} 个窗口`,
+            `目标分组：${targetLabel}`
+          );
+        }
+        return movedCount;
+      } catch (error) {
+        notify.error("移动分组失败", error);
+        throw error;
+      }
+    },
+    [groupNameById]
+  );
+
+  const handleCreateGroup = useCallback(
+    async (name: string, moveWindowIds?: string[]) => {
+      let created: TemporaryWindowGroup;
+      try {
+        created = await agentCall(
+          "temporaryWindows.createGroup",
+          { name },
+          await newCommandId()
+        );
+      } catch (error) {
+        notify.error("创建分组失败", error);
+        throw error;
+      }
+      useKeeperStore.setState((state) => ({
+        temporaryWindowGroups: state.temporaryWindowGroups.some((g) => g.id === created.id)
+          ? state.temporaryWindowGroups
+          : [...state.temporaryWindowGroups, created],
+      }));
+      if (moveWindowIds && moveWindowIds.length > 0) {
+        let movedCount = 0;
+        try {
+          movedCount = await handleMoveWindowsToGroup(moveWindowIds, created.id, true);
+        } catch {
+          // 分组已成功创建，移动错误已由 handleMoveWindowsToGroup 提示；关闭创建弹窗避免重复提交同名分组
+          setActiveGroupKey(created.id);
+          setStatusFilter((prev) => (prev === "trash" ? "all" : prev));
+          if (pageBodyRef.current) pageBodyRef.current.scrollTop = 0;
+          return;
+        }
+        setSelectedIds(EMPTY_IDS);
+        setActiveGroupKey(created.id);
+        setStatusFilter((prev) => (prev === "trash" ? "all" : prev));
+        if (pageBodyRef.current) pageBodyRef.current.scrollTop = 0;
+        notify.success(
+          "已创建分组并移入窗口",
+          `分组「${created.name}」已接收 ${movedCount} 个窗口`
+        );
+      } else {
+        setActiveGroupKey(created.id);
+        setStatusFilter((prev) => (prev === "trash" ? "all" : prev));
+        if (pageBodyRef.current) pageBodyRef.current.scrollTop = 0;
+        notify.success("分组已创建", `已切换至「${created.name}」标签页`);
+      }
+    },
+    [handleMoveWindowsToGroup, setActiveGroupKey]
+  );
+
+  const handleRenameGroup = useCallback(async (id: string, name: string) => {
+    try {
+      const updated = await agentCall(
+        "temporaryWindows.renameGroup",
+        { id, name },
+        await newCommandId()
+      );
+      useKeeperStore.setState((state) => ({
+        temporaryWindowGroups: state.temporaryWindowGroups.map((g) =>
+          g.id === updated.id ? updated : g
+        ),
+      }));
+      notify.success("分组名称已更新", `已重命名为「${updated.name}」`);
+    } catch (error) {
+      notify.error("重命名分组失败", error);
+      throw error;
+    }
+  }, []);
+
+  const handleDeleteGroup = useCallback(async (group: TemporaryWindowGroup) => {
+    try {
+      const remaining = await agentCall(
+        "temporaryWindows.removeGroup",
+        { id: group.id },
+        await newCommandId()
+      );
+      useKeeperStore.setState((state) => {
+        const nextGroups = Array.isArray(remaining)
+          ? reconcileById(state.temporaryWindowGroups, remaining)
+          : state.temporaryWindowGroups.filter((g) => g.id !== group.id);
+        let anyWindowAffected = false;
+        const nextWindows = state.temporaryWindows.map((win) => {
+          if (win.groupId !== group.id) return win;
+          anyWindowAffected = true;
+          const nextWin = { ...win };
+          delete nextWin.groupId;
+          return nextWin;
+        });
+        return {
+          temporaryWindowGroups: nextGroups,
+          ...(anyWindowAffected ? { temporaryWindows: nextWindows } : {}),
+          temporaryWindowActiveGroup: resolveActiveTempGroup(
+            state.temporaryWindowActiveGroup,
+            nextGroups
+          ),
+        };
+      });
+      notify.success("分组已删除", `原分组内窗口已自动移回「${UNGROUPED_LABEL}」`);
+    } catch (error) {
+      notify.error("删除分组失败", error);
+      throw error;
+    }
+  }, []);
+
+  // 稳定卡片回调，确保 React.memo 不会因父组件回调引用变动而失效
+  const handleToggleSelect = useCallback((windowId: string) => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(windowId)) next.delete(windowId);
+      else next.add(windowId);
+      return next;
+    });
+  }, []);
+  const handleCardOpen = useCallback((win: TemporaryWindowResult) => void perform("open", win), [perform]);
+  const handleCardClose = useCallback((win: TemporaryWindowResult) => void perform("close", win), [perform]);
+  const handleCardDetect = useCallback((win: TemporaryWindowResult) => void perform("detectRegion", win), [perform]);
+  const handleCardEdit = useCallback((win: TemporaryWindowResult) => setDraft(createDraft(win)), []);
+  const handleCardClearData = useCallback((win: TemporaryWindowResult) => {
+    setClearLinkedAccounts(false);
+    setDangerConfirmed(false);
+    setConfirmation({ window: win, action: "clearData" });
+  }, []);
+  const handleCardRemove = useCallback((win: TemporaryWindowResult) => {
+    setDangerConfirmed(false);
+    setConfirmation({ window: win, action: "remove" });
+  }, []);
+  const handleCardMoveToGroup = useCallback(
+    (windowId: string, groupId: string | null) => void handleMoveWindowsToGroup([windowId], groupId),
+    [handleMoveWindowsToGroup]
+  );
+  const handleCardCreateGroupAndMove = useCallback((windowId: string, windowName: string) => {
+    setGroupDialog({ mode: "create", moveWindowIds: [windowId], moveWindowLabel: windowName });
+  }, []);
+  const handleOpenCreateGroup = useCallback(() => setGroupDialog({ mode: "create" }), []);
+  const handleOpenRenameGroup = useCallback((group: TemporaryWindowGroup) => setGroupDialog({ mode: "rename", group }), []);
+  const handleOpenDeleteGroup = useCallback((group: TemporaryWindowGroup) => setDeletingGroup(group), []);
+  const handleCreateWindowInGroup = useCallback((groupId: string | null) => setDraft(createDraft(undefined, groupId)), []);
+  const resolvedBatchTargetGroup =
+    batchTargetGroup === TEMP_WINDOW_GROUP_UNGROUPED || groupNameById.has(batchTargetGroup)
+      ? batchTargetGroup
+      : TEMP_WINDOW_GROUP_UNGROUPED;
+  const handleToggleSelectionMode = useCallback(() => {
+    if (selectionMode) {
+      setSelectionMode(false);
+      setSelectedIds(EMPTY_IDS);
+    } else {
+      const fallback =
+        groups.find((g) => g.id !== resolvedActiveGroupKey)?.id ?? TEMP_WINDOW_GROUP_UNGROUPED;
+      setBatchTargetGroup(fallback);
+      setSelectionMode(true);
+    }
+  }, [selectionMode, groups, resolvedActiveGroupKey]);
+  const handleBatchMoveConfirm = useCallback(async () => {
+    if (selectedIds.size === 0 || batchMoving) return;
+    setBatchMoving(true);
+    try {
+      const targetId =
+        resolvedBatchTargetGroup === TEMP_WINDOW_GROUP_UNGROUPED ? null : resolvedBatchTargetGroup;
+      await handleMoveWindowsToGroup([...selectedIds], targetId);
+      setSelectedIds(EMPTY_IDS);
+    } finally {
+      setBatchMoving(false);
+    }
+  }, [selectedIds, batchMoving, resolvedBatchTargetGroup, handleMoveWindowsToGroup]);
 
   const handleSiteFilterChange = (nextSite: string) => {
     setSiteFilter(nextSite);
@@ -647,74 +979,157 @@ export function TemporaryWindowsPage() {
     setAccountFilter(ACCOUNT_FILTER_ALL);
   };
 
-  const openCount = windows.filter(isWindowOpen).length;
-  const closedCount = windows.length - openCount;
-  const issueCount = windows.filter(
-    (w) => w.state === "close_failed" || isNodeUnavailable(w.proxyId)
-  ).length;
-
-  const normalizedQuery = query.trim().toLocaleLowerCase();
+  const normalizedQuery = deferredQuery.trim().toLocaleLowerCase();
+  const hasSearchOrAccountFilter =
+    normalizedQuery.length > 0 ||
+    siteFilter !== SITE_FILTER_ALL ||
+    accountFilter !== ACCOUNT_FILTER_ALL;
   const hasActiveFilter = isTrashView
-    ? normalizedQuery.length > 0 ||
-      siteFilter !== SITE_FILTER_ALL ||
-      accountFilter !== ACCOUNT_FILTER_ALL
-    : normalizedQuery.length > 0 ||
-      statusFilter !== "all" ||
-      siteFilter !== SITE_FILTER_ALL ||
-      accountFilter !== ACCOUNT_FILTER_ALL;
+    ? hasSearchOrAccountFilter
+    : hasSearchOrAccountFilter || statusFilter !== "all";
 
-  const matchesSearchQuery = (item: {
-    name: string;
-    note: string;
-    homepage: string;
-    browserEngine?: BrowserEngine;
-    proxyId: string;
-    proxyName: string | null;
-    timezone: string | null;
-    locale: string | null;
-    exitIp: string | null;
-    linkedAccounts?: TemporaryWindowResult["linkedAccounts"];
-  }) => {
-    if (!normalizedQuery) return true;
-    const nodeName = nodeLabels.get(item.proxyId) ?? item.proxyName ?? "";
-    const engine = windowBrowserEngine(item);
-    const linkedSearchText = windowLinkedAccounts(item)
-      .flatMap((entry) => [entry.site, ...entry.accounts])
-      .join(" ");
-    return [
-      item.name,
-      item.note,
-      item.homepage,
-      browserEngineLabel(engine),
-      item.timezone ?? "",
-      item.locale ?? "",
-      item.exitIp ?? "",
-      nodeName,
-      linkedSearchText,
-    ]
-      .join(" ")
-      .toLocaleLowerCase()
-      .includes(normalizedQuery);
-  };
-
-  const filtered = windows.filter((window) => {
-    if (statusFilter === "open" && !isWindowOpen(window)) return false;
-    if (statusFilter === "closed" && isWindowOpen(window)) return false;
-    if (
-      statusFilter === "issue" &&
-      window.state !== "close_failed" &&
-      !isNodeUnavailable(window.proxyId)
-    ) {
-      return false;
+  const windowSearchIndex = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const win of windows) {
+      const nodeName = nodeLabels.get(win.proxyId) ?? win.proxyName ?? "";
+      const groupName = win.groupId ? (groupNameById.get(win.groupId) ?? null) : null;
+      map.set(win.id, buildSearchHaystack(win, nodeName, groupName));
     }
-    if (!matchesLinkedAccountFilters(window, siteFilter, accountFilter)) return false;
-    return matchesSearchQuery(window);
-  });
+    return map;
+  }, [windows, nodeLabels, groupNameById]);
 
-  const filteredTrash = trashItems.filter((item) => {
-    if (!matchesLinkedAccountFilters(item, siteFilter, accountFilter)) return false;
-    return matchesSearchQuery(item);
-  });
+  const trashSearchIndex = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const item of trashItems) {
+      const nodeName = nodeLabels.get(item.proxyId) ?? item.proxyName ?? "";
+      map.set(item.id, buildSearchHaystack(item, nodeName, item.groupName ?? null));
+    }
+    return map;
+  }, [trashItems, nodeLabels]);
+
+  const windowsByGroup = useMemo(() => {
+    const map = new Map<string, TemporaryWindowResult[]>();
+    map.set(TEMP_WINDOW_GROUP_UNGROUPED, []);
+    for (const group of groups) map.set(group.id, []);
+    for (const win of windows) {
+      const bucket = map.get(groupKeyOf(win.groupId)) ?? map.get(TEMP_WINDOW_GROUP_UNGROUPED)!;
+      bucket.push(win);
+    }
+    return map;
+  }, [windows, groups]);
+
+  const activeGroupWindows = useMemo(
+    () =>
+      resolvedActiveGroupKey === TEMP_WINDOW_GROUP_ALL
+        ? windows
+        : (windowsByGroup.get(resolvedActiveGroupKey) ?? EMPTY_WINDOWS),
+    [resolvedActiveGroupKey, windows, windowsByGroup]
+  );
+
+  const { statsByGroup, totalOpenCount, totalMatchedCount } = useMemo(() => {
+    const stats = new Map<string, GroupTabStats>();
+    stats.set(TEMP_WINDOW_GROUP_UNGROUPED, { total: 0, open: 0, matched: 0 });
+    for (const group of groups) stats.set(group.id, { total: 0, open: 0, matched: 0 });
+    let allOpen = 0;
+    let allMatched = 0;
+    for (const win of windows) {
+      const rawKey = groupKeyOf(win.groupId);
+      const entry = stats.get(rawKey) ?? stats.get(TEMP_WINDOW_GROUP_UNGROUPED)!;
+      entry.total += 1;
+      const open = isWindowOpen(win);
+      if (open) {
+        entry.open += 1;
+        allOpen += 1;
+      }
+      const matchesStatus =
+        statusFilter === "all" ||
+        statusFilter === "trash" ||
+        (statusFilter === "open" && open) ||
+        (statusFilter === "closed" && !open) ||
+        (statusFilter === "issue" &&
+          (win.state === "close_failed" || isNodeUnavailable(win.proxyId)));
+      if (
+        matchesStatus &&
+        matchesLinkedAccountFilters(win, siteFilter, accountFilter) &&
+        (!normalizedQuery || (windowSearchIndex.get(win.id) ?? "").includes(normalizedQuery))
+      ) {
+        entry.matched += 1;
+        allMatched += 1;
+      }
+    }
+    return { statsByGroup: stats, totalOpenCount: allOpen, totalMatchedCount: allMatched };
+  }, [windows, groups, statusFilter, siteFilter, accountFilter, normalizedQuery, windowSearchIndex, isNodeUnavailable]);
+
+  const { openCount, closedCount, issueCount } = useMemo(() => {
+    let open = 0;
+    let issue = 0;
+    for (const win of activeGroupWindows) {
+      if (isWindowOpen(win)) open += 1;
+      if (win.state === "close_failed" || isNodeUnavailable(win.proxyId)) issue += 1;
+    }
+    return { openCount: open, closedCount: activeGroupWindows.length - open, issueCount: issue };
+  }, [activeGroupWindows, isNodeUnavailable]);
+
+  const filtered = useMemo(() => {
+    if (isTrashView) return EMPTY_WINDOWS;
+    return activeGroupWindows.filter((win) => {
+      if (statusFilter === "open" && !isWindowOpen(win)) return false;
+      if (statusFilter === "closed" && isWindowOpen(win)) return false;
+      if (statusFilter === "issue" && win.state !== "close_failed" && !isNodeUnavailable(win.proxyId)) {
+        return false;
+      }
+      if (!matchesLinkedAccountFilters(win, siteFilter, accountFilter)) return false;
+      return !normalizedQuery || (windowSearchIndex.get(win.id) ?? "").includes(normalizedQuery);
+    });
+  }, [isTrashView, activeGroupWindows, statusFilter, siteFilter, accountFilter, normalizedQuery, windowSearchIndex, isNodeUnavailable]);
+
+  const otherGroupMatches = useMemo(() => {
+    if (isTrashView || !hasSearchOrAccountFilter || resolvedActiveGroupKey === TEMP_WINDOW_GROUP_ALL) {
+      return [] as { key: string; label: string; count: number }[];
+    }
+    const list: { key: string; label: string; count: number }[] = [];
+    if (resolvedActiveGroupKey !== TEMP_WINDOW_GROUP_UNGROUPED) {
+      const count = statsByGroup.get(TEMP_WINDOW_GROUP_UNGROUPED)?.matched ?? 0;
+      if (count > 0) list.push({ key: TEMP_WINDOW_GROUP_UNGROUPED, label: UNGROUPED_LABEL, count });
+    }
+    for (const group of groups) {
+      if (group.id === resolvedActiveGroupKey) continue;
+      const count = statsByGroup.get(group.id)?.matched ?? 0;
+      if (count > 0) list.push({ key: group.id, label: group.name, count });
+    }
+    return list;
+  }, [isTrashView, hasSearchOrAccountFilter, resolvedActiveGroupKey, statsByGroup, groups]);
+
+  const filteredTrash = useMemo(() => {
+    if (!isTrashView) return [] as TemporaryWindowTrashItem[];
+    return trashItems.filter(
+      (item) =>
+        matchesLinkedAccountFilters(item, siteFilter, accountFilter) &&
+        (!normalizedQuery || (trashSearchIndex.get(item.id) ?? "").includes(normalizedQuery))
+    );
+  }, [isTrashView, trashItems, siteFilter, accountFilter, normalizedQuery, trashSearchIndex]);
+
+  useEffect(() => {
+    if (!selectionMode) {
+      setSelectedIds((prev) => (prev.size === 0 ? prev : EMPTY_IDS));
+      return;
+    }
+    const visibleIds = new Set(filtered.map((w) => w.id));
+    setSelectedIds((prev) => {
+      if (prev.size === 0) return prev;
+      let changed = false;
+      const next = new Set<string>();
+      for (const id of prev) {
+        if (visibleIds.has(id)) next.add(id);
+        else changed = true;
+      }
+      return changed ? next : prev;
+    });
+  }, [selectionMode, filtered]);
+
+  useEffect(() => {
+    if (isTrashView && selectionMode) setSelectionMode(false);
+  }, [isTrashView, selectionMode]);
 
   const timezoneInvalid =
     draft !== null &&
@@ -741,7 +1156,7 @@ export function TemporaryWindowsPage() {
     count: number;
     dot?: StatusDotProps["status"];
   }[] = [
-    { id: "all", label: "全部", count: windows.length },
+    { id: "all", label: "全部", count: activeGroupWindows.length },
     { id: "open", label: "运行中", count: openCount, dot: openCount > 0 ? "ok" : undefined },
     { id: "closed", label: "已关闭", count: closedCount },
     ...(issueCount > 0 || statusFilter === "issue"
@@ -749,6 +1164,85 @@ export function TemporaryWindowsPage() {
       : []),
     { id: "trash", label: "回收站", count: trashItems.length },
   ];
+
+  const activeGroupLabel =
+    resolvedActiveGroupKey === TEMP_WINDOW_GROUP_ALL
+      ? ALL_GROUPS_LABEL
+      : resolvedActiveGroupKey === TEMP_WINDOW_GROUP_UNGROUPED
+        ? UNGROUPED_LABEL
+        : (groupNameById.get(resolvedActiveGroupKey) ?? UNGROUPED_LABEL);
+  const allFilteredSelected =
+    filtered.length > 0 && filtered.every((win) => selectedIds.has(win.id));
+
+  const renderActiveWindowCard = useCallback(
+    (win: TemporaryWindowResult) => {
+      const node = proxyNodeById.get(win.proxyId);
+      const nodeDisplayName =
+        nodeLabels.get(win.proxyId) ?? `${win.proxyName || "节点已丢失"}（不可用）`;
+      const activeKind = activeOpKinds.get(win.id);
+      const pendingAct = pending.get(win.id);
+      const isBusy = Boolean(pendingAct) || win.state === "busy" || Boolean(activeKind);
+      const probing =
+        pendingAct === "detectRegion" || activeKind === "temporary-window-detectRegion";
+      const resolvedGroupName = win.groupId ? (groupNameById.get(win.groupId) ?? null) : null;
+      return (
+        <TemporaryWindowCard
+          key={win.id}
+          window={win}
+          node={node}
+          nodeDisplayName={nodeDisplayName}
+          isBusy={isBusy}
+          isProbing={probing}
+          disabled={disabled}
+          connectionConnected={connection.connected}
+          siteFilter={siteFilter}
+          accountFilter={accountFilter}
+          normalizedQuery={normalizedQuery}
+          showGroupBadge={isAllGroupsView}
+          groupName={resolvedGroupName}
+          groups={groups}
+          selectionMode={selectionMode}
+          selected={selectedIds.has(win.id)}
+          onToggleSelect={handleToggleSelect}
+          onOpen={handleCardOpen}
+          onClose={handleCardClose}
+          onDetectRegion={handleCardDetect}
+          onEdit={handleCardEdit}
+          onClearData={handleCardClearData}
+          onRemove={handleCardRemove}
+          onMoveToGroup={handleCardMoveToGroup}
+          onCreateGroupAndMove={handleCardCreateGroupAndMove}
+          onCopyText={handleCopyText}
+        />
+      );
+    },
+    [
+      proxyNodeById,
+      nodeLabels,
+      activeOpKinds,
+      pending,
+      groupNameById,
+      disabled,
+      connection.connected,
+      siteFilter,
+      accountFilter,
+      normalizedQuery,
+      isAllGroupsView,
+      groups,
+      selectionMode,
+      selectedIds,
+      handleToggleSelect,
+      handleCardOpen,
+      handleCardClose,
+      handleCardDetect,
+      handleCardEdit,
+      handleCardClearData,
+      handleCardRemove,
+      handleCardMoveToGroup,
+      handleCardCreateGroupAndMove,
+      handleCopyText,
+    ]
+  );
 
   const confirmationBusy = (() => {
     if (!confirmation) return false;
@@ -763,10 +1257,11 @@ export function TemporaryWindowsPage() {
     confirmation?.action === "emptyTrash";
 
   return (
+    <TooltipProvider>
     <Page>
       <PageHeader
         title="临时窗口"
-        description="独立选择出口节点，支持多网站关联账号筛选与回收站恢复，按出口 IP 自动推测或固定设置时区与语言。"
+        description="独立选择出口节点，支持分组标签页管理、多网站关联账号筛选与回收站恢复，按出口 IP 自动推测或固定设置时区与语言。"
         actions={
           <>
             <Button
@@ -793,13 +1288,33 @@ export function TemporaryWindowsPage() {
               size="sm"
               className="h-8 text-xs gap-1.5"
               disabled={disabled}
-              onClick={() => setDraft(createDraft())}
+              onClick={() => setDraft(createDraft(undefined, defaultCreateGroupId))}
             >
               <Plus className="size-3.5" />
               新增窗口
             </Button>
           </>
         }
+      />
+
+      <TemporaryWindowGroupTabs
+        groups={groups}
+        activeGroupKey={resolvedActiveGroupKey}
+        isTrashView={isTrashView}
+        statsByGroup={statsByGroup}
+        totalWindowCount={windows.length}
+        totalOpenCount={totalOpenCount}
+        totalMatchedCount={totalMatchedCount}
+        hasSearchOrAccountFilter={hasSearchOrAccountFilter}
+        disabled={disabled}
+        selectionMode={selectionMode}
+        canToggleSelection={filtered.length > 0}
+        onSelectGroup={handleSelectGroup}
+        onCreateGroup={handleOpenCreateGroup}
+        onRenameGroup={handleOpenRenameGroup}
+        onDeleteGroup={handleOpenDeleteGroup}
+        onCreateWindowInGroup={handleCreateWindowInGroup}
+        onToggleSelectionMode={handleToggleSelectionMode}
       />
 
       {/* 顶部筛选与状态统计栏 */}
@@ -903,19 +1418,102 @@ export function TemporaryWindowsPage() {
                 ? `${filteredTrash.length} / ${trashItems.length} 个已删除`
                 : `${trashItems.length} 个已删除`
               : hasActiveFilter
-                ? `${filtered.length} / ${windows.length} 个窗口`
-                : `${windows.length} 个窗口`}
+                ? `${filtered.length} / ${activeGroupWindows.length} 个窗口`
+                : `${activeGroupWindows.length} 个窗口`}
           </span>
         </div>
       </div>
 
-      <PageBody className="pb-12">
+      {selectionMode && !isTrashView && (
+        <div className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-panel border border-accent/40 bg-accent-soft/35 px-3 py-2 text-xs">
+          <div className="flex flex-wrap items-center gap-2">
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              className="h-7 px-2 text-xs gap-1"
+              disabled={filtered.length === 0}
+              onClick={() =>
+                setSelectedIds(
+                  allFilteredSelected ? EMPTY_IDS : new Set(filtered.map((win) => win.id))
+                )
+              }
+            >
+              <CheckSquare className="size-3.5" />
+              {allFilteredSelected ? "取消全选" : `全选当前 (${filtered.length})`}
+            </Button>
+            <span className="text-secondary tabular">
+              已选择 <strong className="font-semibold text-primary">{selectedIds.size}</strong> 个窗口
+            </span>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="text-muted">移动到</span>
+            <SearchableSelect
+              id="temporary-batch-target-group"
+              label="选择批量移动目标分组"
+              value={resolvedBatchTargetGroup}
+              onValueChange={setBatchTargetGroup}
+              options={groupSelectOptions}
+              className="h-7 w-40 justify-between px-2 text-xs font-normal"
+            />
+            <Button
+              type="button"
+              size="sm"
+              className="h-7 px-2.5 text-xs gap-1"
+              disabled={disabled || batchMoving || selectedIds.size === 0}
+              onClick={() => void handleBatchMoveConfirm()}
+            >
+              {batchMoving ? <Loader2 className="size-3.5 animate-spin" /> : <FolderInput className="size-3.5" />}
+              确认移动
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              className="h-7 px-2 text-xs gap-1"
+              disabled={disabled || batchMoving || selectedIds.size === 0}
+              onClick={() => setGroupDialog({ mode: "create", moveWindowIds: [...selectedIds] })}
+            >
+              <Plus className="size-3.5" />
+              新建分组并移入
+            </Button>
+          </div>
+        </div>
+      )}
+
+      <PageBody ref={pageBodyRef} className="pb-12">
         {loadError && (
           <div
             role="alert"
             className="mb-4 rounded-panel border border-danger bg-danger-soft px-3.5 py-2 text-xs text-danger"
           >
             临时窗口读取失败，请点击刷新重试。
+          </div>
+        )}
+
+        {!isTrashView && otherGroupMatches.length > 0 && (
+          <div className="mb-3 flex flex-wrap items-center gap-1.5 rounded-control border border-subtle bg-sunken/60 px-3 py-1.5 text-xs text-secondary">
+            <span>其他分组中还有匹配窗口：</span>
+            {otherGroupMatches.map((entry) => (
+              <button
+                key={entry.key}
+                type="button"
+                onClick={() => handleSelectGroup(entry.key)}
+                className="inline-flex cursor-pointer items-center gap-1 rounded-chip border border-accent/35 bg-accent-soft/50 px-2 py-0.5 text-2xs font-medium text-accent transition-colors hover:bg-accent-soft"
+              >
+                <span>{entry.label}</span>
+                <span className="tabular">({entry.count})</span>
+              </button>
+            ))}
+            {groups.length > 0 && (
+              <button
+                type="button"
+                onClick={() => handleSelectGroup(TEMP_WINDOW_GROUP_ALL)}
+                className="ml-auto cursor-pointer text-2xs text-accent hover:underline"
+              >
+                查看全部分组 ({totalMatchedCount})
+              </button>
+            )}
           </div>
         )}
 
@@ -1025,6 +1623,18 @@ export function TemporaryWindowsPage() {
 
                       <div className="flex flex-1 flex-col gap-2 px-3.5 pb-2.5 text-xs">
                         <div className="space-y-1.5">
+                          {item.groupName && (
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="shrink-0 text-muted">原分组</span>
+                              <span
+                                className="inline-flex max-w-[180px] items-center gap-1 truncate rounded-sm border border-subtle bg-sunken/70 px-1.5 py-px text-2xs text-secondary"
+                                title={item.groupName}
+                              >
+                                <Folder className="size-2.5 shrink-0 text-muted" />
+                                <span className="truncate">{item.groupName}</span>
+                              </span>
+                            </div>
+                          )}
                           <div className="flex items-center justify-between gap-2">
                             <span className="shrink-0 text-muted">原出口节点</span>
                             <span
@@ -1153,17 +1763,32 @@ export function TemporaryWindowsPage() {
             {!loading && filtered.length === 0 && (
               <EmptyState
                 icon={hasActiveFilter ? <SearchX /> : <PanelsTopLeft />}
-                title={hasActiveFilter ? "没有匹配的临时窗口" : "还没有临时窗口"}
+                title={
+                  hasActiveFilter
+                    ? `「${activeGroupLabel}」中没有匹配的临时窗口`
+                    : windows.length === 0
+                      ? "还没有临时窗口"
+                      : `「${activeGroupLabel}」中还没有临时窗口`
+                }
                 description={
                   hasActiveFilter
-                    ? "当前搜索、状态或关联账号筛选下没有匹配的窗口，请尝试放宽条件。"
-                    : "每个临时窗口拥有独立的浏览器 Profile 与出口节点，可关联多个网站的多个账号，也支持从本机 Chrome 直接迁移。"
+                    ? "当前搜索、状态或关联账号筛选下没有匹配的窗口，请尝试放宽条件或切换到其他分组。"
+                    : windows.length === 0
+                      ? "每个临时窗口拥有独立的浏览器 Profile 与出口节点，可关联多个网站的多个账号，也支持从本机 Chrome 直接迁移。"
+                      : "可以直接在此分组新建窗口，或从其他分组通过卡片「移动分组」或「批量分组」移入。"
                 }
                 action={
                   hasActiveFilter ? (
-                    <Button size="sm" variant="outline" onClick={resetAllFilters}>
-                      清除筛选
-                    </Button>
+                    <div className="flex flex-wrap items-center justify-center gap-2">
+                      <Button size="sm" variant="outline" onClick={resetAllFilters}>
+                        清除筛选
+                      </Button>
+                      {otherGroupMatches.length > 0 && groups.length > 0 && (
+                        <Button size="sm" onClick={() => handleSelectGroup(TEMP_WINDOW_GROUP_ALL)}>
+                          在全部分组中查看 ({totalMatchedCount})
+                        </Button>
+                      )}
+                    </div>
                   ) : (
                     <div className="flex items-center gap-2">
                       <Button
@@ -1178,10 +1803,10 @@ export function TemporaryWindowsPage() {
                       <Button
                         size="sm"
                         disabled={disabled}
-                        onClick={() => setDraft(createDraft())}
+                        onClick={() => setDraft(createDraft(undefined, defaultCreateGroupId))}
                       >
                         <Plus className="size-3.5" />
-                        创建第一个窗口
+                        {windows.length === 0 ? "创建第一个窗口" : "在此分组新增窗口"}
                       </Button>
                     </div>
                   )
@@ -1190,325 +1815,11 @@ export function TemporaryWindowsPage() {
             )}
 
             {filtered.length > 0 && (
-              // 等高卡片网格（items-stretch）：配合固定单行关联账号槽位，保证全页所有卡片高度一致。
-              <div className="grid grid-cols-[repeat(auto-fill,minmax(min(300px,100%),350px))] items-stretch justify-start gap-3.5">
-                {filtered.map((window) => {
-                  const node = proxies.nodes.find((item) => item.id === window.proxyId);
-                  const nodeDisplayName =
-                    nodeLabels.get(window.proxyId) ??
-                    `${window.proxyName || "节点已丢失"}（不可用）`;
-                  const unavailable = !node || node.missing || !node.enabled;
-                  const isBusy = busy(window);
-                  const probing = isProbing(window);
-                  const isClosed = window.state === "closed";
-                  const canLiveEdit = window.state === "open";
-                  const canEdit = !disabled && !isBusy && (isClosed || canLiveEdit);
-                  const engine = windowBrowserEngine(window);
-                  const statusMeta = getWindowStatusMeta(window, isBusy);
-                  const region = windowRegionMeta(window);
-                  const linkedAccounts = windowLinkedAccounts(window);
-
-                  return (
-                    <article
-                      key={window.id}
-                      aria-label={`临时窗口 ${window.name}`}
-                      className={cn(
-                        "flex flex-col rounded-panel border bg-panel shadow-panel transition-colors",
-                        statusMeta.cardBorderClass
-                      )}
-                    >
-                      {/* 卡头：紧凑名称 + 代理扩展提醒图标 + 内核与状态微标签 */}
-                      <div className="flex items-start justify-between gap-2 px-3.5 pt-3 pb-2">
-                        <div className="min-w-0 flex-1">
-                          <h2
-                            className="truncate text-base font-semibold leading-snug text-primary"
-                            title={window.name}
-                          >
-                            {window.name}
-                          </h2>
-                          <p
-                            className="mt-0.5 truncate text-xs text-muted"
-                            title={window.note || undefined}
-                          >
-                            {window.note || "未填写备注"}
-                          </p>
-                        </div>
-                        <div className="flex shrink-0 items-center gap-1">
-                          {window.pendingProxyExtensionCheck && (
-                            <TooltipProvider>
-                              <Tooltip>
-                                <TooltipTrigger asChild>
-                                  <span
-                                    role="img"
-                                    aria-label="检测到代理扩展，首次打开将仅进入 chrome://extensions"
-                                    title="检测到代理扩展：停用代理扩展前打开将仅进入 chrome://extensions，停用并关闭窗口后再访问主页。"
-                                    className="inline-flex size-5 items-center justify-center rounded-chip border border-warn/50 bg-warn-soft/60 text-warn"
-                                  >
-                                    <AlertTriangle className="size-3" />
-                                  </span>
-                                </TooltipTrigger>
-                                <TooltipContent className="max-w-xs text-xs leading-relaxed">
-                                  检测到代理扩展：停用代理扩展前打开将仅进入 chrome://extensions，停用并关闭窗口后再访问主页。
-                                </TooltipContent>
-                              </Tooltip>
-                            </TooltipProvider>
-                          )}
-                          <Badge
-                            variant={engine === "edge" ? "info" : "neutral"}
-                            title={`浏览器内核：${browserEngineLabel(engine)}`}
-                            className="shrink-0 px-1.5 py-0.5 text-2xs font-medium leading-none"
-                          >
-                            {browserEngineShortLabel(engine)}
-                          </Badge>
-                          <Badge
-                            variant={statusMeta.badgeVariant}
-                            className="shrink-0 gap-1.5 px-1.5 py-0.5 text-2xs font-medium leading-none"
-                          >
-                            <StatusDot status={statusMeta.dot} className="size-1.5" />
-                            {statusMeta.label}
-                          </Badge>
-                        </div>
-                      </div>
-
-                      {/* 卡身：节点、主页、定高关联账号槽与环境快照面板 */}
-                      <div className="flex flex-1 flex-col gap-2 px-3.5 pb-2.5 text-xs">
-                        <div className="space-y-1.5">
-                          <div className="flex items-center justify-between gap-2">
-                            <span className="shrink-0 text-muted">出口节点</span>
-                            <div className="flex min-w-0 items-center gap-1.5">
-                              {!unavailable &&
-                                node &&
-                                formatLatencyBadge(node.latencyMs, node.latencyOk)}
-                              <span
-                                className={cn(
-                                  "truncate font-medium",
-                                  unavailable ? "text-danger" : "text-primary"
-                                )}
-                                title={nodeDisplayName}
-                              >
-                                {nodeDisplayName}
-                              </span>
-                            </div>
-                          </div>
-
-                          <div className="flex items-center justify-between gap-3">
-                            <span className="shrink-0 text-muted">默认主页</span>
-                            {window.homepage ? (
-                              <span
-                                className="truncate font-mono text-2xs text-secondary"
-                                title={window.homepage}
-                              >
-                                {window.homepage}
-                              </span>
-                            ) : (
-                              <span className="truncate text-2xs text-muted">
-                                新标签页（留空）
-                              </span>
-                            )}
-                          </div>
-                        </div>
-
-                        <LinkedAccountsSlot
-                          windowName={window.name}
-                          linkedAccounts={linkedAccounts}
-                          siteFilter={siteFilter}
-                          accountFilter={accountFilter}
-                          normalizedQuery={normalizedQuery}
-                          canEdit={canEdit}
-                          onEdit={() => setDraft(createDraft(window))}
-                          onCopyAccount={(account) => void handleCopyText("关联账号", account)}
-                          onCopyAllAccounts={(text) => void handleCopyText("全部关联账号", text)}
-                        />
-
-                        {/* 凹陷环境快照区 */}
-                        <div className="rounded-control border border-subtle/70 bg-sunken/70 px-2.5 py-2 space-y-1">
-                          <div className="flex items-center justify-between gap-2">
-                            <div className="flex shrink-0 items-center gap-1.5">
-                              <span className="text-2xs text-muted">时区环境</span>
-                              <span
-                                className={cn(
-                                  "rounded-sm border px-1 py-px text-2xs leading-none",
-                                  region.fullyAuto
-                                    ? "border-subtle bg-panel text-muted"
-                                    : "border-accent/30 bg-accent-soft text-accent"
-                                )}
-                              >
-                                {region.modeLabel}
-                              </span>
-                            </div>
-                            <div className="flex min-w-0 items-center gap-1.5">
-                              <span className="truncate font-mono text-2xs text-primary">
-                                {window.timezone ||
-                                  (region.timezoneMode === "auto" ? "待探测" : "未设置")}
-                              </span>
-                              {window.locale && (
-                                <span className="shrink-0 rounded-sm bg-panel px-1 py-px font-mono text-2xs text-muted border border-subtle">
-                                  {window.locale}
-                                </span>
-                              )}
-                            </div>
-                          </div>
-
-                          <div className="flex items-center justify-between gap-2">
-                            <span className="shrink-0 text-2xs text-muted">出口 IP</span>
-                            {window.exitIp ? (
-                              <button
-                                type="button"
-                                onClick={() => void handleCopyText("出口 IP", window.exitIp!)}
-                                title={`${window.exitIp} (点击复制)`}
-                                className="group inline-flex items-center gap-1 font-mono text-2xs tabular text-secondary hover:text-accent transition-colors"
-                              >
-                                <span>{window.exitIp}</span>
-                                <Copy className="size-2.5 opacity-0 transition-opacity group-hover:opacity-70" />
-                              </button>
-                            ) : (
-                              <span className="font-mono text-2xs text-muted">—</span>
-                            )}
-                          </div>
-
-                          <div className="flex items-center justify-between gap-2 border-t border-subtle/60 pt-1 text-2xs text-muted">
-                            <span
-                              className="truncate"
-                              title={
-                                !region.fullyFixed && window.detectedAt
-                                  ? `上次探测：${formatDateTime(window.detectedAt, { seconds: true })}`
-                                  : undefined
-                              }
-                            >
-                              {region.fullyFixed ? (
-                                "固定时区与语言，打开时不探测"
-                              ) : window.detectedAt ? (
-                                <>
-                                  探测于 <RelativeTime value={window.detectedAt} />
-                                </>
-                              ) : region.fullyAuto ? (
-                                "保存及打开时自动探测"
-                              ) : region.timezoneMode === "auto" ? (
-                                "保存及打开时探测时区"
-                              ) : (
-                                "保存及打开时探测语言"
-                              )}
-                            </span>
-                            {!isClosed && (
-                              <span
-                                className="shrink-0 text-warn"
-                                title={
-                                  canLiveEdit
-                                    ? "运行中可编辑名称、备注与关联账号；修改节点、环境、清理或删除需先关闭窗口"
-                                    : "关闭窗口后可编辑、清理浏览数据或删除"
-                                }
-                              >
-                                {canLiveEdit ? "可改关联账号" : "关闭后可改配"}
-                              </span>
-                            )}
-                          </div>
-                        </div>
-                      </div>
-
-                      {/* 卡底操作栏：左侧主操作，右侧紧凑图标工具条 */}
-                      <div className="mt-auto flex items-center justify-between gap-1.5 border-t border-subtle bg-sunken/40 px-2.5 py-1.5">
-                        {isClosed ? (
-                          <Button
-                            size="sm"
-                            className="h-7 px-2.5 text-xs gap-1.5"
-                            disabled={disabled || isBusy || unavailable}
-                            onClick={() => void perform("open", window)}
-                          >
-                            {isBusy && !probing ? (
-                              <Loader2 className="size-3.5 animate-spin" />
-                            ) : (
-                              <ExternalLink className="size-3.5" />
-                            )}
-                            打开
-                          </Button>
-                        ) : (
-                          <Button
-                            size="sm"
-                            variant={window.state === "close_failed" ? "danger" : "outline"}
-                            className="h-7 px-2.5 text-xs gap-1.5"
-                            disabled={!connection.connected || isBusy}
-                            onClick={() => void perform("close", window)}
-                          >
-                            {isBusy ? (
-                              <Loader2 className="size-3.5 animate-spin" />
-                            ) : (
-                              <Square className="size-3" />
-                            )}
-                            {window.state === "close_failed" ? "重试关闭" : "关闭"}
-                          </Button>
-                        )}
-
-                        <div className="flex items-center gap-0.5">
-                          <Button
-                            size="icon-sm"
-                            variant="ghost"
-                            className="size-7"
-                            aria-label="探测时区"
-                            title={
-                              region.fullyFixed
-                                ? "当前已固定时区与语言，无需探测"
-                                : "探测时区与语言"
-                            }
-                            disabled={
-                              disabled || isBusy || !isClosed || unavailable || region.fullyFixed
-                            }
-                            onClick={() => void perform("detectRegion", window)}
-                          >
-                            <Globe
-                              className={cn("size-3.5", probing && "animate-spin text-accent")}
-                            />
-                          </Button>
-
-                          <Button
-                            size="icon-sm"
-                            variant="ghost"
-                            className="size-7"
-                            aria-label="编辑"
-                            title={
-                              canLiveEdit ? "编辑名称、备注与关联账号（运行中）" : "编辑配置"
-                            }
-                            disabled={!canEdit}
-                            onClick={() => setDraft(createDraft(window))}
-                          >
-                            <Pencil className="size-3.5" />
-                          </Button>
-
-                          <Button
-                            size="icon-sm"
-                            variant="ghost"
-                            className="size-7"
-                            aria-label="清理浏览数据"
-                            title="清理浏览数据"
-                            disabled={disabled || isBusy || !isClosed}
-                            onClick={() => {
-                              setClearLinkedAccounts(false);
-                              setDangerConfirmed(false);
-                              setConfirmation({ window, action: "clearData" });
-                            }}
-                          >
-                            <Eraser className="size-3.5" />
-                          </Button>
-
-                          <Button
-                            size="icon-sm"
-                            variant="ghost"
-                            className="size-7 text-danger hover:bg-danger hover:text-danger-content"
-                            aria-label="删除"
-                            title="移入回收站"
-                            disabled={disabled || isBusy || !isClosed}
-                            onClick={() => {
-                              setDangerConfirmed(false);
-                              setConfirmation({ window, action: "remove" });
-                            }}
-                          >
-                            <Trash2 className="size-3.5" />
-                          </Button>
-                        </div>
-                      </div>
-                    </article>
-                  );
-                })}
-              </div>
+              <VirtualizedWindowGrid
+                items={filtered}
+                scrollContainerRef={pageBodyRef}
+                renderItem={renderActiveWindowCard}
+              />
             )}
           </>
         )}
@@ -1540,20 +1851,37 @@ export function TemporaryWindowsPage() {
                     role="status"
                     className="rounded-control border border-accent/40 bg-accent-soft/40 px-3 py-2 text-xs text-primary"
                   >
-                    窗口正在运行：可直接修改名称、备注与关联账号；出口节点、时区语言和默认主页需先关闭窗口后修改。
+                    窗口正在运行：可直接修改名称、分组、备注与关联账号；出口节点、时区语言和默认主页需先关闭窗口后修改。
                   </p>
                 )}
 
-                <div className="space-y-1.5">
-                  <Label htmlFor="temporary-name">名称</Label>
-                  <Input
-                    id="temporary-name"
-                    required
-                    maxLength={100}
-                    value={draft.name}
-                    onChange={(event) => setDraft({ ...draft, name: event.target.value })}
-                    placeholder="例如：日本临时窗口"
-                  />
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  <div className="space-y-1.5">
+                    <Label htmlFor="temporary-name">名称</Label>
+                    <Input
+                      id="temporary-name"
+                      required
+                      maxLength={100}
+                      value={draft.name}
+                      onChange={(event) => setDraft({ ...draft, name: event.target.value })}
+                      placeholder="例如：日本临时窗口"
+                    />
+                  </div>
+                  <div className="space-y-1.5">
+                    <Label htmlFor="temporary-group">所属分组</Label>
+                    <SearchableSelect
+                      id="temporary-group"
+                      label="选择所属分组"
+                      value={resolvedDraftGroupId ?? TEMP_WINDOW_GROUP_UNGROUPED}
+                      onValueChange={(value) =>
+                        setDraft({
+                          ...draft,
+                          groupId: value === TEMP_WINDOW_GROUP_UNGROUPED ? null : value,
+                        })
+                      }
+                      options={groupSelectOptions}
+                    />
+                  </div>
                 </div>
 
                 <div
@@ -1987,10 +2315,29 @@ export function TemporaryWindowsPage() {
         </DialogContent>
       </Dialog>
 
+      <TemporaryWindowGroupFormDialog
+        state={groupDialog}
+        groups={groups}
+        disabled={disabled}
+        onClose={() => setGroupDialog(null)}
+        onCreate={handleCreateGroup}
+        onRename={handleRenameGroup}
+      />
+
+      <TemporaryWindowGroupDeleteDialog
+        group={deletingGroup}
+        windowCount={deletingGroup ? (windowsByGroup.get(deletingGroup.id)?.length ?? 0) : 0}
+        disabled={disabled}
+        onClose={() => setDeletingGroup(null)}
+        onConfirm={handleDeleteGroup}
+      />
+
       <ChromeImportDialog
         open={chromeImportOpen}
         onOpenChange={setChromeImportOpen}
         proxies={proxies}
+        groups={groups}
+        defaultGroupId={defaultCreateGroupId}
         homepagePresets={homepagePresets}
         onAddHomepagePreset={handleAddHomepagePreset}
         onRemoveHomepagePreset={handleRemoveHomepagePreset}
@@ -2126,5 +2473,6 @@ export function TemporaryWindowsPage() {
         </AlertDialogContent>
       </AlertDialog>
     </Page>
+    </TooltipProvider>
   );
 }

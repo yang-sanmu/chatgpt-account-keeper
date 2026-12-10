@@ -32,8 +32,9 @@ use crate::browser::runs::BrowserRunRegistry;
 use crate::cdp::WaitUntil;
 use crate::dto::{
     ChromeProfileImportParamsInput, ChromeProfileImportResultDto, ChromeProfileScanResultDto,
-    TemporaryWindowEmptyTrashResultDto, TemporaryWindowHomepagePresetDto, TemporaryWindowResultDto,
-    TemporaryWindowSaveInput, TemporaryWindowSiteAccountsDto, TemporaryWindowTrashItemDto,
+    TemporaryWindowEmptyTrashResultDto, TemporaryWindowGroupDto, TemporaryWindowHomepagePresetDto,
+    TemporaryWindowResultDto, TemporaryWindowSaveInput, TemporaryWindowSiteAccountsDto,
+    TemporaryWindowTrashItemDto,
 };
 use crate::error::{codes, CoreError};
 use crate::events::CoreEvent;
@@ -43,6 +44,7 @@ use crate::storage::repository::{now_iso, KeeperRepository};
 
 const INITIAL_PAGE_NAV_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_CUSTOM_HOMEPAGE_PRESETS: usize = 50;
+const MAX_TEMP_WINDOW_GROUPS: usize = 50;
 
 const BUILTIN_HOMEPAGE_URLS: &[&str] = &[
     "https://chatgpt.com/",
@@ -64,6 +66,8 @@ pub struct StoredImportedChromeSource {
 pub struct StoredTemporaryWindow {
     pub id: String,
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_id: Option<String>,
     #[serde(default)]
     pub note: String,
     #[serde(default)]
@@ -114,6 +118,7 @@ pub struct StoredTemporaryWindowTrash {
 #[derive(Debug, Clone)]
 struct NormalizedTempWindow {
     name: String,
+    group_id: Option<String>,
     note: String,
     homepage: String,
     browser_engine: String,
@@ -213,37 +218,23 @@ impl TemporaryWindowManager {
             .ok_or_else(|| CoreError::proxy_unavailable("所选出口节点不可用，请启用节点或重新选择"))
     }
 
-    fn build_view(
-        &self,
+    fn build_view_with_snapshot(
         stored: &StoredTemporaryWindow,
-        nodes: &[StoredProxyNode],
+        node_map: &HashMap<&str, &StoredProxyNode>,
+        sessions: &HashMap<String, String>,
+        active_runs: &HashMap<String, String>,
+        pending: &HashSet<String>,
     ) -> TemporaryWindowResultDto {
-        let node = nodes.iter().find(|n| n.id == stored.proxy_id);
-        let session = self
-            .sessions
-            .lock()
-            .ok()
-            .and_then(|m| m.get(&stored.id).cloned());
-        let active_run = self
-            .runs
-            .list()
-            .active
-            .into_iter()
-            .find(|r| r.account_id == stored.id);
-        let is_pending = self
-            .pending
-            .lock()
-            .map(|p| p.contains(&stored.id))
-            .unwrap_or(false);
+        let node = node_map.get(stored.proxy_id.as_str()).copied();
+        let opened_at = sessions.get(&stored.id).cloned();
+        let active_run_state = active_runs.get(&stored.id).map(String::as_str);
+        let is_pending = pending.contains(&stored.id);
 
         let state = if is_pending {
             "busy"
-        } else if active_run
-            .as_ref()
-            .is_some_and(|r| r.state == "close_failed")
-        {
+        } else if active_run_state == Some("close_failed") {
             "close_failed"
-        } else if session.is_some() || active_run.is_some() {
+        } else if opened_at.is_some() || active_run_state.is_some() {
             "open"
         } else {
             "closed"
@@ -252,6 +243,7 @@ impl TemporaryWindowManager {
         TemporaryWindowResultDto {
             id: stored.id.clone(),
             name: stored.name.clone(),
+            group_id: stored.group_id.clone(),
             note: stored.note.clone(),
             homepage: stored.homepage.clone(),
             browser_engine: Some(if stored.browser_engine == "edge" {
@@ -281,20 +273,64 @@ impl TemporaryWindowManager {
             proxy_name: node.map(|n| n.name.clone()),
             proxy_unavailable: node.is_none_or(|n| !n.enabled || n.missing),
             state: state.into(),
-            opened_at: session.map(|s| s.opened_at.clone()),
+            opened_at,
         }
     }
 
-    fn build_trash_view(
+    fn build_view(
         &self,
-        entry: &StoredTemporaryWindowTrash,
+        stored: &StoredTemporaryWindow,
         nodes: &[StoredProxyNode],
+    ) -> TemporaryWindowResultDto {
+        let node_map: HashMap<&str, &StoredProxyNode> =
+            nodes.iter().map(|n| (n.id.as_str(), n)).collect();
+        let sessions: HashMap<String, String> = self
+            .sessions
+            .lock()
+            .ok()
+            .and_then(|m| {
+                m.get(&stored.id)
+                    .map(|s| [(stored.id.clone(), s.opened_at.clone())].into_iter().collect())
+            })
+            .unwrap_or_default();
+        let active_runs: HashMap<String, String> = self
+            .runs
+            .list()
+            .active
+            .into_iter()
+            .filter(|r| r.account_id == stored.id)
+            .map(|r| (r.account_id, r.state))
+            .collect();
+        let pending: HashSet<String> = self
+            .pending
+            .lock()
+            .ok()
+            .filter(|p| p.contains(&stored.id))
+            .map(|_| [stored.id.clone()].into_iter().collect())
+            .unwrap_or_default();
+        Self::build_view_with_snapshot(stored, &node_map, &sessions, &active_runs, &pending)
+    }
+
+    fn build_trash_view(
+        entry: &StoredTemporaryWindowTrash,
+        node_map: &HashMap<&str, &StoredProxyNode>,
+        group_map: &HashMap<&str, &str>,
     ) -> TemporaryWindowTrashItemDto {
         let s = &entry.config;
-        let node = nodes.iter().find(|n| n.id == s.proxy_id);
+        let node = node_map.get(s.proxy_id.as_str()).copied();
+        let resolved_group = s
+            .group_id
+            .as_deref()
+            .and_then(|gid| group_map.get(gid).map(|&name| (gid.to_string(), name.to_string())));
+        let (group_id, group_name) = match resolved_group {
+            Some((gid, gname)) => (Some(gid), Some(gname)),
+            None => (None, None),
+        };
         TemporaryWindowTrashItemDto {
             id: s.id.clone(),
             name: s.name.clone(),
+            group_id,
+            group_name,
             note: s.note.clone(),
             homepage: s.homepage.clone(),
             browser_engine: Some(if s.browser_engine == "edge" {
@@ -340,22 +376,217 @@ impl TemporaryWindowManager {
             let nodes = repo.read_proxy_store()?.nodes;
             (rows, nodes)
         };
-        Ok(rows.iter().map(|r| self.build_view(r, &nodes)).collect())
+        // 批量构造索引与运行时快照，避免 O(W * (N + R)) 扫描与逐条抢锁
+        let node_map: HashMap<&str, &StoredProxyNode> =
+            nodes.iter().map(|n| (n.id.as_str(), n)).collect();
+        let sessions: HashMap<String, String> = self
+            .sessions
+            .lock()
+            .ok()
+            .map(|m| {
+                m.iter()
+                    .map(|(k, v)| (k.clone(), v.opened_at.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut active_runs: HashMap<String, String> = HashMap::new();
+        for r in self.runs.list().active {
+            // close_failed 优先级高于其它活跃态，防止被同账号后一条覆盖
+            let replace = active_runs
+                .get(&r.account_id)
+                .is_none_or(|prev| prev != "close_failed");
+            if replace {
+                active_runs.insert(r.account_id, r.state);
+            }
+        }
+        let pending: HashSet<String> = self
+            .pending
+            .lock()
+            .ok()
+            .map(|p| p.clone())
+            .unwrap_or_default();
+
+        Ok(rows
+            .iter()
+            .map(|r| Self::build_view_with_snapshot(r, &node_map, &sessions, &active_runs, &pending))
+            .collect())
+    }
+
+    pub fn list_groups(&self) -> Result<Vec<TemporaryWindowGroupDto>, CoreError> {
+        let repo = self
+            .repo
+            .lock()
+            .map_err(|_| CoreError::internal("存储锁已损坏"))?;
+        repo.list_temporary_window_groups()
+    }
+
+    pub fn create_group(&self, name_raw: &str) -> Result<TemporaryWindowGroupDto, CoreError> {
+        self.check_not_stopping()?;
+        let name = validate_group_name(name_raw)?;
+        let created = {
+            let mut repo = self
+                .repo
+                .lock()
+                .map_err(|_| CoreError::internal("存储锁已损坏"))?;
+            let existing = repo.list_temporary_window_groups()?;
+            if existing.len() >= MAX_TEMP_WINDOW_GROUPS {
+                return Err(CoreError::validation(format!(
+                    "最多创建 {MAX_TEMP_WINDOW_GROUPS} 个临时窗口分组"
+                )));
+            }
+            let lower = name.to_lowercase();
+            if existing.iter().any(|g| g.name.to_lowercase() == lower) {
+                return Err(CoreError::validation("分组名称已存在"));
+            }
+            repo.create_temporary_window_group(
+                &format!("twg_{}", Uuid::new_v4()),
+                &name,
+                &now_iso(),
+            )?
+        };
+        self.emit_groups_changed();
+        Ok(created)
+    }
+
+    pub fn rename_group(
+        &self,
+        id: &str,
+        name_raw: &str,
+    ) -> Result<TemporaryWindowGroupDto, CoreError> {
+        self.check_not_stopping()?;
+        let id = id.trim();
+        if id.is_empty() {
+            return Err(CoreError::validation("无效的分组标识"));
+        }
+        let name = validate_group_name(name_raw)?;
+        let (updated, has_trash_ref) = {
+            let repo = self
+                .repo
+                .lock()
+                .map_err(|_| CoreError::internal("存储锁已损坏"))?;
+            let existing = repo.list_temporary_window_groups()?;
+            if !existing.iter().any(|g| g.id == id) {
+                return Err(CoreError::not_found("分组不存在"));
+            }
+            let lower = name.to_lowercase();
+            if existing
+                .iter()
+                .any(|g| g.id != id && g.name.to_lowercase() == lower)
+            {
+                return Err(CoreError::validation("分组名称已存在"));
+            }
+            let updated = repo
+                .rename_temporary_window_group(id, &name, &now_iso())?
+                .ok_or_else(|| CoreError::not_found("分组不存在"))?;
+            let trash_ref = repo
+                .list_temporary_window_trash()?
+                .iter()
+                .any(|item| item.config.group_id.as_deref() == Some(id));
+            (updated, trash_ref)
+        };
+        self.emit_groups_changed();
+        if has_trash_ref {
+            self.emit_trash_changed();
+        }
+        Ok(updated)
+    }
+
+    pub fn remove_group(&self, id: &str) -> Result<Vec<TemporaryWindowGroupDto>, CoreError> {
+        self.check_not_stopping()?;
+        let id = id.trim();
+        if id.is_empty() {
+            return Err(CoreError::validation("无效的分组标识"));
+        }
+        let (groups, has_active_ref, has_trash_ref) = {
+            let repo = self
+                .repo
+                .lock()
+                .map_err(|_| CoreError::internal("存储锁已损坏"))?;
+            let active_ref = repo.has_temporary_windows_in_group(id)?;
+            let trash_ref = repo
+                .list_temporary_window_trash()?
+                .iter()
+                .any(|item| item.config.group_id.as_deref() == Some(id));
+            let removed = repo.remove_temporary_window_group(id)?;
+            if !removed {
+                return Err(CoreError::not_found("分组不存在"));
+            }
+            (repo.list_temporary_window_groups()?, active_ref, trash_ref)
+        };
+        self.emit_groups_changed();
+        if has_active_ref {
+            self.emit_changed();
+        }
+        if has_trash_ref {
+            self.emit_trash_changed();
+        }
+        Ok(groups)
+    }
+
+    pub fn move_to_group(
+        &self,
+        ids: &[String],
+        group_id: Option<&str>,
+    ) -> Result<Vec<TemporaryWindowResultDto>, CoreError> {
+        self.check_not_stopping()?;
+        let mut deduped: Vec<String> = Vec::with_capacity(ids.len());
+        let mut seen: HashSet<&str> = HashSet::with_capacity(ids.len());
+        for raw in ids {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() && seen.insert(trimmed) {
+                deduped.push(trimmed.to_string());
+            }
+        }
+        if deduped.is_empty() {
+            return Err(CoreError::validation("请选择要移动的临时窗口"));
+        }
+        let target_group_id = group_id.map(str::trim).filter(|s| !s.is_empty());
+        {
+            let mut repo = self
+                .repo
+                .lock()
+                .map_err(|_| CoreError::internal("存储锁已损坏"))?;
+            if let Some(gid) = target_group_id {
+                if !repo.temporary_window_group_exists(gid)? {
+                    return Err(CoreError::not_found("目标分组不存在"));
+                }
+            }
+            let updated = repo.move_temporary_windows_to_group(&deduped, target_group_id)?;
+            if updated == 0 {
+                return Err(CoreError::not_found("未找到要移动的临时窗口"));
+            }
+        }
+        let next = self.list()?;
+        if !self.stopping.load(Ordering::SeqCst) {
+            if let Ok(payload) = serde_json::to_value(&next) {
+                let _ = self
+                    .events_tx
+                    .send(CoreEvent::new("temporaryWindows.changed", payload));
+            }
+        }
+        Ok(next)
     }
 
     pub fn list_trash(&self) -> Result<Vec<TemporaryWindowTrashItemDto>, CoreError> {
-        let (rows, nodes) = {
+        let (rows, nodes, groups) = {
             let repo = self
                 .repo
                 .lock()
                 .map_err(|_| CoreError::internal("存储锁已损坏"))?;
             let rows = repo.list_temporary_window_trash()?;
             let nodes = repo.read_proxy_store()?.nodes;
-            (rows, nodes)
+            let groups = repo.list_temporary_window_groups()?;
+            (rows, nodes, groups)
         };
+        let node_map: HashMap<&str, &StoredProxyNode> =
+            nodes.iter().map(|n| (n.id.as_str(), n)).collect();
+        let group_map: HashMap<&str, &str> = groups
+            .iter()
+            .map(|g| (g.id.as_str(), g.name.as_str()))
+            .collect();
         Ok(rows
             .iter()
-            .map(|r| self.build_trash_view(r, &nodes))
+            .map(|r| Self::build_trash_view(r, &node_map, &group_map))
             .collect())
     }
 
@@ -378,6 +609,19 @@ impl TemporaryWindowManager {
                 let _ = self
                     .events_tx
                     .send(CoreEvent::new("temporaryWindows.changed", payload));
+            }
+        }
+    }
+
+    pub fn emit_groups_changed(&self) {
+        if self.stopping.load(Ordering::SeqCst) {
+            return;
+        }
+        if let Ok(list) = self.list_groups() {
+            if let Ok(payload) = serde_json::to_value(&list) {
+                let _ = self
+                    .events_tx
+                    .send(CoreEvent::new("temporaryWindowGroups.changed", payload));
             }
         }
     }
@@ -509,7 +753,7 @@ impl TemporaryWindowManager {
                 if runtime_config_changed(cur, &config) {
                     return Err(CoreError::new(
                         codes::RESOURCE_BUSY,
-                        "窗口运行中仅可修改名称、备注与关联账号，修改节点、主页或时区语言请先关闭窗口",
+                        "窗口运行中仅可修改名称、分组、备注与关联账号，修改节点、主页或时区语言请先关闭窗口",
                         true,
                     ));
                 }
@@ -526,6 +770,7 @@ impl TemporaryWindowManager {
             let cur = current.unwrap();
             StoredTemporaryWindow {
                 name: config.name,
+                group_id: config.group_id,
                 note: config.note,
                 linked_accounts: config.linked_accounts,
                 updated_at: now,
@@ -554,6 +799,7 @@ impl TemporaryWindowManager {
                     .map(|c| c.id.clone())
                     .unwrap_or_else(|| format!("tmp_{}", Uuid::new_v4())),
                 name: config.name,
+                group_id: config.group_id,
                 note: config.note,
                 homepage: config.homepage,
                 browser_engine: config.browser_engine,
@@ -605,6 +851,11 @@ impl TemporaryWindowManager {
                 .repo
                 .lock()
                 .map_err(|_| CoreError::internal("存储锁已损坏"))?;
+            if let Some(ref gid) = next.group_id {
+                if !repo.temporary_window_group_exists(gid)? {
+                    return Err(CoreError::not_found("所选分组不存在"));
+                }
+            }
             repo.save_temporary_window(&next)?;
             repo.read_proxy_store()?.nodes
         };
@@ -758,7 +1009,7 @@ impl TemporaryWindowManager {
                 ..value
             };
             if let Ok(repo) = self.repo.lock() {
-                let _ = repo.save_temporary_window(&cleared);
+                let _ = repo.save_temporary_window_preserving_group(&cleared);
             }
             return Err(CoreError::proxy_unavailable(format!(
                 "出口 IP {}探测失败，请检查节点连接后重试",
@@ -767,7 +1018,7 @@ impl TemporaryWindowManager {
         }
 
         let region = detected.unwrap();
-        let next = StoredTemporaryWindow {
+        let mut next = StoredTemporaryWindow {
             timezone: if fixed_tz {
                 value.timezone
             } else {
@@ -787,7 +1038,7 @@ impl TemporaryWindowManager {
                 .repo
                 .lock()
                 .map_err(|_| CoreError::internal("存储锁已损坏"))?;
-            repo.save_temporary_window(&next)?;
+            next.group_id = repo.save_temporary_window_preserving_group(&next)?;
         }
         self.emit_changed();
         Ok(next)
@@ -827,7 +1078,7 @@ impl TemporaryWindowManager {
                 value.pending_proxy_extension_check = false;
                 value.updated_at = now_iso();
                 if let Ok(repo) = self.repo.lock() {
-                    let _ = repo.save_temporary_window(&value);
+                    let _ = repo.save_temporary_window_preserving_group(&value);
                 }
                 self.emit_changed();
             }
@@ -962,7 +1213,7 @@ impl TemporaryWindowManager {
                 stored.pending_proxy_extension_check = false;
                 stored.updated_at = now_iso();
                 if let Ok(repo) = self.repo.lock() {
-                    let _ = repo.save_temporary_window(&stored);
+                    let _ = repo.save_temporary_window_preserving_group(&stored);
                 }
             }
         }
@@ -1172,7 +1423,8 @@ impl TemporaryWindowManager {
             let any_auto = cur.timezone_mode == "auto" || cur.locale_mode == "auto";
             let keep_meta = !changed_proxy && any_auto;
 
-            let next = StoredTemporaryWindow {
+            let mut next = StoredTemporaryWindow {
+                group_id: cur.group_id.filter(|g| !g.is_empty()),
                 proxy_id: target_proxy_id,
                 updated_at: now_iso(),
                 timezone: if cur.timezone_mode == "fixed" || keep_auto_tz {
@@ -1219,6 +1471,12 @@ impl TemporaryWindowManager {
                     .repo
                     .lock()
                     .map_err(|_| CoreError::internal("存储锁已损坏"))?;
+                // 在提交锁内复核原分组是否仍在，避免恢复目录期间分组被删导致外键冲突
+                if let Some(ref gid) = next.group_id {
+                    if !repo.temporary_window_group_exists(gid)? {
+                        next.group_id = None;
+                    }
+                }
                 repo.restore_temporary_window_from_trash(id, &next)
             };
             if let Err(err) = db_res {
@@ -1379,7 +1637,7 @@ impl TemporaryWindowManager {
                     .repo
                     .lock()
                     .map_err(|_| CoreError::internal("存储锁已损坏"))?;
-                repo.save_temporary_window(&current)?;
+                repo.save_temporary_window_preserving_group(&current)?;
             }
             Ok(())
         }
@@ -1463,6 +1721,14 @@ impl TemporaryWindowManager {
                     let save_input = TemporaryWindowSaveInput {
                         id: None,
                         name: item.name.clone(),
+                        group_id: item.group_id.clone().map(|g| {
+                            let t = g.trim().to_string();
+                            if t.is_empty() {
+                                None
+                            } else {
+                                Some(t)
+                            }
+                        }),
                         note: item.note.clone(),
                         homepage: item.homepage.clone(),
                         browser_engine: Some("chrome".into()),
@@ -1474,14 +1740,24 @@ impl TemporaryWindowManager {
                         linked_accounts: item.linked_accounts.clone(),
                     };
                     let normalized = normalize_temp_window_input(&save_input, None)?;
+                    if let Some(ref gid) = normalized.group_id {
+                        let repo = mgr
+                            .repo
+                            .lock()
+                            .map_err(|_| CoreError::internal("存储锁已损坏"))?;
+                        if !repo.temporary_window_group_exists(gid)? {
+                            return Err(CoreError::not_found("所选分组不存在"));
+                        }
+                    }
                     mgr.require_usable_node(&normalized.proxy_id)?;
                     Ok((normalized.name.clone(), normalized))
                 },
                 |committed: CommittedImportInput<NormalizedTempWindow>| {
                     let norm = committed.normalized;
-                    let record = StoredTemporaryWindow {
+                    let mut record = StoredTemporaryWindow {
                         id: committed.window_id,
                         name: norm.name,
+                        group_id: norm.group_id,
                         note: norm.note,
                         homepage: norm.homepage,
                         browser_engine: norm.browser_engine,
@@ -1516,6 +1792,12 @@ impl TemporaryWindowManager {
                             .repo
                             .lock()
                             .map_err(|_| CoreError::internal("存储锁已损坏"))?;
+                        // 若导入复制期间目标分组被删除，回落至未分组而非丢弃已复制的 Profile
+                        if let Some(ref gid) = record.group_id {
+                            if !repo.temporary_window_group_exists(gid)? {
+                                record.group_id = None;
+                            }
+                        }
                         repo.save_temporary_window(&record)?;
                     }
                     mgr.emit_changed();
@@ -1691,6 +1973,20 @@ fn normalize_linked_accounts(
         .collect())
 }
 
+fn validate_group_name(raw: &str) -> Result<String, CoreError> {
+    let trimmed = raw.trim();
+    let len = trimmed.chars().count();
+    if len == 0 || len > 40 {
+        return Err(CoreError::validation("分组名称须为 1–40 个字符"));
+    }
+    if matches!(trimmed, "未分组" | "全部分组") {
+        return Err(CoreError::validation(format!(
+            "「{trimmed}」为内置保留名称，请换一个分组名"
+        )));
+    }
+    Ok(trimmed.to_string())
+}
+
 fn normalize_temp_window_input(
     input: &TemporaryWindowSaveInput,
     current: Option<&StoredTemporaryWindow>,
@@ -1699,6 +1995,18 @@ fn normalize_temp_window_input(
     if name.is_empty() || name.chars().count() > 100 {
         return Err(CoreError::validation("名称须为 1–100 个字符"));
     }
+    let group_id = match &input.group_id {
+        None => current.and_then(|c| c.group_id.clone()),
+        Some(None) => None,
+        Some(Some(raw)) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        }
+    };
     let note = input.note.clone().unwrap_or_default();
     if note.chars().count() > 2000 {
         return Err(CoreError::validation("备注最多 2000 个字符"));
@@ -1790,6 +2098,7 @@ fn normalize_temp_window_input(
 
     Ok(NormalizedTempWindow {
         name,
+        group_id,
         note,
         homepage,
         browser_engine: engine_str.to_string(),

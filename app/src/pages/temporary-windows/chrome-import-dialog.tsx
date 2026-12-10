@@ -33,10 +33,12 @@ import type {
   ChromeProfileImportItem,
   ChromeProfileScanResult,
   ProxyStateResult,
+  TemporaryWindowGroup,
   TemporaryWindowHomepagePreset,
 } from "@/ipc/types";
-import { useKeeperStore } from "@/store/keeperStore";
+import { TEMP_WINDOW_GROUP_UNGROUPED, useKeeperStore } from "@/store/keeperStore";
 import { HomepagePresetPicker, isValidOptionalHomepage } from "./homepage-preset-picker";
+import { buildGroupSelectOptions } from "./window-groups";
 
 interface ChromeImportRowDraft {
   directory: string;
@@ -73,6 +75,8 @@ interface ChromeImportDialogProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   proxies: ProxyStateResult;
+  groups?: readonly TemporaryWindowGroup[];
+  defaultGroupId?: string | null;
   homepagePresets: readonly TemporaryWindowHomepagePreset[];
   onAddHomepagePreset: (input: { label?: string; url: string }) => Promise<void>;
   onRemoveHomepagePreset: (id: string) => Promise<void>;
@@ -96,6 +100,8 @@ export function ChromeImportDialog({
   open,
   onOpenChange,
   proxies,
+  groups = [],
+  defaultGroupId = null,
   homepagePresets,
   onAddHomepagePreset,
   onRemoveHomepagePreset,
@@ -103,7 +109,15 @@ export function ChromeImportDialog({
   onImported,
 }: ChromeImportDialogProps) {
   const runOperation = useKeeperStore((state) => state.runOperation);
-  const operations = useKeeperStore((state) => state.operations);
+  const activeImportOp = useKeeperStore((state) =>
+    open
+      ? (state.operations.find(
+          (op) =>
+            op.kind === "temporary-window-importChromeProfiles" &&
+            (op.state === "queued" || op.state === "running")
+        ) ?? null)
+      : null
+  );
 
   const [scanning, setScanning] = useState(false);
   const [scanError, setScanError] = useState<string | null>(null);
@@ -111,6 +125,7 @@ export function ChromeImportDialog({
   const [customDir, setCustomDir] = useState<string | null>(null);
 
   const [defaultProxyId, setDefaultProxyId] = useState("");
+  const [targetGroupId, setTargetGroupId] = useState<string | null>(defaultGroupId);
   const [defaultHomepage, setDefaultHomepage] = useState("");
   const [skipCache, setSkipCache] = useState(true);
   const [clearSessions, setClearSessions] = useState(true);
@@ -124,16 +139,6 @@ export function ChromeImportDialog({
   const usableNodes = useMemo(
     () => proxies.nodes.filter((node) => node.enabled && !node.missing),
     [proxies.nodes]
-  );
-
-  const activeImportOp = useMemo(
-    () =>
-      operations.find(
-        (op) =>
-          op.kind === "temporary-window-importChromeProfiles" &&
-          ["queued", "running"].includes(op.state)
-      ) ?? null,
-    [operations]
   );
 
   const runScan = useCallback(
@@ -186,6 +191,24 @@ export function ChromeImportDialog({
     },
     [runOperation]
   );
+
+  const groupOptions = useMemo(() => buildGroupSelectOptions(groups), [groups]);
+  const defaultGroupIdRef = useRef(defaultGroupId);
+  defaultGroupIdRef.current = defaultGroupId;
+  const groupsRef = useRef(groups);
+  groupsRef.current = groups;
+
+  // 仅在弹窗打开瞬间同步默认目标分组，避免切换 Chrome 目录重扫时冲掉用户已选分组
+  useEffect(() => {
+    if (!open) return;
+    const defId = defaultGroupIdRef.current;
+    setTargetGroupId(
+      defId && groupsRef.current.some((g) => g.id === defId) ? defId : null
+    );
+  }, [open]);
+
+  const resolvedTargetGroupId =
+    targetGroupId && groups.some((g) => g.id === targetGroupId) ? targetGroupId : null;
 
   useEffect(() => {
     if (!open) {
@@ -295,6 +318,7 @@ export function ChromeImportDialog({
       return {
         directory: row.directory,
         name: row.name.trim(),
+        ...(resolvedTargetGroupId ? { groupId: resolvedTargetGroupId } : {}),
         note: row.note,
         homepage,
         proxyId: row.proxyId,
@@ -595,6 +619,26 @@ export function ChromeImportDialog({
                         onRemovePreset={onRemoveHomepagePreset}
                       />
                     </div>
+
+                    {groups.length > 0 && (
+                      <div className="space-y-1">
+                        <Label htmlFor="chrome-import-group" className="text-xs">
+                          导入到分组
+                        </Label>
+                        <SearchableSelect
+                          id="chrome-import-group"
+                          label="选择导入目标分组"
+                          value={resolvedTargetGroupId ?? TEMP_WINDOW_GROUP_UNGROUPED}
+                          onValueChange={(value) =>
+                            setTargetGroupId(
+                              value === TEMP_WINDOW_GROUP_UNGROUPED ? null : value
+                            )
+                          }
+                          options={groupOptions}
+                          className="h-8 w-full sm:w-64 justify-between text-xs"
+                        />
+                      </div>
+                    )}
 
                     <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 pt-0.5 text-xs">
                       <label className="inline-flex cursor-pointer items-center gap-1.5">

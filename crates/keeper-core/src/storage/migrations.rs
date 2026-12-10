@@ -1,4 +1,4 @@
-//! SQLite Schema v1..v20 迁移与校验和账本（含 v14 特例）。
+//! SQLite Schema v1..v21 迁移与校验和账本（含 v14/v20 特例）。
 //!
 //! 严格逐字节对齐 `src/persistence/schema.js` 与 `sqliteRepository.js`。
 
@@ -7,7 +7,7 @@ use sha2::{Digest, Sha256};
 
 use crate::error::{codes, CoreError};
 
-pub const SCHEMA_VERSION: u32 = 20;
+pub const SCHEMA_VERSION: u32 = 21;
 
 /// 开发期某版曾将 `link_revision` 列直接写进 v14。仅兼容这一条已知校验和。
 pub const V14_WITH_LINK_REVISION_CHECKSUM: &str =
@@ -136,6 +136,11 @@ pub const MIGRATIONS: &[MigrationDef] = &[
         name: "icloud-multi-accounts",
         sql: include_str!("../../migrations/v20.sql"),
     },
+    MigrationDef {
+        version: 21,
+        name: "temporary-window-groups",
+        sql: include_str!("../../migrations/v21.sql"),
+    },
 ];
 
 pub fn sha256_hex(sql: &str) -> String {
@@ -147,7 +152,7 @@ pub fn get_schema_version(conn: &Connection) -> Result<u32, CoreError> {
     Ok(version)
 }
 
-/// 按顺序校验账本并执行尚未应用的迁移至 `SCHEMA_VERSION`（20）。
+/// 按顺序校验账本并执行尚未应用的迁移至 `SCHEMA_VERSION`（21）。
 pub fn apply_migrations(
     conn: &mut Connection,
     now_iso: &str,
@@ -347,6 +352,8 @@ mod tests {
         }
         assert_eq!(MIGRATIONS[19].version, 20);
         assert_eq!(MIGRATIONS[19].name, "icloud-multi-accounts");
+        assert_eq!(MIGRATIONS[20].version, 21);
+        assert_eq!(MIGRATIONS[20].name, "temporary-window-groups");
     }
 
     #[test]
@@ -481,7 +488,7 @@ mod tests {
         conn.pragma_update(None, "foreign_keys", "ON").unwrap();
         conn.execute_batch(MIGRATION_LEDGER_SQL).unwrap();
 
-        for migration in MIGRATIONS {
+        for migration in MIGRATIONS.iter().filter(|m| m.version <= 20) {
             let sql = if migration.version == 20 {
                 migration.sql.replace(" COLLATE NOCASE", "")
             } else {
@@ -535,5 +542,78 @@ mod tests {
         .unwrap();
         let err = apply_migrations(&mut conn, "2026-12-09T08:00:00Z", None).unwrap_err();
         assert_eq!(err.code, codes::MIGRATION_CHECKSUM_MISMATCH);
+    }
+
+    #[test]
+    fn v20_database_upgrades_to_v21_temporary_window_groups_with_set_null_fk() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+        conn.execute_batch(MIGRATION_LEDGER_SQL).unwrap();
+
+        for migration in MIGRATIONS.iter().filter(|m| m.version <= 20) {
+            conn.execute_batch(migration.sql).unwrap();
+            let checksum = sha256_hex(migration.sql);
+            conn.execute(
+                "INSERT INTO schema_migrations VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    migration.version,
+                    migration.name,
+                    checksum,
+                    "2026-12-09T00:00:00Z",
+                    "0.3.0"
+                ],
+            )
+            .unwrap();
+        }
+        conn.pragma_update(None, "user_version", 20u32).unwrap();
+        conn.execute(
+            "INSERT INTO proxy_nodes(id, sort_order, name, enabled, missing, raw_json) VALUES ('node-1', 0, '日本', 1, 0, '{}')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO temporary_windows(id, proxy_id, config_json) VALUES ('tmp_legacy', 'node-1', '{\"id\":\"tmp_legacy\",\"name\":\"旧窗口\",\"proxyId\":\"node-1\",\"createdAt\":\"2026-12-01T00:00:00Z\",\"updatedAt\":\"2026-12-01T00:00:00Z\"}')",
+            [],
+        )
+        .unwrap();
+
+        apply_migrations(&mut conn, "2026-12-10T00:00:00Z", Some("0.3.1")).unwrap();
+        assert_eq!(get_schema_version(&conn).unwrap(), SCHEMA_VERSION);
+
+        let group_id: Option<String> = conn
+            .query_row(
+                "SELECT group_id FROM temporary_windows WHERE id = 'tmp_legacy'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(group_id, None);
+
+        conn.execute(
+            "INSERT INTO temporary_window_groups(id, name, sort_order, created_at, updated_at)
+             VALUES ('twg_1', '工作', 0, '2026-12-10T00:00:00Z', '2026-12-10T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE temporary_windows SET group_id = 'twg_1' WHERE id = 'tmp_legacy'",
+            [],
+        )
+        .unwrap();
+
+        // 删除分组时 ON DELETE SET NULL 自动将窗口归回未分组（NULL）
+        conn.execute(
+            "DELETE FROM temporary_window_groups WHERE id = 'twg_1'",
+            [],
+        )
+        .unwrap();
+        let after_del: Option<String> = conn
+            .query_row(
+                "SELECT group_id FROM temporary_windows WHERE id = 'tmp_legacy'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(after_del, None);
     }
 }

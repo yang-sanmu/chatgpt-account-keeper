@@ -35,11 +35,34 @@ use crate::cdp::{CapturedExchange, NetworkCollector, WaitUntil};
 use crate::dto::IcloudEmailDto;
 use crate::error::CoreError;
 
-pub const ICLOUD_HOME_URL: &str = "https://www.icloud.com.cn/icloudplus/";
+pub const ICLOUD_HOME_URL_CN: &str = "https://www.icloud.com.cn/icloudplus/";
+pub const ICLOUD_HOME_URL_GLOBAL: &str = "https://www.icloud.com/icloudplus/";
+pub const ICLOUD_HOME_URL: &str = ICLOUD_HOME_URL_CN;
 pub const ICLOUD_PROFILE_ROOT: &str = "icloud-profiles";
 pub const ICLOUD_PROFILE_REL: &str = "icloud-profiles/primary";
 pub const ICLOUD_RESOURCE_PREFIX: &str = "icloud_";
 pub const ICLOUD_RESOURCE_ID: &str = "icloud_primary";
+
+/// 按站点标识返回对应的 iCloud+ 入口 URL（默认中国大陆 `icloud.com.cn/icloudplus/`）。
+pub fn icloud_home_url_for_site(site: &str) -> &'static str {
+    if site == "global" {
+        ICLOUD_HOME_URL_GLOBAL
+    } else {
+        ICLOUD_HOME_URL_CN
+    }
+}
+
+/// 从真实 iCloud 主机名识别站点区域（`cn` / `global`）；本机测试环回地址或未知域名返回 `None`。
+pub fn detect_icloud_site_from_host(host: &str) -> Option<&'static str> {
+    let lower = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if lower == "icloud.com.cn" || lower.ends_with(".icloud.com.cn") {
+        Some("cn")
+    } else if lower == "icloud.com" || lower.ends_with(".icloud.com") {
+        Some("global")
+    } else {
+        None
+    }
+}
 
 const WINDOWS_RESERVED_NAMES: &[&str] = &[
     "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
@@ -140,6 +163,8 @@ pub struct IcloudListSnapshot {
     pub account_key: String,
     pub emails: Vec<IcloudEmailDto>,
     pub sequence: u64,
+    /// 从真实 iCloud HME API 主机名识别出的站点区域（`cn` / `global`），测试环回地址为 `None`。
+    pub detected_site: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -162,6 +187,18 @@ impl Default for IcloudEndpointConfig {
 }
 
 impl IcloudEndpointConfig {
+    pub fn uses_default_icloud_home(&self) -> bool {
+        self.home_url == ICLOUD_HOME_URL_CN || self.home_url == ICLOUD_HOME_URL_GLOBAL
+    }
+
+    pub fn resolve_home_url(&self, site: &str) -> String {
+        if self.uses_default_icloud_home() {
+            icloud_home_url_for_site(site).to_string()
+        } else {
+            self.home_url.clone()
+        }
+    }
+
     pub fn match_hme_action(&self, raw_url: &str) -> Option<(Url, String)> {
         let parsed = Url::parse(raw_url).ok()?;
         let host = parsed.host_str()?;
@@ -267,6 +304,7 @@ struct ActiveCdpSession {
     handle: AutomationBrowserHandle,
     collector: NetworkCollector,
     cancel: CancellationToken,
+    home_url: tokio::sync::Mutex<String>,
     header_seq_abort: AbortHandle,
     exchange_abort: AbortHandle,
     close_watch_abort: AbortHandle,
@@ -344,6 +382,55 @@ impl CdpIcloudBrowser {
 
     pub fn profile_rel(&self) -> &str {
         &self.profile_rel
+    }
+
+    async fn sync_home_url_with_redirect(&self, session: &ActiveCdpSession) {
+        if !self.endpoints.uses_default_icloud_home() {
+            return;
+        }
+        let live_href = session
+            .handle
+            .client
+            .evaluate(
+                &session.handle.primary_session_id,
+                "window.location.href",
+                false,
+                Duration::from_secs(2),
+                &session.cancel,
+            )
+            .await
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_string))
+            .or_else(|| {
+                session
+                    .handle
+                    .barrier
+                    .registry()
+                    .list_all()
+                    .into_iter()
+                    .find(|t| t.session_id == session.handle.primary_session_id)
+                    .map(|t| t.url)
+            });
+        let live_site = live_href.and_then(|href| {
+            let parsed = Url::parse(&href).ok()?;
+            if parsed.scheme() != "https" {
+                return None;
+            }
+            parsed
+                .host_str()
+                .and_then(detect_icloud_site_from_host)
+                .map(str::to_string)
+        });
+        let resolved_site = live_site.or_else(|| {
+            self.state
+                .lock()
+                .ok()
+                .and_then(|st| st.latest.as_ref().and_then(|l| l.detected_site.clone()))
+        });
+        if let Some(site) = resolved_site {
+            let mut guard = session.home_url.lock().await;
+            *guard = icloud_home_url_for_site(&site).to_string();
+        }
     }
 
     async fn eval_hme(
@@ -1072,6 +1159,7 @@ impl CdpIcloudBrowser {
                         account_key,
                         emails,
                         sequence: seq,
+                        detected_site: detect_icloud_site_from_host(host).map(str::to_string),
                     };
                     // 调用 on_list 前再次确认未落后于并发新快照
                     let still_fresh = state.lock().ok().is_some_and(|st| {
@@ -1328,11 +1416,13 @@ impl IcloudBrowserDriver for CdpIcloudBrowser {
                 }
             });
 
+            let resolved_home_url = self.endpoints.resolve_home_url(&config.site);
             let mut slot = self.session.lock().await;
             *slot = Some(ActiveCdpSession {
                 handle,
                 collector,
                 cancel,
+                home_url: tokio::sync::Mutex::new(resolved_home_url),
                 header_seq_abort: header_seq_task.abort_handle(),
                 exchange_abort: exchange_task.abort_handle(),
                 close_watch_abort: close_watch_task.abort_handle(),
@@ -1352,12 +1442,15 @@ impl IcloudBrowserDriver for CdpIcloudBrowser {
             if let Ok(mut st) = self.state.lock() {
                 st.management_requested_at = None;
             }
+            // 若手动登录过程中被 Apple 重定向至 icloud.com 或 icloud.com.cn，沿用实际落点域名避免丢会话 Cookie
+            self.sync_home_url_with_redirect(session).await;
+            let target_url = session.home_url.lock().await.clone();
             if let Err(err) = session
                 .handle
                 .client
                 .navigate_and_wait(
                     &session.handle.primary_session_id,
-                    &self.endpoints.home_url,
+                    &target_url,
                     WaitUntil::DomContentLoaded,
                     Duration::from_secs(45),
                     &session.cancel,
@@ -1389,10 +1482,12 @@ impl IcloudBrowserDriver for CdpIcloudBrowser {
                     false
                 }
             };
-            if was_armed {
+            {
                 let guard = self.session.lock().await;
                 if let Some(session) = guard.as_ref() {
-                    self.arm_fetch_fallback(session, None).await;
+                    if was_armed {
+                        self.arm_fetch_fallback(session, None).await;
+                    }
                 }
             }
             let mut since = self.sequence.load(Ordering::SeqCst);
@@ -1433,12 +1528,14 @@ impl IcloudBrowserDriver for CdpIcloudBrowser {
                             st.sync_since = since;
                             st.management_requested_at = None;
                         }
+                        self.sync_home_url_with_redirect(session).await;
+                        let retry_url = session.home_url.lock().await.clone();
                         if let Err(err) = session
                             .handle
                             .client
                             .navigate_and_wait(
                                 &session.handle.primary_session_id,
-                                &self.endpoints.home_url,
+                                &retry_url,
                                 WaitUntil::DomContentLoaded,
                                 Duration::from_secs(30),
                                 &session.cancel,
@@ -2164,9 +2261,107 @@ mod tests {
     #[test]
     fn default_icloud_home_url_uses_cn_domain() {
         assert_eq!(ICLOUD_HOME_URL, "https://www.icloud.com.cn/icloudplus/");
+        assert_eq!(ICLOUD_HOME_URL_CN, "https://www.icloud.com.cn/icloudplus/");
+        assert_eq!(ICLOUD_HOME_URL_GLOBAL, "https://www.icloud.com/icloudplus/");
+        let def = IcloudEndpointConfig::default();
+        assert_eq!(def.home_url, "https://www.icloud.com.cn/icloudplus/");
+        assert_eq!(def.resolve_home_url("cn"), "https://www.icloud.com.cn/icloudplus/");
+        assert_eq!(def.resolve_home_url("global"), "https://www.icloud.com/icloudplus/");
+        assert_eq!(def.resolve_home_url("unknown"), "https://www.icloud.com.cn/icloudplus/");
+
+        // 测试环回覆盖不得被 site 切换破坏
+        let loopback = IcloudEndpointConfig {
+            home_url: "http://127.0.0.1:18080/icloudplus/".into(),
+            allow_loopback_hme: true,
+            profile_dir_override: None,
+        };
         assert_eq!(
-            IcloudEndpointConfig::default().home_url,
-            "https://www.icloud.com.cn/icloudplus/"
+            loopback.resolve_home_url("global"),
+            "http://127.0.0.1:18080/icloudplus/"
+        );
+
+        assert_eq!(detect_icloud_site_from_host("www.icloud.com.cn"), Some("cn"));
+        assert_eq!(detect_icloud_site_from_host("www.icloud.com.cn."), Some("cn"));
+        assert_eq!(
+            detect_icloud_site_from_host("p203-maildomainws.icloud.com.cn"),
+            Some("cn")
+        );
+        assert_eq!(detect_icloud_site_from_host("www.icloud.com"), Some("global"));
+        assert_eq!(detect_icloud_site_from_host("www.icloud.com."), Some("global"));
+        assert_eq!(
+            detect_icloud_site_from_host("p203-maildomainws.icloud.com"),
+            Some("global")
+        );
+        assert_eq!(detect_icloud_site_from_host("127.0.0.1"), None);
+        assert_eq!(detect_icloud_site_from_host("evil-icloud.com"), None);
+    }
+
+    #[test]
+    fn process_exchange_detects_global_and_cn_sites_from_hme_host() {
+        let endpoints = IcloudEndpointConfig::default();
+        let seq = AtomicU64::new(0);
+        let captured = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
+        let cap_cb = Arc::clone(&captured);
+        let on_list: Arc<dyn Fn(IcloudListSnapshot) -> Result<(), IcloudError> + Send + Sync> =
+            Arc::new(move |snap| {
+                cap_cb.lock().unwrap().push(snap.detected_site);
+                Ok(())
+            });
+        let st = empty_state(None);
+        let list_body = json!({
+            "success": true,
+            "result": {
+                "hmeEmails": [{
+                    "anonymousId": "id-1",
+                    "hme": "u@icloud.com",
+                    "label": "G",
+                    "note": "",
+                    "isActive": true,
+                    "createTimestamp": 1_760_000_000_000i64
+                }]
+            }
+        })
+        .to_string();
+
+        CdpIcloudBrowser::process_exchange(
+            &CapturedExchange {
+                session_id: "s-1".into(),
+                request_id: "r-global".into(),
+                url: "https://p203-maildomainws.icloud.com/v2/hme/list?dsid=1001".into(),
+                method: "GET".into(),
+                post_data: None,
+                status: Some(200),
+                headers: HashMap::new(),
+                body: Some(list_body.clone()),
+                loading_failed: None,
+            },
+            &endpoints,
+            &seq,
+            &st,
+            &on_list,
+            false,
+        );
+        CdpIcloudBrowser::process_exchange(
+            &CapturedExchange {
+                session_id: "s-1".into(),
+                request_id: "r-cn".into(),
+                url: "https://p203-maildomainws.icloud.com.cn/v2/hme/list?dsid=1002".into(),
+                method: "GET".into(),
+                post_data: None,
+                status: Some(200),
+                headers: HashMap::new(),
+                body: Some(list_body),
+                loading_failed: None,
+            },
+            &endpoints,
+            &seq,
+            &st,
+            &on_list,
+            false,
+        );
+        assert_eq!(
+            *captured.lock().unwrap(),
+            vec![Some("global".to_string()), Some("cn".to_string())]
         );
     }
 

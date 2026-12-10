@@ -133,7 +133,7 @@
   }
 
   if (action === "findManagementEntry") {
-    const titleRe = /^(隐藏邮件地址|Hide My Email)$/i;
+    const titleRe = /^(隐藏邮件地址|隱藏我的電子郵件|Hide My Email)$/i;
     const docs = collectSameOriginDocs(document, [], []);
     const visibleButtons = [];
     for (const entry of docs) {
@@ -157,7 +157,7 @@
   if (action === "isSignInVisible") {
     const docs = collectSameOriginDocs(document, [], []);
     for (const entry of docs) {
-      const btns = findButtonsByName(entry.doc, /^(登录|Sign In)$/);
+      const btns = findButtonsByName(entry.doc, /^(登录|登入|Sign In)$/i);
       if (btns.some(isVisible)) return { visible: true };
     }
     return { visible: false };
@@ -185,7 +185,7 @@
     if (!scope) return { count: 0, visible: false, enabled: false };
     const btns = findButtonsByName(
       scope.doc,
-      /^(添加|设置新的电子邮件地址|Add|Set Up New Email Address)$/i
+      /^(添加|加入|新增|设置新的电子邮件地址|設定新的電子郵件地址|Add|Set Up New Email Address)$/i
     );
     const vis = btns.filter(isVisible);
     if (btns.length === 1 && vis.length === 1) {
@@ -198,7 +198,10 @@
   if (action === "findCreateButton") {
     const scope = resolveScope(opts);
     if (!scope) return { count: 0, visible: false, enabled: false };
-    const btns = findButtonsByName(scope.doc, /^(创建电子邮件地址|Create email address)$/i);
+    const btns = findButtonsByName(
+      scope.doc,
+      /^(创建电子邮件地址|建立電子郵件地址|Create email address)$/i
+    );
     const vis = btns.filter(isVisible);
     if (vis.length >= 1) {
       const btn = vis[0];
@@ -226,7 +229,8 @@
         ? { labelFound: false, labelValue: "", noteFound: false, noteValue: "" }
         : { labelFound: false, label: null, noteFound: false, note: null };
     }
-    const labelRe = /为电子邮件地址设置标签|Label your email address/i;
+    const labelRe =
+      /为电子邮件地址设置标签|為電子郵件地址加上標籤|為電子郵件地址設定標籤|Label your email address/i;
     const textboxes = Array.from(
       scope.doc.querySelectorAll('input:not([type="hidden"]):not([type="checkbox"]):not([type="radio"]):not([type="button"]):not([type="submit"]), [role="textbox"]')
     );
@@ -313,8 +317,8 @@
     const act = String(opts.detailAction || "");
     const re =
       act === "deactivate"
-        ? /^(停用电子邮件地址|Deactivate email address)$/i
-        : /^(删除地址|删除电子邮件地址|Delete address)$/i;
+        ? /^(停用电子邮件地址|停用電子郵件地址|Deactivate email address)$/i
+        : /^(删除地址|删除电子邮件地址|刪除地址|刪除電子郵件地址|Delete address|Delete email address)$/i;
     const btns = findButtonsByName(scope.doc, re).filter(isVisible);
     if (btns.length >= 1) {
       const pos = centerInTopViewport(btns[0], scope.frames, true);
@@ -329,8 +333,8 @@
     const act = String(opts.detailAction || "");
     const promptRe =
       act === "deactivate"
-        ? /^(?:是否要停用此电子邮件地址[？?]|停用电子邮件地址[？?]|Deactivate email address\?)$/i
-        : /^(?:是否要删除此电子邮件地址[？?]|删除电子邮件地址[？?]|Delete email address\?)$/i;
+        ? /^(?:是否要停用此电子邮件地址[？?]|停用电子邮件地址[？?]|是否要停用此電子郵件地址[？?]|停用電子郵件地址[？?]|Deactivate email address\?)$/i
+        : /^(?:是否要删除此电子邮件地址[？?]|删除电子邮件地址[？?]|是否要刪除此電子郵件地址[？?]|刪除電子郵件地址[？?]|Delete email address\?)$/i;
     const btnRe = act === "deactivate" ? /^(停用|Deactivate)$/i : /^(删除|刪除|Delete)$/i;
 
     const dialogs = Array.from(scope.doc.querySelectorAll('[role="dialog"]')).filter((d) =>

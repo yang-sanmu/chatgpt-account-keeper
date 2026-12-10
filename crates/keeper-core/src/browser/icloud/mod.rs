@@ -5,10 +5,11 @@ pub mod manager;
 pub mod model;
 
 pub use browser::{
-    resolve_icloud_profile_dir, validate_icloud_profile_rel, validate_icloud_resource_id,
-    CdpIcloudBrowser, IcloudBrowserDriver, IcloudBrowserHooks, IcloudEndpointConfig,
-    IcloudListSnapshot, ICLOUD_HOME_URL, ICLOUD_PROFILE_REL, ICLOUD_PROFILE_ROOT,
-    ICLOUD_RESOURCE_ID, ICLOUD_RESOURCE_PREFIX,
+    detect_icloud_site_from_host, icloud_home_url_for_site, resolve_icloud_profile_dir,
+    validate_icloud_profile_rel, validate_icloud_resource_id, CdpIcloudBrowser,
+    IcloudBrowserDriver, IcloudBrowserHooks, IcloudEndpointConfig, IcloudListSnapshot,
+    ICLOUD_HOME_URL, ICLOUD_HOME_URL_CN, ICLOUD_HOME_URL_GLOBAL, ICLOUD_PROFILE_REL,
+    ICLOUD_PROFILE_ROOT, ICLOUD_RESOURCE_ID, ICLOUD_RESOURCE_PREFIX,
 };
 pub use manager::{
     AccountBrowserFactoryFn, BrowserFactoryFn, ClockFn, DeleteProgressFn, IcloudAccountWorker,
@@ -18,6 +19,6 @@ pub use manager::{
 pub use model::{
     classify_icloud_failure, compute_account_key, merge_icloud_emails, next_allowed_create,
     parse_icloud_list, retry_after_time, validate_delete_emails, validate_icloud_config,
-    validate_icloud_display_name, IcloudError, IcloudStoredConfig, IcloudStoredData,
-    PendingCreateIntent, PendingDeleteIntent, HOUR_MS,
+    validate_icloud_display_name, validate_icloud_site, IcloudError, IcloudStoredConfig,
+    IcloudStoredData, PendingCreateIntent, PendingDeleteIntent, HOUR_MS,
 };

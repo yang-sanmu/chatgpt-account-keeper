@@ -79,6 +79,7 @@ import type {
   IcloudDeletePlan,
   IcloudLocalParams,
   IcloudOverviewState,
+  IcloudSite,
   IpcParams,
   Operation,
   OperationMethod,
@@ -313,7 +314,7 @@ interface KeeperActions {
     params: IpcParams<M>
   ) => Promise<Operation>;
   refreshIcloud: () => Promise<IcloudOverviewState>;
-  addIcloudAccount: (displayName: string) => Promise<IcloudAccountState>;
+  addIcloudAccount: (displayName: string, site?: IcloudSite) => Promise<IcloudAccountState>;
   renameIcloudAccount: (accountId: string, displayName: string) => Promise<IcloudOverviewState>;
   removeIcloudAccount: (accountId: string, purgeProfile?: boolean) => Promise<IcloudOverviewState>;
   saveIcloudConfig: (accountId: string, config: IcloudConfig) => Promise<IcloudOverviewState>;
@@ -1592,8 +1593,15 @@ export const useKeeperStore = create<KeeperStore>()((set, get) => {
       return value;
     },
 
-    addIcloudAccount: async (displayName) => {
-      const created = await agentCall("icloud.addAccount", { displayName }, await newCommandId());
+    addIcloudAccount: async (displayName, site) => {
+      const created = await agentCall(
+        "icloud.addAccount",
+        {
+          displayName,
+          ...(site !== undefined ? { site } : {}),
+        },
+        await newCommandId()
+      );
       set((state) => {
         const existing = state.icloud?.accounts ?? [];
         if (existing.some((acc) => acc.accountId === created.accountId)) {

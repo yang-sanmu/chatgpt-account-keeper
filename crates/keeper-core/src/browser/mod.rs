@@ -45,11 +45,13 @@ pub use health::{
     HealthProbeOptions, SESSION_OK, SESSION_OUT, SESSION_REAUTH, SESSION_UNKNOWN,
 };
 pub use icloud::{
-    resolve_icloud_profile_dir, validate_icloud_profile_rel, validate_icloud_resource_id,
-    AccountBrowserFactoryFn, BrowserFactoryFn, CdpIcloudBrowser, ClockFn, DeleteProgressFn,
-    IcloudAccountWorker, IcloudAccountWorkerOptions, IcloudDeleteProgress, IcloudEndpointConfig,
-    IcloudMultiManager, IcloudMultiManagerOptions, DEFAULT_BACKGROUND_CONCURRENCY, ICLOUD_HOME_URL,
-    ICLOUD_PROFILE_REL, ICLOUD_PROFILE_ROOT, ICLOUD_RESOURCE_ID, ICLOUD_RESOURCE_PREFIX,
+    detect_icloud_site_from_host, icloud_home_url_for_site, resolve_icloud_profile_dir,
+    validate_icloud_profile_rel, validate_icloud_resource_id, AccountBrowserFactoryFn,
+    BrowserFactoryFn, CdpIcloudBrowser, ClockFn, DeleteProgressFn, IcloudAccountWorker,
+    IcloudAccountWorkerOptions, IcloudDeleteProgress, IcloudEndpointConfig, IcloudMultiManager,
+    IcloudMultiManagerOptions, DEFAULT_BACKGROUND_CONCURRENCY, ICLOUD_HOME_URL, ICLOUD_HOME_URL_CN,
+    ICLOUD_HOME_URL_GLOBAL, ICLOUD_PROFILE_REL, ICLOUD_PROFILE_ROOT, ICLOUD_RESOURCE_ID,
+    ICLOUD_RESOURCE_PREFIX,
 };
 pub use inspection::{
     inspect_accounts_batch, read_account_status_dto, refresh_account_status,

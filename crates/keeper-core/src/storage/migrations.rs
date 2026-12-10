@@ -13,6 +13,11 @@ pub const SCHEMA_VERSION: u32 = 20;
 pub const V14_WITH_LINK_REVISION_CHECKSUM: &str =
     "4656227ad00ca9ab85dede6012b8eb2f7cc0840bb5bd59f44d353f2cfd05918c";
 
+/// 开发期初版 v20 尚未为 `icloud_accounts.profile_rel` 追加 `COLLATE NOCASE`。
+/// 仅兼容这一条已知校验和，并自动补齐大小写不敏感唯一索引。
+pub const V20_WITHOUT_PROFILE_REL_NOCASE_CHECKSUM: &str =
+    "2d9d5bbda5807a092853ac07807c3fc7f7c96e4535d2f03a2825e79b5cb9a93e";
+
 pub const MIGRATION_LEDGER_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS schema_migrations (
   version INTEGER PRIMARY KEY,
@@ -169,6 +174,16 @@ pub fn apply_migrations(
     let link_revision_in_v14 =
         v14_recorded_checksum.as_deref() == Some(V14_WITH_LINK_REVISION_CHECKSUM);
 
+    let v20_recorded_checksum: Option<String> = conn
+        .query_row(
+            "SELECT checksum FROM schema_migrations WHERE version = 20",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let v20_without_nocase =
+        v20_recorded_checksum.as_deref() == Some(V20_WITHOUT_PROFILE_REL_NOCASE_CHECKSUM);
+
     for migration in MIGRATIONS {
         let expected_checksum = sha256_hex(migration.sql);
         let recorded_checksum: Option<String> = conn
@@ -180,7 +195,9 @@ pub fn apply_migrations(
             .optional()?;
 
         if let Some(ref actual) = recorded_checksum {
-            if actual != &expected_checksum && !(migration.version == 14 && link_revision_in_v14) {
+            let accepted_compat = (migration.version == 14 && link_revision_in_v14)
+                || (migration.version == 20 && v20_without_nocase);
+            if actual != &expected_checksum && !accepted_compat {
                 return Err(CoreError::new(
                     codes::MIGRATION_CHECKSUM_MISMATCH,
                     format!("数据库迁移 {} 的校验和与程序不一致", migration.version),
@@ -199,6 +216,12 @@ pub fn apply_migrations(
                     ),
                     false,
                 ));
+            }
+            if migration.version == 20 && v20_without_nocase {
+                conn.execute_batch(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS idx_icloud_accounts_profile_rel_nocase
+                     ON icloud_accounts(profile_rel COLLATE NOCASE);",
+                )?;
             }
             continue;
         }
@@ -450,5 +473,67 @@ mod tests {
         assert_eq!(display_name, "默认 iCloud");
         assert_eq!(profile_rel, "icloud-profiles/primary");
         assert!(data_json.contains("k1"));
+    }
+
+    #[test]
+    fn special_dev_v20_without_nocase_is_accepted_and_adds_nocase_index() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+        conn.execute_batch(MIGRATION_LEDGER_SQL).unwrap();
+
+        for migration in MIGRATIONS {
+            let sql = if migration.version == 20 {
+                migration.sql.replace(" COLLATE NOCASE", "")
+            } else {
+                migration.sql.to_string()
+            };
+            conn.execute_batch(&sql).unwrap();
+            let checksum = sha256_hex(&sql);
+            if migration.version == 20 {
+                assert_eq!(checksum, V20_WITHOUT_PROFILE_REL_NOCASE_CHECKSUM);
+            }
+            conn.execute(
+                "INSERT INTO schema_migrations VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    migration.version,
+                    migration.name,
+                    checksum,
+                    "2026-12-09T03:28:03Z",
+                    "0.3.0"
+                ],
+            )
+            .unwrap();
+        }
+        conn.pragma_update(None, "user_version", 20u32).unwrap();
+        conn.execute(
+            "INSERT INTO icloud_accounts(id, display_name, sort_order, profile_rel, data_json, created_at, updated_at)
+             VALUES ('icloud_primary', '默认 iCloud', 0, 'icloud-profiles/primary', '{}', 1, 1)",
+            [],
+        )
+        .unwrap();
+
+        // 兼容通过且二次幂等调用同样通过
+        apply_migrations(&mut conn, "2026-12-09T08:00:00Z", Some("0.3.0")).unwrap();
+        apply_migrations(&mut conn, "2026-12-09T08:00:00Z", Some("0.3.0")).unwrap();
+        assert_eq!(get_schema_version(&conn).unwrap(), SCHEMA_VERSION);
+
+        // 自动补齐的大小写不敏感唯一索引必须生效
+        let dup_err = conn
+            .execute(
+                "INSERT INTO icloud_accounts(id, display_name, sort_order, profile_rel, data_json, created_at, updated_at)
+                 VALUES ('icloud_dup', '冲突', 1, 'icloud-profiles/PRIMARY', '{}', 2, 2)",
+                [],
+            )
+            .unwrap_err();
+        assert!(dup_err.to_string().contains("UNIQUE"));
+
+        // 篡改为其他未知校验和仍必须拒绝
+        conn.execute(
+            "UPDATE schema_migrations SET checksum = 'tampered' WHERE version = 20",
+            [],
+        )
+        .unwrap();
+        let err = apply_migrations(&mut conn, "2026-12-09T08:00:00Z", None).unwrap_err();
+        assert_eq!(err.code, codes::MIGRATION_CHECKSUM_MISMATCH);
     }
 }

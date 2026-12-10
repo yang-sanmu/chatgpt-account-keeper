@@ -660,6 +660,8 @@ export type ProxyNodeTestedPayload =
       testedAt: string;
     };
 
+export type IcloudSite = "cn" | "global";
+
 export interface IcloudConfig {
   enabled: boolean;
   mode?: "single" | "batch" | "until_limit";
@@ -668,6 +670,7 @@ export interface IcloudConfig {
   label: string;
   note: string;
   networkMode: "direct" | "inherit" | "system";
+  site?: IcloudSite;
 }
 
 export interface IcloudEmail {
@@ -726,6 +729,7 @@ export interface IcloudOverviewState {
 
 export interface IcloudAccountCreateParams {
   displayName: string;
+  site?: IcloudSite;
 }
 
 export interface IcloudAccountRenameParams {

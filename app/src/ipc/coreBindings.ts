@@ -606,6 +606,7 @@ export type HistoryRoundDto = {
 
 export type IcloudAccountCreateInput = {
 	displayName: string,
+	site?: string | null,
 };
 
 export type IcloudAccountRemoveInput = {
@@ -649,6 +650,7 @@ export type IcloudConfigDto = {
 	label: string,
 	note: string,
 	networkMode: string,
+	site?: string | null,
 };
 
 export type IcloudDeleteInput = {

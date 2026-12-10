@@ -2496,7 +2496,7 @@ pub fn core_icloud_add_account(
     core.ensure_not_draining().map_err(ApiError::from)?;
     state.ensure_event_forwarder(&app, &core);
     core.icloud()
-        .add_account(&input.display_name)
+        .add_account_with_site(&input.display_name, input.site.as_deref())
         .map_err(ApiError::from)
 }
 

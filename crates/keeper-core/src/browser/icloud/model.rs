@@ -87,6 +87,19 @@ impl From<IcloudError> for CoreError {
     }
 }
 
+fn default_icloud_site() -> String {
+    "cn".into()
+}
+
+pub fn validate_icloud_site(raw: &str) -> Result<String, IcloudError> {
+    let trimmed = raw.trim();
+    if matches!(trimmed, "cn" | "global") {
+        Ok(trimmed.to_string())
+    } else {
+        Err(IcloudError::new("validation", "site 必须是 cn 或 global"))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct IcloudStoredConfig {
@@ -97,6 +110,8 @@ pub struct IcloudStoredConfig {
     pub label: String,
     pub note: String,
     pub network_mode: String,
+    #[serde(default = "default_icloud_site")]
+    pub site: String,
 }
 
 impl Default for IcloudStoredConfig {
@@ -109,6 +124,7 @@ impl Default for IcloudStoredConfig {
             label: "G".into(),
             note: String::new(),
             network_mode: "direct".into(),
+            site: default_icloud_site(),
         }
     }
 }
@@ -123,6 +139,7 @@ impl IcloudStoredConfig {
             label: self.label.clone(),
             note: self.note.clone(),
             network_mode: self.network_mode.clone(),
+            site: Some(self.site.clone()),
         }
     }
 }
@@ -219,6 +236,9 @@ impl IcloudStoredData {
         }
         if !obj.contains_key("batchSize") {
             obj.insert("batchSize".into(), Value::from(5u32));
+        }
+        if !obj.contains_key("site") {
+            obj.insert("site".into(), Value::String(default_icloud_site()));
         }
         let val = Value::Object(obj);
         validate_icloud_config(&val, None).unwrap_or_default()
@@ -349,6 +369,15 @@ pub fn validate_icloud_config(
         .ok_or_else(|| {
             IcloudError::new("validation", "networkMode 必须是 direct、inherit 或 system")
         })?;
+    let site = match obj.get("site") {
+        None | Some(Value::Null) => previous
+            .map(|p| p.site.clone())
+            .unwrap_or_else(default_icloud_site),
+        Some(v) => v
+            .as_str()
+            .ok_or_else(|| IcloudError::new("validation", "site 必须是 cn 或 global"))
+            .and_then(validate_icloud_site)?,
+    };
 
     Ok(IcloudStoredConfig {
         enabled,
@@ -358,6 +387,7 @@ pub fn validate_icloud_config(
         label,
         note,
         network_mode,
+        site,
     })
 }
 
@@ -986,6 +1016,71 @@ mod tests {
             )
             .unwrap_err();
             assert_eq!(err.message, "intervalMinutes 必须是 1 到 1440 的整数");
+        }
+    }
+
+    #[test]
+    fn icloud_site_defaults_to_cn_preserves_previous_and_validates_values() {
+        // 旧版 data_json 中不包含 site 字段时，默认回退为 cn
+        let legacy: IcloudStoredData = serde_json::from_value(json!({
+            "config": {
+                "enabled": false,
+                "mode": "single",
+                "batchSize": 5,
+                "intervalMinutes": 15,
+                "label": "GptAccount",
+                "note": "",
+                "networkMode": "direct"
+            }
+        }))
+        .unwrap();
+        assert_eq!(legacy.parsed_config().site, "cn");
+        assert_eq!(legacy.parsed_config().to_dto().site.as_deref(), Some("cn"));
+
+        let global_cfg = validate_icloud_config(
+            &json!({
+                "enabled": false,
+                "intervalMinutes": 15,
+                "label": "US",
+                "note": "",
+                "networkMode": "direct",
+                "site": "global"
+            }),
+            None,
+        )
+        .unwrap();
+        assert_eq!(global_cfg.site, "global");
+
+        // 省略 site 或传 null 时保留前值
+        for patch_site in [None, Some(Value::Null)] {
+            let mut body = json!({
+                "enabled": true,
+                "intervalMinutes": 30,
+                "label": "US",
+                "note": "",
+                "networkMode": "direct"
+            });
+            if let Some(v) = patch_site {
+                body.as_object_mut().unwrap().insert("site".into(), v);
+            }
+            let kept = validate_icloud_config(&body, Some(&global_cfg)).unwrap();
+            assert_eq!(kept.site, "global");
+        }
+
+        for bad_site in [json!(""), json!("jp"), json!("CN"), json!(123)] {
+            let err = validate_icloud_config(
+                &json!({
+                    "enabled": false,
+                    "intervalMinutes": 15,
+                    "label": "G",
+                    "note": "",
+                    "networkMode": "direct",
+                    "site": bad_site
+                }),
+                None,
+            )
+            .unwrap_err();
+            assert_eq!(err.kind, "validation");
         }
     }
 }

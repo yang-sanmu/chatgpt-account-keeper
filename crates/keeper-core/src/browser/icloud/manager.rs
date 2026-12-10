@@ -26,8 +26,9 @@ use crate::browser::icloud::browser::{
 };
 use crate::browser::icloud::model::{
     iso_to_ms, merge_icloud_emails_with_created, ms_to_iso, next_allowed_create, now_ms,
-    validate_delete_emails, validate_icloud_config, validate_icloud_display_name, IcloudError,
-    IcloudStoredConfig, IcloudStoredData, PendingCreateIntent, PendingDeleteIntent, HOUR_MS,
+    validate_delete_emails, validate_icloud_config, validate_icloud_display_name,
+    validate_icloud_site, IcloudError, IcloudStoredConfig, IcloudStoredData, PendingCreateIntent,
+    PendingDeleteIntent, HOUR_MS,
 };
 use crate::browser::launcher::BrowserLauncher;
 use crate::browser::runs::BrowserRunRegistry;
@@ -584,6 +585,11 @@ impl IcloudAccountWorker {
                     "请先关闭 iCloud 浏览器，再修改网络模式",
                 ));
             }
+            if next_cfg.site != prev_cfg.site && self.is_browser_open() {
+                return Err(CoreError::validation(
+                    "请先关闭 iCloud 浏览器，再修改访问站点",
+                ));
+            }
             let was_enabled = prev_cfg.enabled;
             clear_expired_cooldown(&mut guard.data, now);
             guard.data.set_config(&next_cfg);
@@ -960,7 +966,13 @@ impl IcloudAccountWorker {
                 "idle".into()
             };
         }
-        let cfg = d.parsed_config();
+        let mut cfg = d.parsed_config();
+        if let Some(ref detected_site) = list.detected_site {
+            if matches!(detected_site.as_str(), "cn" | "global") && cfg.site != *detected_site {
+                cfg.site = detected_site.clone();
+                d.set_config(&cfg);
+            }
+        }
         if can_auto_schedule(d, &cfg) && (was_blocked || (!is_busy && d.next_run_at.is_none())) {
             d.next_run_at = Some(compute_next_schedule_at(d, &cfg, now));
         } else if !is_busy
@@ -3242,12 +3254,25 @@ impl IcloudMultiManager {
     // -------------------------------------------------------------------------
 
     pub fn add_account(&self, display_name: &str) -> Result<IcloudAccountStateDto, CoreError> {
+        self.add_account_with_site(display_name, None)
+    }
+
+    pub fn add_account_with_site(
+        &self,
+        display_name: &str,
+        site: Option<&str>,
+    ) -> Result<IcloudAccountStateDto, CoreError> {
         self.ensure_not_draining()?;
         let display_name = validate_icloud_display_name(display_name)?;
+        let resolved_site = match site {
+            Some(raw) => validate_icloud_site(raw)?,
+            None => "cn".to_string(),
+        };
         let now = self.now();
 
         let mut data = IcloudStoredData::default();
-        let cfg = data.parsed_config();
+        let mut cfg = data.parsed_config();
+        cfg.site = resolved_site;
         data.set_config(&cfg);
         let data_json = serde_json::to_string(&data)
             .map_err(|e| CoreError::internal(format!("序列化新 iCloud 账号状态失败：{e}")))?;
@@ -4283,6 +4308,7 @@ mod tests {
 
     struct MockRemote {
         account_key: String,
+        detected_site: Option<String>,
         emails: Vec<IcloudEmailDto>,
         creates: usize,
         syncs: usize,
@@ -4302,6 +4328,7 @@ mod tests {
         fn new(account_key: impl Into<String>, emails: Vec<IcloudEmailDto>) -> Self {
             Self {
                 account_key: account_key.into(),
+                detected_site: None,
                 emails,
                 creates: 0,
                 syncs: 0,
@@ -4364,6 +4391,7 @@ mod tests {
                         account_key: r.account_key.clone(),
                         emails,
                         sequence: self.seq.fetch_add(1, Ordering::SeqCst) + 1,
+                        detected_site: r.detected_site.clone(),
                     }
                 };
                 (self.hooks.on_list)(snap.clone())?;
@@ -5136,6 +5164,7 @@ mod tests {
                             account_key: r.account_key.clone(),
                             emails: r.emails.clone(),
                             sequence: self.seq.fetch_add(1, Ordering::SeqCst) + 1,
+                            detected_site: None,
                         }
                     };
                     (self.hooks.on_list)(snap.clone())?;
@@ -6375,8 +6404,8 @@ mod tests {
         for handle in add_handles {
             added.push(handle.await.unwrap());
         }
-        let mut orders: Vec<i32> = added.iter().map(|a| a.sort_order).collect();
-        orders.sort_unstable();
+        added.sort_by_key(|a| a.sort_order);
+        let orders: Vec<i32> = added.iter().map(|a| a.sort_order).collect();
         assert_eq!(orders, vec![0, 1, 2, 3]);
 
         let acc_a = added[0].clone();
@@ -6818,6 +6847,113 @@ mod tests {
             drain_del_err.code,
             codes::CANCELLED,
             "排空/停机信号优先于 cancel_flag，应返回 CANCELLED 错误"
+        );
+
+        h.multi.shutdown().await;
+        let _ = std::fs::remove_dir_all(&h.dir);
+    }
+
+    #[tokio::test]
+    async fn icloud_site_config_creation_guard_and_auto_detection() {
+        let now_val = 1_798_300_000_000i64;
+        let now = Arc::new(AtomicI64::new(now_val));
+        let repo = Arc::new(Mutex::new(
+            KeeperRepository::open_in_memory(Some("site-compat")).unwrap(),
+        ));
+        let h = make_multi_harness(Arc::clone(&repo), Arc::clone(&now), Some(2));
+
+        // 1. 默认添加账号站点为 cn；显式指定 global 时保存为 global；非法站点直接拒绝
+        let acc_cn = h.multi.add_account("国区默认号").unwrap();
+        assert_eq!(acc_cn.config.site.as_deref(), Some("cn"));
+
+        let acc_global = h
+            .multi
+            .add_account_with_site("美区国际号", Some("global"))
+            .unwrap();
+        assert_eq!(acc_global.config.site.as_deref(), Some("global"));
+
+        let bad_err = h
+            .multi
+            .add_account_with_site("非法站点号", Some("jp"))
+            .unwrap_err();
+        assert_eq!(bad_err.code, codes::VALIDATION_FAILED);
+
+        {
+            let mut remote = MockRemote::new("global-account-key", vec![]);
+            remote.detected_site = Some("global".into());
+            h.remotes
+                .lock()
+                .unwrap()
+                .insert(acc_cn.account_id.clone(), Arc::new(Mutex::new(remote)));
+        }
+
+        let base_cfg = |label: &str, site: Option<&str>| {
+            let mut v = json!({
+                "enabled": false,
+                "intervalMinutes": 30,
+                "label": label,
+                "note": "",
+                "networkMode": "direct",
+            });
+            if let Some(s) = site {
+                v.as_object_mut()
+                    .unwrap()
+                    .insert("site".into(), json!(s));
+            }
+            v
+        };
+
+        // 2. 浏览器打开状态下禁止修改访问站点，关闭后允许切换并持久化
+        h.multi.open(&acc_cn.account_id, None).await.unwrap();
+        let open_err = h
+            .multi
+            .save_config(&acc_cn.account_id, &base_cfg("GptAccount", Some("global")))
+            .unwrap_err();
+        assert_eq!(open_err.code, codes::VALIDATION_FAILED);
+        assert!(open_err.message.contains("访问站点"));
+
+        h.multi.close(&acc_cn.account_id).await.unwrap();
+        h.multi
+            .save_config(&acc_cn.account_id, &base_cfg("GptAccount", Some("global")))
+            .unwrap();
+        let switched = h.multi.account_state(&acc_cn.account_id).unwrap();
+        assert_eq!(switched.config.site.as_deref(), Some("global"));
+        // 仅改其他配置字段且省略 site 时保留当前站点值
+        h.multi
+            .save_config(&acc_cn.account_id, &base_cfg("国际测试", None))
+            .unwrap();
+        let preserved = h.multi.account_state(&acc_cn.account_id).unwrap();
+        assert_eq!(preserved.config.site.as_deref(), Some("global"));
+        assert_eq!(preserved.config.label, "国际测试");
+
+        // 切回 cn 供后续自动探测测试
+        h.multi
+            .save_config(&acc_cn.account_id, &base_cfg("国际测试", Some("cn")))
+            .unwrap();
+
+        // 3. 同步结果带有 detected_site="global" 时自动纠偏并落盘
+        h.multi.sync(&acc_cn.account_id, None).await.unwrap();
+        let synced = h.multi.account_state(&acc_cn.account_id).unwrap();
+        assert_eq!(synced.config.site.as_deref(), Some("global"));
+
+        // 4. 登录错账号（account_key 不匹配）时必须在改写 site 之前拒绝
+        {
+            let remotes = h.remotes.lock().unwrap();
+            let mut remote = remotes.get(&acc_cn.account_id).unwrap().lock().unwrap();
+            remote.account_key = "different-account-key".into();
+            remote.detected_site = Some("cn".into());
+        }
+        let mismatch_err = h
+            .multi
+            .sync(&acc_cn.account_id, None)
+            .await
+            .unwrap_err();
+        assert!(mismatch_err.message.contains("不同的 Apple 账号"));
+        let after_mismatch = h.multi.account_state(&acc_cn.account_id).unwrap();
+        assert_eq!(
+            after_mismatch.config.site.as_deref(),
+            Some("global"),
+            "账号指纹不匹配时不得覆盖已保存的访问站点"
         );
 
         h.multi.shutdown().await;

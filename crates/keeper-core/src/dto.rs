@@ -1303,6 +1303,9 @@ pub struct IcloudConfigDto {
     pub label: String,
     pub note: String,
     pub network_mode: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "specta", specta(optional))]
+    pub site: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1381,6 +1384,9 @@ pub struct IcloudOverviewDto {
 #[cfg_attr(feature = "specta", derive(specta::Type))]
 pub struct IcloudAccountCreateInput {
     pub display_name: String,
+    #[serde(default)]
+    #[cfg_attr(feature = "specta", specta(optional))]
+    pub site: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

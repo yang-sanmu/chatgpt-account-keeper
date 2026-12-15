@@ -458,11 +458,14 @@ impl CdpIcloudBrowser {
     }
 
     fn check_aborted_or_failed(&self, session: &ActiveCdpSession) -> Result<(), IcloudError> {
-        if self.closing.load(Ordering::SeqCst)
-            || session.cancel.is_cancelled()
-            || !session.handle.client.is_connected()
-        {
+        if self.closing.load(Ordering::SeqCst) || session.cancel.is_cancelled() {
             return Err(IcloudError::new("cancelled", "iCloud 操作已停止"));
+        }
+        if !session.handle.client.is_connected() {
+            return Err(IcloudError::new(
+                "uncertain",
+                "iCloud 浏览器连接意外断开，将重新同步核对",
+            ));
         }
         if let Ok(st) = self.state.lock() {
             if let Some(ref err) = st.failure {
@@ -2034,6 +2037,11 @@ impl IcloudBrowserDriver for CdpIcloudBrowser {
                     .await
                 {
                     if res.get("visible").and_then(Value::as_bool) == Some(false) {
+                        if let Ok(mut st) = self.state.lock() {
+                            if let Some(ref mut latest) = st.latest {
+                                latest.emails.retain(|item| item.id != row.id);
+                            }
+                        }
                         return Ok(());
                     }
                 }

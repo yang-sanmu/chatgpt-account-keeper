@@ -241,6 +241,7 @@ impl KeeperCore {
             clock: None,
             browser_factory: None,
             max_background_concurrency: None,
+            max_delete_concurrency: None,
         });
         let temporary_windows = Arc::new(TemporaryWindowManager::new(
             Arc::clone(&repo),

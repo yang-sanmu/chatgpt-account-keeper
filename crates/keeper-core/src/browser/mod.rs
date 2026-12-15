@@ -49,9 +49,9 @@ pub use icloud::{
     validate_icloud_profile_rel, validate_icloud_resource_id, AccountBrowserFactoryFn,
     BrowserFactoryFn, CdpIcloudBrowser, ClockFn, DeleteProgressFn, IcloudAccountWorker,
     IcloudAccountWorkerOptions, IcloudDeleteProgress, IcloudEndpointConfig, IcloudMultiManager,
-    IcloudMultiManagerOptions, DEFAULT_BACKGROUND_CONCURRENCY, ICLOUD_HOME_URL, ICLOUD_HOME_URL_CN,
-    ICLOUD_HOME_URL_GLOBAL, ICLOUD_PROFILE_REL, ICLOUD_PROFILE_ROOT, ICLOUD_RESOURCE_ID,
-    ICLOUD_RESOURCE_PREFIX,
+    IcloudMultiManagerOptions, DEFAULT_BACKGROUND_CONCURRENCY, DEFAULT_DELETE_CONCURRENCY,
+    ICLOUD_HOME_URL, ICLOUD_HOME_URL_CN, ICLOUD_HOME_URL_GLOBAL, ICLOUD_PROFILE_REL,
+    ICLOUD_PROFILE_ROOT, ICLOUD_RESOURCE_ID, ICLOUD_RESOURCE_PREFIX, MAX_DELETE_BATCH,
 };
 pub use inspection::{
     inspect_accounts_batch, read_account_status_dto, refresh_account_status,

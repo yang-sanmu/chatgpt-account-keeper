@@ -16,7 +16,7 @@ use crate::dto::SlotUsageDto;
 use crate::error::{codes, CoreError};
 
 pub const DEFAULT_WORK_SLOTS: usize = 4;
-pub const DEFAULT_CHROME_SLOTS: usize = 4;
+pub const DEFAULT_CHROME_SLOTS: usize = 6;
 pub const DEFAULT_LAUNCH_INTERVAL_MS: u64 = 1_000;
 
 struct SlotWaiter {

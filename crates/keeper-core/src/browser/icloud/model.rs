@@ -19,7 +19,7 @@ pub const RECENT_SUBMITTED_TTL_MS: i64 = 24 * HOUR_MS;
 const MAX_RECENT_SUBMITTED: usize = 50;
 const MIN_RETRY_AFTER_MS: i64 = 60_000;
 const ROLLING_CAP_PER_HOUR: usize = 5;
-const MAX_DELETE_BATCH: usize = 1_000;
+pub const MAX_DELETE_BATCH: usize = 5_000;
 
 static EMAIL_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[^\s@]+@[^\s@]+\.[^\s@]+$").unwrap());
@@ -403,7 +403,7 @@ pub fn validate_icloud_display_name(raw: &str) -> Result<String, CoreError> {
     Ok(trimmed.to_string())
 }
 
-/// 整批校验待删除邮箱列表（1..=1000 个合法邮箱，按小写去重并保持顺序）。
+/// 整批校验待删除邮箱列表（1..=5000 个合法邮箱，按小写去重并保持顺序）。
 pub fn validate_delete_emails(emails: &[String]) -> Result<Vec<String>, IcloudError> {
     if emails.is_empty() || emails.len() > MAX_DELETE_BATCH {
         return Err(IcloudError::new(
@@ -726,7 +726,11 @@ mod tests {
 
         assert!(validate_delete_emails(&[]).is_err());
         assert!(validate_delete_emails(&["bad address".into()]).is_err());
-        let too_many = vec!["a@example.com".to_string(); 1001];
+        let max_allowed = (0..MAX_DELETE_BATCH)
+            .map(|i| format!("u{i}@example.com"))
+            .collect::<Vec<_>>();
+        assert_eq!(validate_delete_emails(&max_allowed).unwrap().len(), MAX_DELETE_BATCH);
+        let too_many = vec!["a@example.com".to_string(); MAX_DELETE_BATCH + 1];
         assert!(validate_delete_emails(&too_many).is_err());
     }
 

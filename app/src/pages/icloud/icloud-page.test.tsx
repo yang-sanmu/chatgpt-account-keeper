@@ -1327,7 +1327,7 @@ it("clears deleting and running tab badges immediately when delete operation rea
   expect(primaryTab).not.toHaveTextContent("运行中");
 });
 
-it("recovery banner surfaces uncertain accounts with per-account sync buttons and blocks retry until reconciled", async () => {
+it("recovery banner surfaces uncertain accounts with optional sync buttons while allowing direct retry", async () => {
   const user = userEvent.setup();
   let syncSubmitted: unknown;
   tauri.onMethod("icloud.sync", params => {
@@ -1364,7 +1364,9 @@ it("recovery banner surfaces uncertain accounts with per-account sync buttons an
   render(<IcloudPage />);
   const recovery = screen.getByRole("region", { name: "未完成的批量删除" });
   expect(recovery).toHaveTextContent("备用 iCloud");
-  expect(within(recovery).getByRole("button", { name: "继续删除剩余 1 个" })).toBeDisabled();
+  expect(recovery).toHaveTextContent("自动先同步核对");
+  const retryBtn = within(recovery).getByRole("button", { name: "继续删除剩余 1 个" });
+  expect(retryBtn).toBeEnabled();
 
   await user.click(within(recovery).getByRole("button", { name: "同步 备用 iCloud" }));
   await waitFor(() => expect(syncSubmitted).toEqual({ accountId: "icloud_second" }));
@@ -1639,11 +1641,11 @@ it("does not overwrite auto-detected site when saving other settings fields whil
   expect(useKeeperStore.getState().icloud?.accounts[0]?.config.site).toBe("global");
 });
 
-it("blocks delete confirmation in modal when any planned target account has a pending email", async () => {
+it("allows delete confirmation in modal with auto-reconcile notice when target account has pending state", async () => {
   const user = userEvent.setup();
-  let deleteCalled = false;
-  tauri.onMethod("icloud.delete", () => {
-    deleteCalled = true;
+  let deleteSubmitted: unknown;
+  tauri.onMethod("icloud.delete", params => {
+    deleteSubmitted = params;
     return makeOperation({ kind: "icloud-delete", state: "running" });
   });
 
@@ -1662,19 +1664,120 @@ it("blocks delete confirmation in modal when any planned target account has a pe
 
   const dialog = screen.getByRole("dialog");
   expect(
-    within(dialog).getByText(/账号「备用 iCloud」有待核对地址，请先同步列表核对后再执行删除。/)
+    within(dialog).getByText(/账号「备用 iCloud」有待核对记录，开始删除时将自动先同步列表核对，无需手动同步。/)
   ).toBeInTheDocument();
   const confirmBtn = within(dialog).getByRole("button", { name: "永久删除 2 个邮箱" });
-  expect(confirmBtn).toBeDisabled();
+  expect(confirmBtn).toBeEnabled();
 
-  // 移除待核对账号 B 的邮箱后，仅剩空闲账号 A 的邮箱即可正常确认
-  const textarea = within(dialog).getByLabelText("待删除邮箱（每行一个）");
-  await user.clear(textarea);
-  await user.type(textarea, "mail0@example.com");
+  await user.click(confirmBtn);
   await waitFor(() =>
-    expect(within(dialog).getByRole("button", { name: "永久删除 1 个邮箱" })).toBeEnabled()
+    expect(deleteSubmitted).toEqual({
+      emails: ["second0@icloud.com", "mail0@example.com"],
+    })
   );
-  expect(deleteCalled).toBe(false);
+});
+
+it("supports up to 5000 emails in parseDeleteInput and renders parallel multi-account progress", () => {
+  const emails5000 = Array.from({ length: 5000 }, (_, i) => `u${i}@icloud.com`).join("\n");
+  const parsed5000 = parseDeleteInput(emails5000);
+  expect(parsed5000.error).toBe("");
+  expect(parsed5000.emails).toHaveLength(5000);
+
+  const emails5001 = `${emails5000}\nextra@icloud.com`;
+  const parsed5001 = parseDeleteInput(emails5001);
+  expect(parsed5001.error).toBe("单次最多删除 5000 个邮箱");
+
+  const second = makeSecondAccount();
+  useKeeperStore.setState({
+    icloud: wrap(structuredClone(initial), second),
+    operations: [
+      makeOperation({
+        id: "op-parallel-del",
+        kind: "icloud-delete",
+        resourceId: "icloud_batch_delete",
+        state: "running",
+        stage: "deleting",
+        progress: 0.4,
+        message: "并行处理 2 个账号",
+        result: {
+          total: 10,
+          processed: 3,
+          count: 3,
+          skipped: 0,
+          failed: 1,
+          remainingCount: 7,
+          activeAccounts: [
+            {
+              accountId: "icloud_primary",
+              displayName: "默认 iCloud",
+              stage: "deleting",
+              total: 5,
+              processed: 2,
+              count: 2,
+              skipped: 0,
+              failed: 0,
+              currentEmail: "mail0@example.com",
+            },
+            {
+              accountId: "icloud_second",
+              displayName: "备用 iCloud",
+              stage: "deleting",
+              total: 5,
+              processed: 1,
+              count: 1,
+              skipped: 0,
+              failed: 1,
+              currentEmail: "second0@icloud.com",
+            },
+          ],
+        },
+      }),
+    ],
+  });
+
+  render(<IcloudPage />);
+  expect(screen.getByText("并行 2 个账号")).toBeInTheDocument();
+  expect(screen.getByText("默认 iCloud、备用 iCloud")).toBeInTheDocument();
+  expect(screen.getByText("删除进度 4 / 10（40%）")).toBeInTheDocument();
+  expect(screen.getByText("已删 3 · 跳过 0 · 失败 1")).toBeInTheDocument();
+  expect(screen.getByRole("tab", { name: /默认 iCloud/ })).toHaveTextContent("删除中");
+  expect(screen.getByRole("tab", { name: /备用 iCloud/ })).toHaveTextContent("删除中");
+});
+
+it("recovery banner preserves operation error message alongside auto-reconcile notice", () => {
+  const secondUncertain = makeSecondAccount({
+    status: "uncertain",
+    pendingEmail: "check-me@icloud.com",
+  });
+  useKeeperStore.setState({
+    icloud: wrap(structuredClone(initial), secondUncertain),
+    operations: [
+      makeOperation({
+        id: "op-del-failed-with-error",
+        kind: "icloud-delete",
+        resourceId: "icloud_batch_delete",
+        state: "failed",
+        stage: "failed",
+        progress: 0.5,
+        message: "备用 iCloud 登录已失效",
+        error: { code: "INTERNAL", message: "备用 iCloud 登录已失效", retryable: true },
+        result: {
+          total: 2,
+          processed: 1,
+          count: 1,
+          skipped: 0,
+          failed: 1,
+          remainingEmails: ["second0@icloud.com"],
+        },
+      }),
+    ],
+  });
+
+  render(<IcloudPage />);
+  const recovery = screen.getByRole("region", { name: "未完成的批量删除" });
+  expect(recovery).toHaveTextContent("备用 iCloud 登录已失效");
+  expect(recovery).toHaveTextContent("自动先同步核对");
+  expect(within(recovery).getByRole("button", { name: "继续删除剩余 1 个" })).toBeEnabled();
 });
 
 it("does not block recovery delete when an unrelated account is pending", async () => {

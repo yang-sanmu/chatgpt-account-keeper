@@ -132,6 +132,8 @@ export function selectedEmailText(
   ].join("\n");
 }
 
+const MAX_DELETE_BATCH = 5000;
+
 export function parseDeleteInput(text: string) {
   const lines = text
     .split(/\r?\n/)
@@ -145,8 +147,8 @@ export function parseDeleteInput(text: string) {
     emails,
     error: invalid.length
       ? `邮箱格式有误：${invalid[0]}。请每行填写一个邮箱。`
-      : emails.length > 1000
-      ? "单次最多删除 1000 个邮箱"
+      : emails.length > MAX_DELETE_BATCH
+      ? `单次最多删除 ${MAX_DELETE_BATCH} 个邮箱`
       : "",
   };
 }
@@ -263,15 +265,31 @@ function accountTabTag(
   return null;
 }
 
+interface IcloudActiveDeleteAccount {
+  accountId: string;
+  displayName: string;
+  stage: string;
+  total: number;
+  processed: number;
+  count: number;
+  skipped: number;
+  failed: number;
+  currentEmail: string | null;
+}
+
 interface IcloudDeleteProgress {
   total: number;
   processed: number;
   count: number;
   skipped: number;
+  failed: number;
+  remainingCount: number | null;
   currentAccountId: string | null;
   currentAccountName: string | null;
   currentEmail: string | null;
+  activeAccounts: IcloudActiveDeleteAccount[];
   remainingEmails: string[];
+  failedEmails: string[];
 }
 
 function parseDeleteProgress(result: unknown): IcloudDeleteProgress | null {
@@ -282,6 +300,11 @@ function parseDeleteProgress(result: unknown): IcloudDeleteProgress | null {
     typeof raw.processed === "number" && Number.isFinite(raw.processed) ? raw.processed : null;
   const count = typeof raw.count === "number" && Number.isFinite(raw.count) ? raw.count : 0;
   const skipped = typeof raw.skipped === "number" && Number.isFinite(raw.skipped) ? raw.skipped : 0;
+  const failed = typeof raw.failed === "number" && Number.isFinite(raw.failed) ? raw.failed : 0;
+  const remainingCount =
+    typeof raw.remainingCount === "number" && Number.isFinite(raw.remainingCount)
+      ? raw.remainingCount
+      : null;
   if (total === null || processed === null) return null;
   const currentAccountId =
     typeof raw.currentAccountId === "string" && raw.currentAccountId ? raw.currentAccountId : null;
@@ -291,18 +314,47 @@ function parseDeleteProgress(result: unknown): IcloudDeleteProgress | null {
       : null;
   const currentEmail =
     typeof raw.currentEmail === "string" && raw.currentEmail ? raw.currentEmail : null;
+  const activeAccounts: IcloudActiveDeleteAccount[] = Array.isArray(raw.activeAccounts)
+    ? raw.activeAccounts
+        .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === "object"))
+        .map(item => ({
+          accountId: typeof item.accountId === "string" ? item.accountId : "",
+          displayName: typeof item.displayName === "string" ? item.displayName : "",
+          stage: typeof item.stage === "string" ? item.stage : "deleting",
+          total: typeof item.total === "number" && Number.isFinite(item.total) ? item.total : 0,
+          processed:
+            typeof item.processed === "number" && Number.isFinite(item.processed)
+              ? item.processed
+              : 0,
+          count: typeof item.count === "number" && Number.isFinite(item.count) ? item.count : 0,
+          skipped:
+            typeof item.skipped === "number" && Number.isFinite(item.skipped) ? item.skipped : 0,
+          failed:
+            typeof item.failed === "number" && Number.isFinite(item.failed) ? item.failed : 0,
+          currentEmail:
+            typeof item.currentEmail === "string" && item.currentEmail ? item.currentEmail : null,
+        }))
+        .filter(item => item.accountId.length > 0)
+    : [];
   const remainingEmails = Array.isArray(raw.remainingEmails)
     ? raw.remainingEmails.filter((item): item is string => typeof item === "string")
+    : [];
+  const failedEmails = Array.isArray(raw.failedEmails)
+    ? raw.failedEmails.filter((item): item is string => typeof item === "string")
     : [];
   return {
     total,
     processed,
     count,
     skipped,
+    failed,
+    remainingCount,
     currentAccountId,
     currentAccountName,
     currentEmail,
+    activeAccounts,
     remainingEmails,
+    failedEmails,
   };
 }
 
@@ -377,26 +429,31 @@ function IcloudDeleteDialog({
   } | null>(null);
   const [planningDelete, setPlanningDelete] = useState(false);
   const prevOpenRef = useRef(false);
+  const prevEmailsKeyRef = useRef("");
 
-  const deletion = useMemo(() => parseDeleteInput(deleteText), [deleteText]);
-  const deleteEmailsKey = deletion.error ? "" : deletion.emails.join("\n");
-  const accountsPlanSignature = useMemo(
-    () =>
-      accounts
-        .map(
-          acc =>
-            `${acc.accountId}:${acc.displayName}:${acc.emails
-              .map(item => `${item.email.toLowerCase()}=${item.remoteState}`)
-              .join(",")}`
-        )
-        .join("|"),
-    [accounts]
+  const deletion = useMemo(
+    () => (open ? parseDeleteInput(deleteText) : { emails: [], error: "" }),
+    [open, deleteText]
   );
+  const deleteEmailsKey = deletion.error ? "" : deletion.emails.join("\n");
+  const accountsPlanSignature = useMemo(() => {
+    if (!open) return "";
+    return accounts
+      .map(
+        acc =>
+          `${acc.accountId}:${acc.displayName}:${acc.emails
+            .map(item => `${item.email.toLowerCase()}=${item.remoteState}`)
+            .join(",")}`
+      )
+      .join("|");
+  }, [open, accounts]);
   const deletePlanKey = deleteEmailsKey ? `${deleteEmailsKey}\0${accountsPlanSignature}` : "";
 
   useEffect(() => {
     const justOpened = open && !prevOpenRef.current;
+    const emailsChanged = deleteEmailsKey !== prevEmailsKeyRef.current;
     prevOpenRef.current = open;
+    prevEmailsKeyRef.current = deleteEmailsKey;
 
     if (!open || !connected || !deleteEmailsKey || !deletePlanKey) {
       setServerDeletePlan(null);
@@ -428,16 +485,17 @@ function IcloudDeleteDialog({
       }
     };
 
-    if (justOpened) {
+    if (justOpened || !emailsChanged) {
       void runPlan();
       return () => {
         cancelled = true;
       };
     }
 
+    const debounceMs = validEmails.length > 500 ? 350 : 120;
     const timer = window.setTimeout(() => {
       void runPlan();
-    }, 100);
+    }, debounceMs);
     return () => {
       cancelled = true;
       window.clearTimeout(timer);
@@ -459,7 +517,7 @@ function IcloudDeleteDialog({
     const blocked: IcloudAccountState[] = [];
     for (const group of deletePlan.groups) {
       const acc = accountById.get(group.accountId);
-      if (acc?.pendingEmail) {
+      if (acc && (acc.pendingEmail || acc.status === "uncertain")) {
         blocked.push(acc);
       }
     }
@@ -473,8 +531,7 @@ function IcloudDeleteDialog({
       submittingDelete ||
       deletion.error ||
       !deletion.emails.length ||
-      !accounts.length ||
-      pendingPlanAccounts.length > 0
+      !accounts.length
     ) {
       return;
     }
@@ -524,7 +581,7 @@ function IcloudDeleteDialog({
         <DialogHeader>
           <DialogTitle>删除 iCloud 邮箱</DialogTitle>
           <DialogDescription>
-            支持粘贴或勾选跨账号混合邮箱，系统将自动匹配归属账号，先停用再从停用列表中永久删除。删除后无法恢复，确认后将在后台执行，可随时切换页面或停止。
+            支持粘贴或勾选跨账号混合邮箱（单次最多 {MAX_DELETE_BATCH} 个），多账号将自动并行执行（最多 6 并发）；单条失败自动同步核对重试并跳过继续，删除后无法恢复。
           </DialogDescription>
         </DialogHeader>
         <div className="space-y-3">
@@ -567,8 +624,8 @@ function IcloudDeleteDialog({
                   const acc = accountById.get(group.accountId);
                   const liveDisplayName = acc?.displayName ?? group.displayName;
                   const accWarnReason = acc
-                    ? acc.pendingEmail
-                      ? "该账号有待核对地址，请先同步核对"
+                    ? acc.pendingEmail || acc.status === "uncertain"
+                      ? "该账号有待核对记录，删除前将自动同步核对"
                       : isAccountNeedsLogin(acc)
                       ? "该账号尚未登录或登录已失效"
                       : isAccountOwnBusy(acc)
@@ -607,9 +664,9 @@ function IcloudDeleteDialog({
               </div>
 
               {pendingPlanAccounts.length > 0 && (
-                <p role="alert" className="text-xs text-warn">
+                <p role="status" className="text-xs text-secondary">
                   账号「{pendingPlanAccounts.map(acc => acc.displayName).join("、")}
-                  」有待核对地址，请先同步列表核对后再执行删除。
+                  」有待核对记录，开始删除时将自动先同步列表核对，无需手动同步。
                 </p>
               )}
 
@@ -665,8 +722,7 @@ function IcloudDeleteDialog({
               submittingDelete ||
               !!deletion.error ||
               !deletion.emails.length ||
-              !accounts.length ||
-              pendingPlanAccounts.length > 0
+              !accounts.length
             }
             onClick={() => void deleteEmails()}
           >
@@ -862,11 +918,14 @@ export function IcloudPage() {
   const disabled = !connection.connected || draining;
 
   const deleteProgress = activeDeleteOp ? parseDeleteProgress(activeDeleteOp.result) : null;
+  const deleteAttempted = deleteProgress
+    ? Math.min(deleteProgress.total, deleteProgress.processed + deleteProgress.failed)
+    : 0;
   const deletePercent = activeDeleteOp
     ? typeof activeDeleteOp.progress === "number"
       ? Math.max(0, Math.min(100, Math.round(activeDeleteOp.progress * 100)))
       : deleteProgress && deleteProgress.total > 0
-      ? Math.max(0, Math.min(100, Math.round((deleteProgress.processed / deleteProgress.total) * 100)))
+      ? Math.max(0, Math.min(100, Math.round((deleteAttempted / deleteProgress.total) * 100)))
       : 0
     : null;
   const cancellingDelete = activeDeleteOp?.stage === "cancelling";
@@ -924,7 +983,9 @@ export function IcloudPage() {
 
   const isAccountDeletingNow = (acc: IcloudAccountState) =>
     (acc.status === "deleting" && !latestDeleteTerminal) ||
-    (isDeletingBackground && deleteProgress?.currentAccountId === acc.accountId);
+    (isDeletingBackground &&
+      (deleteProgress?.currentAccountId === acc.accountId ||
+        Boolean(deleteProgress?.activeAccounts.some(item => item.accountId === acc.accountId))));
 
   const isAccountOwnBusy = (acc: IcloudAccountState) =>
     Boolean(getAccountAction(acc.accountId)) || (acc.busy && !isStaleDeletingState(acc));
@@ -1393,13 +1454,8 @@ export function IcloudPage() {
     !disabled &&
     !isDeletingBackground &&
     (isOverviewMode
-      ? accounts.some(acc => acc.bound && !acc.pendingEmail && !isAccountBusy(acc))
-      : Boolean(
-          selectedAccount &&
-            selectedAccount.bound &&
-            !selectedAccount.pendingEmail &&
-            !selectedBusy
-        ));
+      ? accounts.some(acc => acc.bound && !isAccountBusy(acc))
+      : Boolean(selectedAccount && selectedAccount.bound && !selectedBusy));
 
   const anySelectedRowAccountBusy = selectedRows.some(row => {
     const owner = accountById.get(row.accountId);
@@ -1662,26 +1718,40 @@ export function IcloudPage() {
                   </Badge>
                   <Activity className="size-4 shrink-0 animate-pulse" />
                   <span>{deleteRunningHeadline}</span>
-                  {deleteProgress?.currentAccountName && (
-                    <Badge variant="neutral" className="font-normal">
-                      账号：{deleteProgress.currentAccountName}
-                    </Badge>
-                  )}
-                  {deleteProgress?.currentEmail && (
-                    <span className="font-mono font-normal text-secondary">
-                      当前：{deleteProgress.currentEmail}
-                    </span>
+                  {deleteProgress && deleteProgress.activeAccounts.length > 1 ? (
+                    <>
+                      <Badge variant="accent" className="font-normal">
+                        并行 {deleteProgress.activeAccounts.length} 个账号
+                      </Badge>
+                      <span className="font-normal text-secondary">
+                        {deleteProgress.activeAccounts.map(a => a.displayName).join("、")}
+                      </span>
+                    </>
+                  ) : (
+                    <>
+                      {deleteProgress?.currentAccountName && (
+                        <Badge variant="neutral" className="font-normal">
+                          账号：{deleteProgress.currentAccountName}
+                        </Badge>
+                      )}
+                      {deleteProgress?.currentEmail && (
+                        <span className="font-mono font-normal text-secondary">
+                          当前：{deleteProgress.currentEmail}
+                        </span>
+                      )}
+                    </>
                   )}
                 </div>
                 <div className="flex flex-wrap items-center gap-2">
                   {deleteProgress && (
                     <>
                       <Badge variant="info" className="tabular">
-                        删除进度 {deleteProgress.processed} / {deleteProgress.total}（
+                        删除进度 {deleteAttempted} / {deleteProgress.total}（
                         {deletePercent ?? 0}%）
                       </Badge>
                       <Badge variant="neutral" className="tabular font-normal">
                         已删 {deleteProgress.count} · 跳过 {deleteProgress.skipped}
+                        {deleteProgress.failed > 0 ? ` · 失败 ${deleteProgress.failed}` : ""}
                       </Badge>
                     </>
                   )}
@@ -1731,7 +1801,9 @@ export function IcloudPage() {
               </p>
               <p className="text-secondary">
                 {pendingOrUncertainAccounts.length > 0
-                  ? `账号「${pendingOrUncertainAccounts.map(a => a.displayName).join("、")}」状态待核对，请先同步列表确认后再继续删除剩余邮箱。`
+                  ? `${
+                      latestDeleteOp.error?.message ? `${latestDeleteOp.error.message}；` : ""
+                    }账号「${pendingOrUncertainAccounts.map(a => a.displayName).join("、")}」状态待核对，直接点击继续删除将自动先同步核对；也可单独手动同步。`
                   : latestDeleteOp.error?.message ||
                     latestDeleteOp.message ||
                     "请检查处理记录后再继续。"}
@@ -1760,11 +1832,7 @@ export function IcloudPage() {
                 size="sm"
                 variant="outline"
                 className="h-7 text-xs"
-                disabled={
-                  disabled ||
-                  isDeletingBackground ||
-                  pendingOrUncertainAccounts.length > 0
-                }
+                disabled={disabled || isDeletingBackground}
                 onClick={() => openDelete(latestDeleteProgress.remainingEmails.join("\n"))}
               >
                 继续删除剩余 {latestDeleteProgress.remainingEmails.length} 个

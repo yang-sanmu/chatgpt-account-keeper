@@ -14,11 +14,11 @@ pub use browser::{
 pub use manager::{
     AccountBrowserFactoryFn, BrowserFactoryFn, ClockFn, DeleteProgressFn, IcloudAccountWorker,
     IcloudAccountWorkerOptions, IcloudDeleteProgress, IcloudMultiManager,
-    IcloudMultiManagerOptions, DEFAULT_BACKGROUND_CONCURRENCY,
+    IcloudMultiManagerOptions, DEFAULT_BACKGROUND_CONCURRENCY, DEFAULT_DELETE_CONCURRENCY,
 };
 pub use model::{
     classify_icloud_failure, compute_account_key, merge_icloud_emails, next_allowed_create,
     parse_icloud_list, retry_after_time, validate_delete_emails, validate_icloud_config,
     validate_icloud_display_name, validate_icloud_site, IcloudError, IcloudStoredConfig,
-    IcloudStoredData, PendingCreateIntent, PendingDeleteIntent, HOUR_MS,
+    IcloudStoredData, PendingCreateIntent, PendingDeleteIntent, HOUR_MS, MAX_DELETE_BATCH,
 };

@@ -968,13 +968,17 @@ impl IcloudAccountWorker {
         is_busy: bool,
     ) -> Result<(), IcloudError> {
         if let Some(ref bound_key) = d.account_key {
-            if bound_key != &list.account_key {
+            if !list.matches_account_key(bound_key) {
                 return Err(IcloudError::new(
                     "account",
                     "此 Profile 登录了不同的 Apple 账号，请登录原账号后再同步",
                 ));
             }
         }
+        let migrated_site_key = d
+            .account_key
+            .as_deref()
+            .is_some_and(|prev| prev != list.account_key);
         let was_waiting_login = is_needs_login(d);
         let was_blocked = was_waiting_login || matches!(d.status.as_str(), "uncertain" | "paused");
         d.prune_recent_submitted(now);
@@ -1049,6 +1053,7 @@ impl IcloudAccountWorker {
             } else {
                 "idle".into()
             };
+            d.failures = 0;
         }
         let mut cfg = d.parsed_config();
         if let Some(ref detected_site) = list.detected_site {
@@ -1056,6 +1061,22 @@ impl IcloudAccountWorker {
                 cfg.site = detected_site.clone();
                 d.set_config(&cfg);
             }
+        }
+        if !is_busy && !has_pending_reconcile(d) && (was_waiting_login || migrated_site_key) {
+            let msg = if migrated_site_key {
+                let site_label = match list.detected_site.as_deref() {
+                    Some("cn") => "中国大陆版（icloud.com.cn）",
+                    Some("global") => "国际版（icloud.com）",
+                    _ => "当前站点",
+                };
+                format!(
+                    "已检测到同一 Apple 账号切换至{site_label}，已同步 {} 个 iCloud 邮箱",
+                    list.emails.len()
+                )
+            } else {
+                format!("已登录并同步 {} 个 iCloud 邮箱", list.emails.len())
+            };
+            record_history(d, now, "sync", "ok", &msg);
         }
         if can_auto_schedule(d, &cfg) && (was_blocked || (!is_busy && d.next_run_at.is_none())) {
             d.next_run_at = Some(compute_next_schedule_at(d, &cfg, now));
@@ -1078,7 +1099,7 @@ impl IcloudAccountWorker {
         if self.sync_in_progress.load(Ordering::SeqCst) {
             let guard = self.state.lock().unwrap();
             if let Some(ref bound_key) = guard.data.account_key {
-                if bound_key != &list.account_key {
+                if !list.matches_account_key(bound_key) {
                     return Err(IcloudError::new(
                         "account",
                         "此 Profile 登录了不同的 Apple 账号，请登录原账号后再同步",
@@ -5692,6 +5713,7 @@ mod tests {
 
     struct MockRemote {
         account_key: String,
+        equivalent_account_keys: Vec<String>,
         detected_site: Option<String>,
         emails: Vec<IcloudEmailDto>,
         creates: usize,
@@ -5717,6 +5739,7 @@ mod tests {
         fn new(account_key: impl Into<String>, emails: Vec<IcloudEmailDto>) -> Self {
             Self {
                 account_key: account_key.into(),
+                equivalent_account_keys: Vec::new(),
                 detected_site: None,
                 emails,
                 creates: 0,
@@ -5795,6 +5818,7 @@ mod tests {
                             .collect();
                         Ok(IcloudListSnapshot {
                             account_key: r.account_key.clone(),
+                            equivalent_account_keys: r.equivalent_account_keys.clone(),
                             emails,
                             sequence: self.seq.fetch_add(1, Ordering::SeqCst) + 1,
                             detected_site: r.detected_site.clone(),
@@ -6609,6 +6633,7 @@ mod tests {
                         }
                         IcloudListSnapshot {
                             account_key: r.account_key.clone(),
+                            equivalent_account_keys: Vec::new(),
                             emails: r.emails.clone(),
                             sequence: self.seq.fetch_add(1, Ordering::SeqCst) + 1,
                             detected_site: None,
@@ -8420,6 +8445,128 @@ mod tests {
 
         h.multi.shutdown().await;
         let _ = std::fs::remove_dir_all(&h.dir);
+    }
+
+    #[tokio::test]
+    async fn same_dsid_switching_between_global_and_cn_recovers_needs_login_and_migrates_account_key(
+    ) {
+        use crate::browser::icloud::model::{compute_account_key, compute_equivalent_account_keys};
+
+        let now = Arc::new(AtomicI64::new(1_798_350_000_000));
+        let dsid = "19405949252";
+        let global_host = "p169-maildomainws.icloud.com";
+        let cn_host = "p214-maildomainws.icloud.com.cn";
+        let global_key = compute_account_key(global_host, dsid);
+        let cn_key = compute_account_key(cn_host, dsid);
+        assert_ne!(global_key, cn_key);
+
+        let initial_email = IcloudEmailDto {
+            id: "hme-1".into(),
+            email: "existing@icloud.com".into(),
+            label: "G".into(),
+            cloud_note: String::new(),
+            local_note: String::new(),
+            usage: "unknown".into(),
+            remote_state: "active".into(),
+            created_at: ms_to_iso(Some(1_792_650_000_000)).unwrap(),
+        };
+
+        let remote = Arc::new(Mutex::new(MockRemote::new(
+            global_key.clone(),
+            vec![initial_email.clone()],
+        )));
+        remote.lock().unwrap().detected_site = Some("global".into());
+        remote.lock().unwrap().equivalent_account_keys =
+            compute_equivalent_account_keys(global_host, dsid);
+
+        let mgr = make_test_worker(Arc::clone(&now), Arc::clone(&remote));
+
+        // 1. 先在国际版同步绑定，并写入本地备注与使用状态
+        mgr.sync(None).await.unwrap();
+        mgr.update_local_ids(&["hme-1".into()], Some("used"), Some("保留备注"))
+            .unwrap();
+        assert_eq!(mgr.state().status, "idle");
+        assert_eq!(mgr.state().config.site.as_deref(), Some("global"));
+        assert_eq!(
+            mgr.snapshot_stored_data().account_key.as_deref(),
+            Some(global_key.as_str())
+        );
+
+        // 2. 模拟掉登录（needs_login）后，用户在浏览器登录同一 Apple ID 的中国大陆版，并把配置改为 cn
+        mgr.record_failure("sync", &IcloudError::new("auth", "需要登录"));
+        assert_eq!(mgr.state().status, "needs_login");
+        mgr.save_config(&json!({
+            "enabled": false,
+            "mode": "until_limit",
+            "batchSize": 5,
+            "intervalMinutes": 61,
+            "label": "G",
+            "note": "",
+            "networkMode": "direct",
+            "site": "cn"
+        }))
+        .unwrap();
+        assert_eq!(mgr.state().status, "needs_login");
+
+        // 3. 模拟打开浏览器后页面自动触发被动 /hme/list（is_busy == false），返回同一 dsid 的 cn 指纹
+        let passive_cn_snap = IcloudListSnapshot {
+            account_key: cn_key.clone(),
+            equivalent_account_keys: compute_equivalent_account_keys(cn_host, dsid),
+            emails: vec![initial_email.clone()],
+            sequence: 10,
+            detected_site: Some("cn".into()),
+        };
+        mgr.accept_list(&passive_cn_snap).unwrap();
+        let after_cn = mgr.state();
+        assert_eq!(
+            after_cn.status, "idle",
+            "同一 dsid 切换中国大陆版后应立即变为就绪"
+        );
+        assert_eq!(after_cn.config.site.as_deref(), Some("cn"));
+        assert!(
+            after_cn.last_message.contains("中国大陆版"),
+            "被动登录同步应更新状态提示而非残留旧报错：{}",
+            after_cn.last_message
+        );
+        assert_eq!(
+            mgr.snapshot_stored_data().account_key.as_deref(),
+            Some(cn_key.as_str()),
+            "accountKey 应平滑迁移为当前站点的指纹"
+        );
+        assert_eq!(after_cn.emails[0].usage, "used");
+        assert_eq!(after_cn.emails[0].local_note, "保留备注");
+
+        // 4. 反向切回国际版（通过 sync()）也应平滑通过并自动校准 site 与 accountKey
+        {
+            let mut r = remote.lock().unwrap();
+            r.account_key = global_key.clone();
+            r.equivalent_account_keys = compute_equivalent_account_keys(global_host, dsid);
+            r.detected_site = Some("global".into());
+        }
+        mgr.sync(None).await.unwrap();
+        assert_eq!(mgr.state().status, "idle");
+        assert_eq!(mgr.state().config.site.as_deref(), Some("global"));
+        assert_eq!(
+            mgr.snapshot_stored_data().account_key.as_deref(),
+            Some(global_key.as_str())
+        );
+
+        // 5. 换成不同 dsid 的其他 Apple ID（即使带了对侧等价指纹）仍必须被严格拦截
+        let other_dsid = "99999999999";
+        {
+            let mut r = remote.lock().unwrap();
+            r.account_key = compute_account_key(cn_host, other_dsid);
+            r.equivalent_account_keys = compute_equivalent_account_keys(cn_host, other_dsid);
+            r.detected_site = Some("cn".into());
+        }
+        let err = mgr.sync(None).await.unwrap_err();
+        assert!(err.message.contains("不同的 Apple 账号"));
+        assert_eq!(mgr.state().status, "needs_login");
+        assert_eq!(mgr.state().config.site.as_deref(), Some("global"));
+        assert_eq!(
+            mgr.snapshot_stored_data().account_key.as_deref(),
+            Some(global_key.as_str())
+        );
     }
 
     #[tokio::test]

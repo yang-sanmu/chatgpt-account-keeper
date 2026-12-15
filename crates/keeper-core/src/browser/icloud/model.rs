@@ -431,15 +431,40 @@ pub fn validate_delete_emails(emails: &[String]) -> Result<Vec<String>, IcloudEr
     Ok(out)
 }
 
-/// 计算 Apple 账号防混用指纹：`SHA-256("cn:<dsid>" | "global:<dsid>")`。
-pub fn compute_account_key(hostname: &str, dsid: &str) -> String {
-    let region = if hostname.to_ascii_lowercase().ends_with(".cn") {
+/// 按显式区域（`cn` / `global`）与 `dsid` 计算 Apple 账号防混用指纹：`SHA-256("{region}:{dsid}")`。
+pub fn compute_account_key_for_region(region: &str, dsid: &str) -> String {
+    let normalized_region = if region.eq_ignore_ascii_case("cn") {
         "cn"
     } else {
         "global"
     };
-    let input = format!("{region}:{dsid}");
+    let input = format!("{normalized_region}:{dsid}");
     hex::encode(Sha256::digest(input.as_bytes()))
+}
+
+/// 计算 Apple 账号防混用指纹：`SHA-256("cn:<dsid>" | "global:<dsid>")`。
+pub fn compute_account_key(hostname: &str, dsid: &str) -> String {
+    let lower = hostname.trim().trim_end_matches('.').to_ascii_lowercase();
+    let region = if lower.ends_with(".cn") {
+        "cn"
+    } else {
+        "global"
+    };
+    compute_account_key_for_region(region, dsid)
+}
+
+/// 计算同一 Apple ID（同一 `dsid`）在 `icloud.com.cn` 与 `icloud.com` 之间的等价指纹。
+///
+/// 同一 Apple ID 在两个站点返回的 `dsid` 相同，但历史落盘的 `accountKey` 把站点区域拼入了哈希；
+/// 通过对侧区域的等价指纹校验，可允许同一 Apple ID 在中国大陆版与国际版间平滑切换，同时继续严格拦截不同 `dsid` 的账号混用。
+pub fn compute_equivalent_account_keys(hostname: &str, dsid: &str) -> Vec<String> {
+    let lower = hostname.trim().trim_end_matches('.').to_ascii_lowercase();
+    let alt_region = if lower.ends_with(".cn") {
+        "global"
+    } else {
+        "cn"
+    };
+    vec![compute_account_key_for_region(alt_region, dsid)]
 }
 
 /// 严格校验并解析 iCloud `/hme/list` JSON 响应（不完整/重复 ID/异常字段直接抛 `format` 错误）。
@@ -848,6 +873,20 @@ mod tests {
         let k_global = compute_account_key("p203-maildomainws.icloud.com", "123");
         assert_ne!(k_cn, k_global);
         assert_eq!(k_cn.len(), 64);
+        assert_eq!(
+            compute_account_key("P203-MAILDOMAINWS.ICLOUD.COM.CN.", "123"),
+            k_cn
+        );
+        assert_eq!(
+            compute_equivalent_account_keys("p203-maildomainws.icloud.com.cn", "123"),
+            vec![k_global.clone()]
+        );
+        assert_eq!(
+            compute_equivalent_account_keys("p203-maildomainws.icloud.com", "123"),
+            vec![k_cn.clone()]
+        );
+        assert!(!compute_equivalent_account_keys("p203-maildomainws.icloud.com.cn", "456")
+            .contains(&k_global));
     }
 
     #[test]

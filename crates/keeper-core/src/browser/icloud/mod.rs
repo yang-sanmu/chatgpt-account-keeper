@@ -17,8 +17,9 @@ pub use manager::{
     IcloudMultiManagerOptions, DEFAULT_BACKGROUND_CONCURRENCY, DEFAULT_DELETE_CONCURRENCY,
 };
 pub use model::{
-    classify_icloud_failure, compute_account_key, merge_icloud_emails, next_allowed_create,
-    parse_icloud_list, retry_after_time, validate_delete_emails, validate_icloud_config,
-    validate_icloud_display_name, validate_icloud_site, IcloudError, IcloudStoredConfig,
-    IcloudStoredData, PendingCreateIntent, PendingDeleteIntent, HOUR_MS, MAX_DELETE_BATCH,
+    classify_icloud_failure, compute_account_key, compute_account_key_for_region,
+    compute_equivalent_account_keys, merge_icloud_emails, next_allowed_create, parse_icloud_list,
+    retry_after_time, validate_delete_emails, validate_icloud_config, validate_icloud_display_name,
+    validate_icloud_site, IcloudError, IcloudStoredConfig, IcloudStoredData, PendingCreateIntent,
+    PendingDeleteIntent, HOUR_MS, MAX_DELETE_BATCH,
 };

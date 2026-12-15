@@ -23,8 +23,8 @@ use tokio_util::sync::CancellationToken;
 use url::Url;
 
 use crate::browser::icloud::model::{
-    classify_icloud_failure, compute_account_key, now_ms, parse_icloud_list, IcloudError,
-    IcloudStoredConfig,
+    classify_icloud_failure, compute_account_key, compute_equivalent_account_keys, now_ms,
+    parse_icloud_list, IcloudError, IcloudStoredConfig,
 };
 use crate::browser::launcher::{AutomationBrowserHandle, BrowserLauncher};
 use crate::browser::page_scripts::{
@@ -161,10 +161,23 @@ static EMAIL_RE: LazyLock<Regex> =
 #[derive(Debug, Clone)]
 pub struct IcloudListSnapshot {
     pub account_key: String,
+    /// 同一 Apple ID（同一 `dsid`）在对侧站点（`cn` <-> `global`）对应的等价指纹，用于跨站点平滑迁移校验。
+    pub equivalent_account_keys: Vec<String>,
     pub emails: Vec<IcloudEmailDto>,
     pub sequence: u64,
     /// 从真实 iCloud HME API 主机名识别出的站点区域（`cn` / `global`），测试环回地址为 `None`。
     pub detected_site: Option<String>,
+}
+
+impl IcloudListSnapshot {
+    /// 判断列表快照是否归属于已绑定的 Apple 账号（匹配主指纹，或匹配同一 `dsid` 在对侧站点的等价指纹）。
+    pub fn matches_account_key(&self, bound_key: &str) -> bool {
+        self.account_key == bound_key
+            || self
+                .equivalent_account_keys
+                .iter()
+                .any(|alt| alt == bound_key)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1158,11 +1171,18 @@ impl CdpIcloudBrowser {
                 Ok(emails) => {
                     let host = url.host_str().unwrap_or("");
                     let account_key = compute_account_key(host, &dsid);
+                    let detected_site = detect_icloud_site_from_host(host).map(str::to_string);
+                    let equivalent_account_keys = if detected_site.is_some() {
+                        compute_equivalent_account_keys(host, &dsid)
+                    } else {
+                        Vec::new()
+                    };
                     let snap = IcloudListSnapshot {
                         account_key,
+                        equivalent_account_keys,
                         emails,
                         sequence: seq,
-                        detected_site: detect_icloud_site_from_host(host).map(str::to_string),
+                        detected_site,
                     };
                     // 调用 on_list 前再次确认未落后于并发新快照
                     let still_fresh = state.lock().ok().is_some_and(|st| {
@@ -2308,11 +2328,11 @@ mod tests {
     fn process_exchange_detects_global_and_cn_sites_from_hme_host() {
         let endpoints = IcloudEndpointConfig::default();
         let seq = AtomicU64::new(0);
-        let captured = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
+        let captured = Arc::new(Mutex::new(Vec::<IcloudListSnapshot>::new()));
         let cap_cb = Arc::clone(&captured);
         let on_list: Arc<dyn Fn(IcloudListSnapshot) -> Result<(), IcloudError> + Send + Sync> =
             Arc::new(move |snap| {
-                cap_cb.lock().unwrap().push(snap.detected_site);
+                cap_cb.lock().unwrap().push(snap);
                 Ok(())
             });
         let st = empty_state(None);
@@ -2353,7 +2373,7 @@ mod tests {
             &CapturedExchange {
                 session_id: "s-1".into(),
                 request_id: "r-cn".into(),
-                url: "https://p203-maildomainws.icloud.com.cn/v2/hme/list?dsid=1002".into(),
+                url: "https://p203-maildomainws.icloud.com.cn/v2/hme/list?dsid=1001".into(),
                 method: "GET".into(),
                 post_data: None,
                 status: Some(200),
@@ -2367,10 +2387,18 @@ mod tests {
             &on_list,
             false,
         );
-        assert_eq!(
-            *captured.lock().unwrap(),
-            vec![Some("global".to_string()), Some("cn".to_string())]
-        );
+        let snaps = captured.lock().unwrap();
+        assert_eq!(snaps.len(), 2);
+        assert_eq!(snaps[0].detected_site.as_deref(), Some("global"));
+        assert_eq!(snaps[1].detected_site.as_deref(), Some("cn"));
+        // 同一 dsid 在国际版与中国大陆版之间应互相匹配等价指纹，同时拒绝其他 dsid
+        assert_ne!(snaps[0].account_key, snaps[1].account_key);
+        assert!(snaps[1].matches_account_key(&snaps[0].account_key));
+        assert!(snaps[0].matches_account_key(&snaps[1].account_key));
+        assert!(!snaps[1].matches_account_key(&compute_account_key(
+            "p203-maildomainws.icloud.com",
+            "9999"
+        )));
     }
 
     #[test]

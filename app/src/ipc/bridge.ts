@@ -167,6 +167,73 @@ export async function agentCall<M extends IpcMethod>(
         )) as unknown as IpcResult<M>;
       case "network.getCapabilities":
         return (await coreCommands.coreNetworkGetCapabilities()) as unknown as IpcResult<M>;
+      case "vps.list": {
+        return (await coreCommands.coreVpsList()) as IpcResult<M>;
+      }
+      case "vps.save": {
+        const input = params as IpcParams<"vps.save">;
+        return (await coreCommands.coreVpsSave(input.input)) as IpcResult<M>;
+      }
+      case "vps.remove": {
+        const input = params as IpcParams<"vps.remove">;
+        return (await coreCommands.coreVpsRemove(input.id, input.removeProxies)) as IpcResult<M>;
+      }
+      case "vps.trustHostKey": {
+        const input = params as IpcParams<"vps.trustHostKey">;
+        return (await coreCommands.coreVpsTrustHostKey(input.id, input.nonce, input.replace)) as IpcResult<M>;
+      }
+      case "vps.probe": {
+        const input = params as IpcParams<"vps.probe">;
+        return (await coreCommands.coreVpsProbe(input.input)) as IpcResult<M>;
+      }
+      case "vps.deploy": {
+        const input = params as IpcParams<"vps.deploy">;
+        return (await coreCommands.coreVpsDeploy(input.input)) as IpcResult<M>;
+      }
+      case "vps.verify": {
+        const input = params as IpcParams<"vps.verify">;
+        return (await coreCommands.coreVpsVerify(input.input)) as IpcResult<M>;
+      }
+      case "vps.diagnose": {
+        const input = params as IpcParams<"vps.diagnose">;
+        return (await coreCommands.coreVpsDiagnose(input.input)) as IpcResult<M>;
+      }
+      case "vps.cancelRun": {
+        const input = params as IpcParams<"vps.cancelRun">;
+        return (await coreCommands.coreVpsCancelRun(input.id)) as IpcResult<M>;
+      }
+      case "vps.listRuns": {
+        const input = params as IpcParams<"vps.listRuns">;
+        return (await coreCommands.coreVpsListRuns(input.id)) as IpcResult<M>;
+      }
+      case "vps.renderArtifacts": {
+        const input = params as IpcParams<"vps.renderArtifacts">;
+        return (await coreCommands.coreVpsRenderArtifacts(input.input)) as IpcResult<M>;
+      }
+      case "vps.readCloneCommand": {
+        const input = params as IpcParams<"vps.readCloneCommand">;
+        return (await coreCommands.coreVpsReadCloneCommand(input.id, input.confirmed)) as IpcResult<M>;
+      }
+      case "vps.exportArtifacts": {
+        const input = params as IpcParams<"vps.exportArtifacts">;
+        return (await coreCommands.coreVpsExportArtifacts(input.input, input.folder)) as IpcResult<M>;
+      }
+      case "vps.importToProxies": {
+        const input = params as IpcParams<"vps.importToProxies">;
+        return (await coreCommands.coreVpsImportToProxies(input.input)) as IpcResult<M>;
+      }
+      case "vps.clashPoolPreview": {
+        const input = params as IpcParams<"vps.clashPoolPreview">;
+        return (await coreCommands.coreVpsClashPoolPreview(input.input, input.folder)) as IpcResult<M>;
+      }
+      case "vps.clashPoolApply": {
+        const input = params as IpcParams<"vps.clashPoolApply">;
+        return (await coreCommands.coreVpsClashPoolApply(input.input, input.folder, input.preview)) as IpcResult<M>;
+      }
+      case "vps.manual": {
+        const input = params as IpcParams<"vps.manual">;
+        return (await coreCommands.coreVpsManual(input.config)) as IpcResult<M>;
+      }
       case "network.getConfig":
         return (await coreCommands.coreNetworkGetConfig()) as unknown as IpcResult<M>;
       case "network.updateConfig":

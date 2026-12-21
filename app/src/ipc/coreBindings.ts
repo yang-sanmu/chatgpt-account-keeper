@@ -18,6 +18,23 @@ export const commands = {
 	coreUpdateSettings: (patch: AppSettingsPatch, options?: InvokeOptions) => __TAURI_INVOKE<AppSettingsDto>("core_update_settings", { patch }, options),
 	coreResetKeyAndSecrets: (confirm: boolean, options?: InvokeOptions) => __TAURI_INVOKE<CoreBootstrapDto>("core_reset_key_and_secrets", { confirm }, options),
 	coreNetworkGetCapabilities: (options?: InvokeOptions) => __TAURI_INVOKE<StrictNetworkCapabilitiesDto>("core_network_get_capabilities", undefined, options),
+	coreVpsList: (options?: InvokeOptions) => __TAURI_INVOKE<VpsList>("core_vps_list", undefined, options),
+	coreVpsSave: (input: VpsSave, options?: InvokeOptions) => __TAURI_INVOKE<VpsNode>("core_vps_save", { input }, options),
+	coreVpsRemove: (id: string, removeProxies: boolean, options?: InvokeOptions) => __TAURI_INVOKE<null>("core_vps_remove", { id, removeProxies }, options),
+	coreVpsTrustHostKey: (id: string, nonce: string, replace: boolean, options?: InvokeOptions) => __TAURI_INVOKE<null>("core_vps_trust_host_key", { id, nonce, replace }, options),
+	coreVpsProbe: (input: VpsStart, options?: InvokeOptions) => __TAURI_INVOKE<OperationDto>("core_vps_probe", { input }, options),
+	coreVpsDeploy: (input: VpsStart, options?: InvokeOptions) => __TAURI_INVOKE<OperationDto>("core_vps_deploy", { input }, options),
+	coreVpsVerify: (input: VpsStart, options?: InvokeOptions) => __TAURI_INVOKE<OperationDto>("core_vps_verify", { input }, options),
+	coreVpsDiagnose: (input: VpsStart, options?: InvokeOptions) => __TAURI_INVOKE<OperationDto>("core_vps_diagnose", { input }, options),
+	coreVpsCancelRun: (id: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("core_vps_cancel_run", { id }, options),
+	coreVpsListRuns: (id: string, options?: InvokeOptions) => __TAURI_INVOKE<VpsRun[]>("core_vps_list_runs", { id }, options),
+	coreVpsRenderArtifacts: (input: VpsRender, options?: InvokeOptions) => __TAURI_INVOKE<VpsArtifacts>("core_vps_render_artifacts", { input }, options),
+	coreVpsReadCloneCommand: (id: string, confirmed: boolean, options?: InvokeOptions) => __TAURI_INVOKE<string>("core_vps_read_clone_command", { id, confirmed }, options),
+	coreVpsExportArtifacts: (input: VpsRender, folder: string, options?: InvokeOptions) => __TAURI_INVOKE<string>("core_vps_export_artifacts", { input, folder }, options),
+	coreVpsImportToProxies: (input: VpsImport, options?: InvokeOptions) => __TAURI_INVOKE<OperationDto>("core_vps_import_to_proxies", { input }, options),
+	coreVpsClashPoolPreview: (input: VpsRender, folder: string | null, options?: InvokeOptions) => __TAURI_INVOKE<VpsPoolPreview>("core_vps_clash_pool_preview", { input, folder }, options),
+	coreVpsClashPoolApply: (input: VpsRender, folder: string | null, preview: VpsPoolPreview, options?: InvokeOptions) => __TAURI_INVOKE<VpsPoolPreview>("core_vps_clash_pool_apply", { input, folder, preview }, options),
+	coreVpsManual: (config: VpsConfig, options?: InvokeOptions) => __TAURI_INVOKE<string>("core_vps_manual", { config }, options),
 	coreNetworkGetConfig: (options?: InvokeOptions) => __TAURI_INVOKE<NetworkConfigResultDto>("core_network_get_config", undefined, options),
 	coreNetworkUpdateConfig: (config: NetworkConfig, options?: InvokeOptions) => __TAURI_INVOKE<NetworkConfigResultDto>("core_network_update_config", { config }, options),
 	coreProxiesGetState: (options?: InvokeOptions) => __TAURI_INVOKE<CoreProxyStateDto>("core_proxies_get_state", undefined, options),
@@ -1212,4 +1229,153 @@ export type UpdateSubscriptionInput = {
 	id: string,
 	name?: string | null,
 	url?: string | null,
+};
+
+export type VpsArtifacts = {
+	files: VpsFile[],
+	links: string[],
+	qrCodes: string[],
+};
+
+export type VpsChallenge = {
+	id: string,
+	host: string,
+	port: number,
+	keyType: string,
+	fingerprint: string,
+	previous: string | null,
+	nonce: string,
+};
+
+export type VpsConfig = {
+	id: string | null,
+	tag: string,
+	host: string,
+	sshPort: number,
+	sshUser: string,
+	sshAuthType: string,
+	sshKeyPath: string | null,
+	saveSshSecret: boolean,
+	vlessPort: number,
+	hy2Port: number,
+	sniDomain: string,
+	optimizeSystem: boolean,
+	cloneSourceId: string | null,
+	note: string,
+};
+
+export type VpsFile = {
+	name: string,
+	content: string,
+};
+
+export type VpsImport = {
+	id: string,
+	replaceSource: boolean,
+	vless: boolean,
+	hy2: boolean,
+};
+
+export type VpsList = {
+	nodes: VpsNode[],
+	sshHosts: VpsSshHost[],
+	environment: NetworkEnvironmentDto,
+	challenges: VpsChallenge[],
+	active: string[],
+};
+
+export type VpsNode = {
+	id: string,
+	config: VpsConfig,
+	deployStatus: string,
+	probeStatus: string,
+	verifyStatus: string,
+	proxyImportStatus: string,
+	detectedIp: string | null,
+	singBoxVersion: string | null,
+	lastProbe: VpsProbe | null,
+	lastVerify: VpsVerify | null,
+	lastVerifyAt: string | null,
+	lastError: string | null,
+	hasCredentials: boolean,
+	vlessId: string | null,
+	hy2Id: string | null,
+};
+
+export type VpsPoolPreview = {
+	path: string,
+	sourceSha256: string,
+	added: number,
+	updated: number,
+	kept: number,
+	contentSha256: string,
+};
+
+export type VpsProbe = {
+	interface: string | null,
+	success: number,
+	minMs: number | null,
+	avgMs: number | null,
+	maxMs: number | null,
+	sshError: string | null,
+	tls: string,
+	httpStatus: number | null,
+};
+
+export type VpsRender = {
+	id: string,
+	merge: boolean,
+	domains: string[],
+	networks: string[],
+};
+
+export type VpsRun = {
+	id: string,
+	action: string,
+	status: string,
+	log: string,
+	error: string | null,
+	startedAt: string,
+	finishedAt: string | null,
+};
+
+export type VpsSave = {
+	config: VpsConfig,
+	secret: VpsSecret | null,
+};
+
+export type VpsSecret = {
+	password: string | null,
+	privateKeyPem: string | null,
+	passphrase: string | null,
+	sudoPassword: string | null,
+};
+
+export type VpsSshHost = {
+	aliases: string[],
+	host: string,
+	user: string,
+	port: number,
+};
+
+export type VpsStart = {
+	id: string,
+	ephemeralSshSecret: VpsSecret | null,
+	testTls: boolean,
+	systemSsh: boolean,
+	cleanupRemote: boolean,
+	allowWarning: boolean,
+};
+
+export type VpsTunnel = {
+	delayMs: number | null,
+	exitIp: string | null,
+	warning: string | null,
+};
+
+export type VpsVerify = {
+	httpStatus: number | null,
+	tlsError: string | null,
+	vless: VpsTunnel,
+	hy2: VpsTunnel,
 };

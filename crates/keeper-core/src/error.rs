@@ -4,6 +4,17 @@ use serde::{Deserialize, Serialize};
 
 /// 稳定错误码常量（跨后端与 UI 透出，用于诊断与分支处理）。
 pub mod codes {
+    pub const VPS_HOST_KEY_UNTRUSTED: &str = "VPS_HOST_KEY_UNTRUSTED";
+    pub const VPS_HOST_KEY_MISMATCH: &str = "VPS_HOST_KEY_MISMATCH";
+    pub const VPS_SSH_AUTH_FAILED: &str = "VPS_SSH_AUTH_FAILED";
+    pub const VPS_SUDO_REQUIRED: &str = "VPS_SUDO_REQUIRED";
+    pub const VPS_UNSUPPORTED_OS: &str = "VPS_UNSUPPORTED_OS";
+    pub const VPS_TCP_TLS_RST: &str = "VPS_TCP_TLS_RST";
+    pub const VPS_DIRECT_BYPASS_UNAVAILABLE: &str = "VPS_DIRECT_BYPASS_UNAVAILABLE";
+    pub const VPS_CERT_MISMATCH: &str = "VPS_CERT_MISMATCH";
+    pub const VPS_CONNECTION_REFUSED: &str = "VPS_CONNECTION_REFUSED";
+    pub const VPS_INVALID_BANNER: &str = "VPS_INVALID_BANNER";
+    pub const VPS_DEPLOY_FAILED: &str = "VPS_DEPLOY_FAILED";
     pub const VALIDATION_FAILED: &str = "VALIDATION_FAILED";
     pub const NOT_FOUND: &str = "NOT_FOUND";
     pub const CONFLICT: &str = "CONFLICT";

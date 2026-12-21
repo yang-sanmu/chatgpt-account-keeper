@@ -14,6 +14,7 @@ import { ProxiesPage } from "@/pages/proxies/proxies-page";
 import { ConversationsPage } from "@/pages/conversations/conversations-page";
 import { ProfilesPage } from "@/pages/profiles/profiles-page";
 import { SettingsPage } from "@/pages/settings/settings-page";
+import { VpsDeployPage } from "@/pages/vps-deploy/vps-deploy-page";
 import { NetworkPage } from "@/pages/network/network-page";
 import { TemporaryWindowsPage } from "@/pages/temporary-windows/temporary-windows-page";
 import { IcloudPage } from "@/pages/icloud/icloud-page";
@@ -119,7 +120,7 @@ function CoreStartupRecoveryCard() {
             <AlertDialogTitle>确认重置主密钥并清空旧加密凭据？</AlertDialogTitle>
             <AlertDialogDescription>
               此操作将替换当前 ipc.key 并生成新主密钥，同时清空数据库中已加密的敏感凭据
-              （accessToken、IMAP 密码、账号密码与 TOTP 密钥）。若共享配置根下还有其他数据目录，更换主密钥后它们已保存的加密凭据也会一并失效；账号列表、分组与常规设置会完整保留。
+              （accessToken、IMAP 密码、账号密码、TOTP 密钥与 VPS 加密凭据）。若共享配置根下还有其他数据目录，更换主密钥后它们已保存的加密凭据也会一并失效；账号列表、分组与常规设置会完整保留。
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
@@ -185,6 +186,8 @@ function AppContent() {
         <HistoryPage />
       ) : nav === "proxies" ? (
         <ProxiesPage />
+      ) : nav === "vpsDeploy" ? (
+        <VpsDeployPage />
       ) : nav === "network" ? (
         <NetworkPage />
       ) : nav === "conversations" ? (

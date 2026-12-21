@@ -12,6 +12,7 @@ pub mod process;
 pub mod profile;
 pub mod runtime;
 pub mod storage;
+pub mod vps;
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
@@ -80,6 +81,7 @@ pub struct GroupRemoveOutcome {
 
 /// 单进程宿主核心入口。
 pub struct KeeperCore {
+    vps: vps::VpsManager,
     instance_id: String,
     revision: AtomicU32,
     paths: AppPaths,
@@ -149,6 +151,7 @@ impl KeeperCore {
             let mut repo = KeeperRepository::open(&options)?;
             clear_database_secrets_in_conn(repo.connection_mut())?;
             let master_key = staged.publish()?;
+            repo.vps_recover()?;
             repo.cancel_unfinished_operations("应用重启，任务已中断")?;
             Ok(Self::from_parts(paths, resource_root, master_key, repo))
         } else {
@@ -170,6 +173,7 @@ impl KeeperCore {
             app_version,
         };
         let repo = KeeperRepository::open(&options)?;
+        repo.vps_recover()?;
         repo.cancel_unfinished_operations("应用重启，任务已中断")?;
         Ok(Self::from_parts(paths, resource_root, master_key, repo))
     }
@@ -663,6 +667,7 @@ impl KeeperCore {
         }
 
         Self {
+            vps: vps::VpsManager::default(),
             instance_id: uuid::Uuid::new_v4().to_string(),
             revision: AtomicU32::new(1),
             paths: paths.clone(),

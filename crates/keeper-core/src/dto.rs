@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 
+pub use crate::vps::*;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::error::ApiError;

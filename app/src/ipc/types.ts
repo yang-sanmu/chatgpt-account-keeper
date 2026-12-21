@@ -2,6 +2,7 @@
 // 强类型命令绑定来自 tauri-specta 生成的 ./coreBindings，这里补充前端 UI 需要的精确枚举窄化、
 // 事件信封和业务方法契约。
 
+import type * as Core from "./coreBindings";
 import type {
   AccountTokensResultDto,
   ActivityDto,
@@ -1324,6 +1325,8 @@ interface EventEnvelopeBase {
 }
 
 export type AgentEventEnvelope =
+  | (EventEnvelopeBase & { name: "vps.changed"; payload: { id?: string } })
+  | (EventEnvelopeBase & { name: "vps.log"; payload: { vpsId: string; runId: string; line: string; stream: string; stage: number | null; progress: number | null; ts: string } })
   | (EventEnvelopeBase & { name: "icloud.changed"; payload: IcloudOverviewState })
   | (EventEnvelopeBase & { name: "temporaryWindows.changed"; payload: TemporaryWindowArray })
   | (EventEnvelopeBase & { name: "temporaryWindowGroups.changed"; payload: TemporaryWindowGroupArray })
@@ -1421,6 +1424,23 @@ export interface IpcMethodContracts {
   "environments.update": { params: EnvironmentUpdateParams; result: EnvironmentStateResult };
   "environments.reset": { params: EnvironmentResetParams; result: EnvironmentStateResult };
   "network.getCapabilities": { params: Record<string, never>; result: NetworkCapabilitiesResult };
+  "vps.list": { params: Record<string, never>; result: Core.VpsList };
+  "vps.save": { params: { input: Core.VpsSave }; result: Core.VpsNode };
+  "vps.remove": { params: { id: string; removeProxies: boolean }; result: null };
+  "vps.trustHostKey": { params: { id: string; nonce: string; replace: boolean }; result: null };
+  "vps.probe": { params: { input: Core.VpsStart }; result: Operation };
+  "vps.deploy": { params: { input: Core.VpsStart }; result: Operation };
+  "vps.verify": { params: { input: Core.VpsStart }; result: Operation };
+  "vps.diagnose": { params: { input: Core.VpsStart }; result: Operation };
+  "vps.cancelRun": { params: { id: string }; result: null };
+  "vps.listRuns": { params: { id: string }; result: Core.VpsRun[] };
+  "vps.renderArtifacts": { params: { input: Core.VpsRender }; result: Core.VpsArtifacts };
+  "vps.readCloneCommand": { params: { id: string; confirmed: boolean }; result: string };
+  "vps.exportArtifacts": { params: { input: Core.VpsRender; folder: string }; result: string };
+  "vps.importToProxies": { params: { input: Core.VpsImport }; result: Operation };
+  "vps.clashPoolPreview": { params: { input: Core.VpsRender; folder: string | null }; result: Core.VpsPoolPreview };
+  "vps.clashPoolApply": { params: { input: Core.VpsRender; folder: string | null; preview: Core.VpsPoolPreview }; result: Core.VpsPoolPreview };
+  "vps.manual": { params: { config: Core.VpsConfig }; result: string };
   "network.getConfig": { params: Record<string, never>; result: NetworkConfigResult };
   "network.updateConfig": { params: NetworkConfigParams; result: NetworkConfigResult };
   "system.bootstrap": { params: Record<string, never>; result: BootstrapResult };
@@ -1505,6 +1525,11 @@ export type IpcParams<M extends IpcMethod> = IpcMethodContracts[M]["params"];
 export type IpcResult<M extends IpcMethod> = IpcMethodContracts[M]["result"];
 
 export const OPERATION_METHODS = [
+  "vps.probe",
+  "vps.deploy",
+  "vps.verify",
+  "vps.diagnose",
+  "vps.importToProxies",
   "icloud.open",
   "icloud.close",
   "icloud.sync",

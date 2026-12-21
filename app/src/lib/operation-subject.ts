@@ -39,6 +39,10 @@ export function resolveOperationSubject(
     return { title: "iCloud 隐私邮箱", action: labels[operation.kind] ?? action, deletedAccount: false };
   }
 
+  if (resource === "vps") {
+    return { title: resourceId ? "VPS " + shortId(resourceId) : "VPS", action, deletedAccount: false };
+  }
+
   if (resource === "global") {
     return { title: "全局", action, deletedAccount: false };
   }

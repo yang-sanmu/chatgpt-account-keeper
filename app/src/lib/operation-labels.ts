@@ -7,7 +7,7 @@
 // kind 取值来自 src/application/services.js 的 enqueue 调用。
 
 /// resourceId 指向的东西。
-export type OperationResource = "account" | "profile" | "proxy" | "global" | "temporary-window";
+export type OperationResource = "vps" | "account" | "profile" | "proxy" | "global" | "temporary-window";
 
 interface OperationMeta {
   action: string;
@@ -15,6 +15,11 @@ interface OperationMeta {
 }
 
 const OPERATIONS: Record<string, OperationMeta> = {
+  "vps-probe": { action: "直连验机", resource: "vps" },
+  "vps-deploy": { action: "部署 VPS", resource: "vps" },
+  "vps-verify": { action: "复验 VPS", resource: "vps" },
+  "vps-import-proxy": { action: "导入 VPS 代理", resource: "vps" },
+  "vps-diagnose": { action: "远程体检", resource: "vps" },
   "temporary-window": { action: "临时窗口", resource: "temporary-window" },
   "temporary-window-open": { action: "打开临时窗口", resource: "temporary-window" },
   "temporary-window-close": { action: "关闭临时窗口", resource: "temporary-window" },

@@ -7,7 +7,7 @@ use sha2::{Digest, Sha256};
 
 use crate::error::{codes, CoreError};
 
-pub const SCHEMA_VERSION: u32 = 21;
+pub const SCHEMA_VERSION: u32 = 22;
 
 /// 开发期某版曾将 `link_revision` 列直接写进 v14。仅兼容这一条已知校验和。
 pub const V14_WITH_LINK_REVISION_CHECKSUM: &str =
@@ -141,6 +141,11 @@ pub const MIGRATIONS: &[MigrationDef] = &[
         name: "temporary-window-groups",
         sql: include_str!("../../migrations/v21.sql"),
     },
+    MigrationDef {
+        version: 22,
+        name: "vps-vpn-deploy",
+        sql: include_str!("../../migrations/v22.sql"),
+    },
 ];
 
 pub fn sha256_hex(sql: &str) -> String {
@@ -152,7 +157,7 @@ pub fn get_schema_version(conn: &Connection) -> Result<u32, CoreError> {
     Ok(version)
 }
 
-/// 按顺序校验账本并执行尚未应用的迁移至 `SCHEMA_VERSION`（21）。
+/// 按顺序校验账本并执行尚未应用的迁移至 `SCHEMA_VERSION`（22）。
 pub fn apply_migrations(
     conn: &mut Connection,
     now_iso: &str,
@@ -335,6 +340,28 @@ mod tests {
             "5557ab711880986ee752b4f0612577b4a052e673a218f6553ff2bed4d87dc822",
         ),
     ];
+
+    #[test]
+    fn v21_upgrades_to_v22_without_rewriting_ledger() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(MIGRATION_LEDGER_SQL).unwrap();
+        for m in &MIGRATIONS[..21] {
+            conn.execute_batch(m.sql).unwrap();
+            conn.execute(
+                "INSERT INTO schema_migrations VALUES (?1,?2,?3,'then','previous')",
+                params![m.version, m.name, sha256_hex(m.sql)],
+            )
+            .unwrap();
+        }
+        conn.pragma_update(None, "user_version", 21).unwrap();
+        apply_migrations(&mut conn, "now", None).unwrap();
+        assert_eq!(get_schema_version(&conn).unwrap(), 22);
+        conn.execute("INSERT INTO vps_nodes(id,host,tag,created_at,updated_at) VALUES ('a','example.com','one','now','now')",[]).unwrap();
+        let status: String = conn
+            .query_row("SELECT verify_status FROM vps_nodes", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(status, "untested");
+    }
 
     #[test]
     fn all_19_migrations_match_node_checksums_byte_for_byte() {

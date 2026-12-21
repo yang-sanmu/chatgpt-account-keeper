@@ -25,6 +25,7 @@ import {
   AlertCircle,
   Wifi,
   WifiOff,
+  Server,
 } from "lucide-react";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { Button } from "@/components/ui/button";
@@ -48,6 +49,7 @@ const NAV_GROUPS: { label: string; items: NavItem[] }[] = [
       { id: "icloud", label: "iCloud 隐私邮箱", icon: Mail },
       { id: "operations", label: "任务", icon: ListTodo, showOpCount: true },
       { id: "history", label: "历史", icon: History },
+      { id: "vpsDeploy", label: "VPS 自建节点", icon: Server },
     ],
   },
   {

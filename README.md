@@ -4,6 +4,16 @@ ChatGPT 多账号的桌面管理与后台自动对话工具。每个账号使用
 
 > Windows、Linux x64、macOS Apple Silicon/Intel 均有独立发布门禁。正式安装包仅包含单进程 Tauri 桌面程序、内置 Rust 核心（`keeper-core`）、固定版本的 `mihomo` 代理内核与选择器配置。
 
+## 自建节点使用说明
+
+从「运行 → VPS 自建节点」进入。仅支持使用 systemd 的 Debian 11/12/13 和 Ubuntu 20.04/22.04/24.04，部署需要 root 或 sudo 权限，按向导在云安全组放行 SSH、VLESS 的 TCP 端口和 Hysteria2 的 UDP 端口。首次连接前从云控制台核对 SSH 主机公钥指纹。验机显示的是到 SSH 标识返回的总时间。启用 TUN 时需要可用的物理网卡和内置 mihomo，证书指纹只确认对端身份。
+
+SSH 登录可选择「私钥文件（含 .pem）」，加密私钥需填写口令。已配置 `~/.ssh/config` 的用户可用「本机 SSH 配置」选择主机，或输入别名、IP。向导识别普通 `Host` 条目中的 `HostName`、`User`、`Port` 和 `IdentityFile`，支持 `~/.ssh/` 路径。未指定私钥时依次查找 `id_ed25519`、`id_ecdsa`、`id_rsa`，使用首个存在的文件。此模式不执行外部 SSH 命令，不处理跳板机、`Include`、`Match` 或 ssh-agent。部署前请核对向导显示的目标地址与用户名。
+
+部署会通过 APT 安装依赖、替换 sing-box 服务配置和证书并按需放行 UFW 端口。已有主机可关闭 Swap、BBR 和日志限制。服务端启动或回环检查失败会尝试恢复原配置，已安装的软件及系统优化不会撤销。断网、强制退出或取消后先检查远程服务状态。仅外网复验失败时保留服务与部署凭据，可修正安全组后重新复验。
+
+换机克隆会让两台主机共用密钥。复验通过后在首次导入时选择接管母机，保留原代理 ID 和分组。删除本地记录不会关闭远端服务，请自行管理旧主机和密钥轮换。普通代理配置和导出文件含可用客户端凭据，切勿公开。同步 Clash 会重写 YAML 并备份原文件，请留意注释和格式变化。
+
 ## 架构
 
 ```text
@@ -18,7 +28,8 @@ ChatGPT Account Keeper（单进程）
 - **单进程托管**：管理端界面与 `KeeperCore` 运行在同一进程内。Tauri 把前端资源编进二进制，经自定义协议加载——**不监听任何管理端口，CSP 不允许任何远端源，且界面层永不直接访问 chatgpt.com**。访问 ChatGPT 是本机真实 Chrome 的职责。
 - **托盘常驻**：窗口隐藏到托盘仅执行 `window.hide()`，保留 WebView 与全部未保存编辑草稿；托盘菜单直接由 Rust 核心同步调度状态，后台自动对话、巡检和调度持续运行。
 - **进程树纳管**：Windows 宿主在创建受管子进程（Chrome/Edge/`mihomo`）时直接绑定创建时 Job Object（`KILL_ON_JOB_CLOSE`），宿主异常终止时系统内核自动回收整棵子孙进程树与代理内核，避免孤儿进程；macOS/Linux 通过独立进程组（PGID）在有序关闭时完整回收子孙进程。
-- **持久化与加密**：SQLite（WAL、外键、v1..v19 兼容迁移）与平台用户数据目录，兼容 0.2.x 既有库和加密字段（`ipc.key` 共享配置根 + HKDF-SHA256 / AES-256-GCM，坏钥或不可读一律 fail-closed 停写并提示恢复）。安装与更新不触碰用户 Profile 与数据库。
+- **持久化与加密**：SQLite（WAL、外键、v1..v22 兼容迁移）与平台用户数据目录，兼容 0.2.x 既有库和加密字段（`ipc.key` 共享配置根 + HKDF-SHA256 / AES-256-GCM，坏钥或不可读一律 fail-closed 停写并提示恢复）。安装与更新不触碰用户 Profile 与数据库。
+- **VPS 自建节点** 支持在自有或获授权的 Debian / Ubuntu 主机上部署 VLESS Reality 和 Hysteria2。可选择 SSH 向导或手动命令，支持复验、离线二维码、七份客户端配置和换机接管。请遵守所在地法规及服务商使用条款。
 - **浏览器**：只使用本机真实 Google Chrome（临时窗口可选本机 Edge）。未安装时返回稳定错误 `CHROME_NOT_FOUND` / `EDGE_NOT_FOUND`，不下载或回退自带 Chromium。
 - **自更新**：使用 Tauri updater 从公开 GitHub Releases 检查，默认只提醒，安装前在进程内执行排空预检、数据库预更新备份、SQLite WAL checkpoint 与受管进程释放，更新后自动恢复原调度启用状态。Linux 上仅 AppImage 参与应用内更新，deb/rpm 由发行版包管理器升级。
 

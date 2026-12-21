@@ -2,6 +2,17 @@
 // 稳定错误码是跨端诊断的关键标识，必须原样透出并提供明确指引
 
 export const ERROR_CODES = [
+  "VPS_HOST_KEY_UNTRUSTED",
+  "VPS_HOST_KEY_MISMATCH",
+  "VPS_SSH_AUTH_FAILED",
+  "VPS_SUDO_REQUIRED",
+  "VPS_UNSUPPORTED_OS",
+  "VPS_TCP_TLS_RST",
+  "VPS_DIRECT_BYPASS_UNAVAILABLE",
+  "VPS_CERT_MISMATCH",
+  "VPS_CONNECTION_REFUSED",
+  "VPS_INVALID_BANNER",
+  "VPS_DEPLOY_FAILED",
   "VALIDATION_FAILED",
   "NOT_FOUND",
   "RESOURCE_BUSY",
@@ -64,6 +75,8 @@ export const ERROR_MESSAGES: Record<string, string> = {
 };
 
 export const EVENT_NAMES = [
+  "vps.changed",
+  "vps.log",
   "account.changed",
   "account.removed",
   "accountStatus.changed",

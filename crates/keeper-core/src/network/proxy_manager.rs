@@ -7,6 +7,7 @@
 //! - 端口冲突自动向后让路（最多 12 段 × 1000），严禁按进程名强杀用户的 Clash Verge；
 //! - 测速与账号查询使用独立辅助边车，绝不打断承载浏览器流量的主边车。
 
+mod vps;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs;
@@ -485,6 +486,7 @@ impl ProxyManager {
         cache_dir: PathBuf,
         resource_root: PathBuf,
     ) -> Self {
+        vps::cleanup_stale(&cache_dir);
         Self {
             repo,
             data_dir,
@@ -2836,8 +2838,12 @@ impl ProxyManager {
         fs::create_dir_all(runtime_dir)
             .map_err(|e| CoreError::internal(format!("创建 {purpose} 运行目录失败：{e}")))?;
         let cfg_path = runtime_dir.join("config.yaml");
-        fs::write(&cfg_path, &cfg_yaml)
-            .map_err(|e| CoreError::internal(format!("写入 {purpose} 配置失败：{e}")))?;
+        if vps::is_probe_dir(runtime_dir) {
+            crate::vps::clash_pool::write_private(&cfg_path, cfg_yaml.as_bytes())?;
+        } else {
+            fs::write(&cfg_path, &cfg_yaml)
+                .map_err(|e| CoreError::internal(format!("写入 {purpose} 配置失败：{e}")))?;
+        }
 
         let proc = spawn_mihomo_sidecar(&bin, runtime_dir, &cfg_path)?;
         self.lock_runtime().aux_children.push(Arc::clone(&proc));

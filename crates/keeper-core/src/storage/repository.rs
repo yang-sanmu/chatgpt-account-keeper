@@ -1143,6 +1143,13 @@ impl KeeperRepository {
     }
 
     pub fn write_proxy_store(&mut self, data: &ProxyStoreSnapshot) -> Result<(), CoreError> {
+        self.write_proxy_store_with(data, |_| Ok(()))
+    }
+    pub(crate) fn write_proxy_store_with(
+        &mut self,
+        data: &ProxyStoreSnapshot,
+        apply: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<(), CoreError>,
+    ) -> Result<(), CoreError> {
         let mut seen_ids = HashSet::with_capacity(data.nodes.len());
         for node in &data.nodes {
             if node.id.is_empty() || !seen_ids.insert(node.id.as_str()) {
@@ -1282,6 +1289,7 @@ impl KeeperRepository {
             }
         }
 
+        apply(&tx)?;
         tx.commit()?;
         Ok(())
     }

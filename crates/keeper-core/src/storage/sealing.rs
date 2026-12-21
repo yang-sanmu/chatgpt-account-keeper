@@ -197,9 +197,12 @@ impl Drop for StagedMasterKey {
     }
 }
 
-/// 在已打开的 SQLite 连接上通过 `IMMEDIATE` 事务清空 4 类加密凭据列并立即提交。
+/// 在已打开的 SQLite 连接上通过 `IMMEDIATE` 事务清空加密凭据列并立即提交。
 pub fn clear_database_secrets_in_conn(conn: &mut Connection) -> Result<(), CoreError> {
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    if table_exists(&tx, "vps_nodes")? {
+        tx.execute("UPDATE vps_nodes SET sealed_deploy_secrets=NULL, sealed_ssh_secret=NULL,save_ssh_secret=0,deploy_status='draft',verify_status='untested',last_verify_json=NULL WHERE sealed_ssh_secret IS NOT NULL OR sealed_deploy_secrets IS NOT NULL",[])?;
+    }
     if table_exists(&tx, "account_plans")? {
         tx.execute(
             "UPDATE account_plans SET sealed_token = NULL WHERE sealed_token IS NOT NULL",
@@ -257,9 +260,13 @@ fn write_key_atomically(key_file: &Path) -> Result<MasterKey, CoreError> {
 }
 
 #[cfg(unix)]
-fn restrict_permissions(path: &Path) -> Result<(), CoreError> {
+pub(crate) fn restrict_permissions(path: &Path) -> Result<(), CoreError> {
     use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).map_err(|error| {
+    std::fs::set_permissions(
+        path,
+        std::fs::Permissions::from_mode(if path.is_dir() { 0o700 } else { 0o600 }),
+    )
+    .map_err(|error| {
         CoreError::new(
             codes::KEY_PERMISSION_FAILED,
             format!("无法限制主密钥文件权限（{}）：{error}", path.display()),
@@ -269,7 +276,7 @@ fn restrict_permissions(path: &Path) -> Result<(), CoreError> {
 }
 
 #[cfg(windows)]
-fn restrict_permissions(path: &Path) -> Result<(), CoreError> {
+pub(crate) fn restrict_permissions(path: &Path) -> Result<(), CoreError> {
     use std::ffi::c_void;
     use std::os::windows::ffi::OsStrExt;
 
@@ -332,7 +339,12 @@ fn restrict_permissions(path: &Path) -> Result<(), CoreError> {
         let explicit = EXPLICIT_ACCESS_W {
             grfAccessPermissions: FILE_ALL_ACCESS.0,
             grfAccessMode: SET_ACCESS,
-            grfInheritance: NO_INHERITANCE,
+            grfInheritance: if path.is_dir() {
+                windows::Win32::Security::OBJECT_INHERIT_ACE
+                    | windows::Win32::Security::CONTAINER_INHERIT_ACE
+            } else {
+                NO_INHERITANCE
+            },
             Trustee: TRUSTEE_W {
                 pMultipleTrustee: std::ptr::null_mut(),
                 MultipleTrusteeOperation: Default::default(),
@@ -437,9 +449,10 @@ pub fn unseal_secret(key: &[u8; 32], aad: &str, sealed: &str) -> Option<String> 
     String::from_utf8(buffer).ok()
 }
 
-/// 持有两组域分离密钥的封装器，绑定全部 4 种 AAD 规则。
+pub const VPS_SECRETS_INFO: &[u8] = b"keeper/vps-vpn-secrets/v1";
 #[derive(Clone)]
 pub struct SealingBox {
+    vps_secrets_key: [u8; 32],
     access_token_key: [u8; 32],
     mail_credentials_key: [u8; 32],
 }
@@ -453,9 +466,23 @@ impl fmt::Debug for SealingBox {
 impl SealingBox {
     pub fn from_master_key(master_key: &MasterKey) -> Self {
         Self {
+            vps_secrets_key: derive_sealing_key(master_key.as_str(), VPS_SECRETS_INFO),
             access_token_key: derive_sealing_key(master_key.as_str(), ACCOUNT_ACCESS_TOKEN_INFO),
             mail_credentials_key: derive_sealing_key(master_key.as_str(), MAIL_CREDENTIALS_INFO),
         }
+    }
+
+    pub fn seal_vps_ssh_secret(&self, id: &str, value: &str) -> Result<String, CoreError> {
+        seal_secret(&self.vps_secrets_key, &format!("vps:{id}:ssh"), value)
+    }
+    pub fn unseal_vps_ssh_secret(&self, id: &str, value: &str) -> Option<String> {
+        unseal_secret(&self.vps_secrets_key, &format!("vps:{id}:ssh"), value)
+    }
+    pub fn seal_vps_deploy_secrets(&self, id: &str, value: &str) -> Result<String, CoreError> {
+        seal_secret(&self.vps_secrets_key, &format!("vps:{id}:deploy"), value)
+    }
+    pub fn unseal_vps_deploy_secrets(&self, id: &str, value: &str) -> Option<String> {
+        unseal_secret(&self.vps_secrets_key, &format!("vps:{id}:deploy"), value)
     }
 
     pub fn seal_access_token(&self, account_id: &str, token: &str) -> Result<String, CoreError> {
@@ -591,6 +618,14 @@ mod tests {
         std::fs::remove_dir_all(&root).ok();
     }
 
+    #[test]
+    fn vps_aad_prevents_swapping_rows_or_columns() {
+        let b = SealingBox::from_master_key(&MasterKey::generate());
+        let s = b.seal_vps_ssh_secret("one", "test").unwrap();
+        assert_eq!(b.unseal_vps_ssh_secret("one", &s).as_deref(), Some("test"));
+        assert!(b.unseal_vps_ssh_secret("two", &s).is_none());
+        assert!(b.unseal_vps_deploy_secrets("one", &s).is_none());
+    }
     #[test]
     fn sealed_box_round_trips_all_four_domains_and_enforces_aad_isolation() {
         let key = MasterKey::generate();

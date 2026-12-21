@@ -9,6 +9,8 @@ Exact dependency versions are recorded in the workspace `Cargo.lock` (Rust core 
 | Component | Version | License | Source |
 | --- | --- | --- | --- |
 | mihomo | 1.19.29 | GPL-3.0 | https://github.com/MetaCubeX/mihomo/tree/v1.19.29 |
+| russh | 0.66.2 | Apache-2.0 | https://github.com/warp-tech/russh |
+| qrcode | 0.14.1 | MIT or Apache-2.0 | https://github.com/kennytm/qrcode-rust |
 | Tauri | 2.13 | Apache-2.0 or MIT | https://github.com/tauri-apps/tauri |
 | wry | 0.58 | Apache-2.0 or MIT | https://github.com/tauri-apps/wry |
 | tao | 0.38 | Apache-2.0 | https://github.com/tauri-apps/tao |
@@ -20,6 +22,8 @@ Exact dependency versions are recorded in the workspace `Cargo.lock` (Rust core 
 The Tauri application renders through the platform WebView rather than bundling a browser engine or JavaScript runtime: Microsoft Edge WebView2 on Windows (a Microsoft-distributed OS component), WKWebView on macOS, and WebKitGTK 4.1 on Linux (supplied by the distribution, declared as a package dependency). None of these is redistributed by this project.
 
 The exact `mihomo` GPL-3.0 license text and `runtime-versions.json` are installed under `licenses/`. Releases also attach the corresponding `mihomo` source archive. See `SOURCE.md` for source locations and build instructions.
+
+The optional VPS installer uses the SagerNet APT repository to install [sing-box](https://github.com/SagerNet/sing-box) on the selected remote host. The desktop package embeds the setup script. It does not distribute the sing-box executable. The TLS tests use [rcgen](https://github.com/rustls/rcgen) under MIT or Apache-2.0.
 
 ## Key license notices
 

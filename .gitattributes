@@ -2,3 +2,4 @@
 # for byte-exact SHA-256 checksums and drift-check tests on Windows.
 crates/keeper-core/migrations/*.sql text eol=lf
 app/src/ipc/coreBindings.ts text eol=lf
+crates/keeper-core/scripts/*.sh text eol=lf

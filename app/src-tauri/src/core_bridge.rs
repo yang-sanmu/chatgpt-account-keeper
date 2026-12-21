@@ -47,6 +47,10 @@ use keeper_core::paths::{
 };
 use keeper_core::runtime::{OperationDeclareOptions, OperationUpdate, TrackedOutcome};
 use keeper_core::storage::repository::now_iso;
+use keeper_core::vps::{
+    VpsArtifacts, VpsConfig, VpsImport, VpsList, VpsNode, VpsPoolPreview, VpsRender, VpsRun,
+    VpsSave, VpsStart,
+};
 use keeper_core::KeeperCore;
 use specta_typescript::Typescript;
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -847,6 +851,195 @@ fn emit_proxy_reference_accounts(
 #[specta::specta]
 pub fn core_network_get_capabilities() -> StrictNetworkCapabilitiesDto {
     get_strict_network_capabilities()
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn core_vps_list(state: State<'_, Arc<CoreState>>) -> Result<VpsList, ApiError> {
+    let core = state.require_core()?;
+    core.vps_list().await.map_err(ApiError::from)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn core_vps_save(
+    state: State<'_, Arc<CoreState>>,
+    input: VpsSave,
+) -> Result<VpsNode, ApiError> {
+    let core = state.require_core()?;
+    core.vps_save(input).map_err(ApiError::from)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn core_vps_remove(
+    state: State<'_, Arc<CoreState>>,
+    id: String,
+    remove_proxies: bool,
+) -> Result<(), ApiError> {
+    let core = state.require_core()?;
+    core.vps_remove(id, remove_proxies).map_err(ApiError::from)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn core_vps_trust_host_key(
+    state: State<'_, Arc<CoreState>>,
+    id: String,
+    nonce: String,
+    replace: bool,
+) -> Result<(), ApiError> {
+    let core = state.require_core()?;
+    core.vps_trust(id, nonce, replace).map_err(ApiError::from)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn core_vps_probe(
+    state: State<'_, Arc<CoreState>>,
+    input: VpsStart,
+) -> Result<OperationDto, ApiError> {
+    let core = state.require_core()?;
+    core.vps_start("probe", input, None).map_err(ApiError::from)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn core_vps_deploy(
+    state: State<'_, Arc<CoreState>>,
+    input: VpsStart,
+) -> Result<OperationDto, ApiError> {
+    let core = state.require_core()?;
+    core.vps_start("deploy", input, None)
+        .map_err(ApiError::from)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn core_vps_verify(
+    state: State<'_, Arc<CoreState>>,
+    input: VpsStart,
+) -> Result<OperationDto, ApiError> {
+    let core = state.require_core()?;
+    core.vps_start("verify", input, None)
+        .map_err(ApiError::from)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn core_vps_diagnose(
+    state: State<'_, Arc<CoreState>>,
+    input: VpsStart,
+) -> Result<OperationDto, ApiError> {
+    let core = state.require_core()?;
+    core.vps_start("diagnose", input, None)
+        .map_err(ApiError::from)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn core_vps_cancel_run(
+    state: State<'_, Arc<CoreState>>,
+    id: String,
+) -> Result<(), ApiError> {
+    let core = state.require_core()?;
+    core.vps_cancel(id);
+    Ok(())
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn core_vps_list_runs(
+    state: State<'_, Arc<CoreState>>,
+    id: String,
+) -> Result<Vec<VpsRun>, ApiError> {
+    let core = state.require_core()?;
+    core.vps_runs(id).map_err(ApiError::from)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn core_vps_render_artifacts(
+    state: State<'_, Arc<CoreState>>,
+    input: VpsRender,
+) -> Result<VpsArtifacts, ApiError> {
+    let core = state.require_core()?;
+    core.vps_render(input).map_err(ApiError::from)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn core_vps_read_clone_command(
+    state: State<'_, Arc<CoreState>>,
+    id: String,
+    confirmed: bool,
+) -> Result<String, ApiError> {
+    let core = state.require_core()?;
+    core.vps_clone_command(id, confirmed)
+        .map_err(ApiError::from)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn core_vps_export_artifacts(
+    state: State<'_, Arc<CoreState>>,
+    input: VpsRender,
+    folder: String,
+) -> Result<String, ApiError> {
+    let core = state.require_core()?;
+    core.vps_export(input, folder).map_err(ApiError::from)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn core_vps_import_to_proxies(
+    state: State<'_, Arc<CoreState>>,
+    input: VpsImport,
+) -> Result<OperationDto, ApiError> {
+    let core = state.require_core()?;
+    core.vps_start(
+        "import-proxy",
+        VpsStart {
+            id: input.id.clone(),
+            ..Default::default()
+        },
+        Some(input),
+    )
+    .map_err(ApiError::from)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn core_vps_clash_pool_preview(
+    state: State<'_, Arc<CoreState>>,
+    input: VpsRender,
+    folder: Option<String>,
+) -> Result<VpsPoolPreview, ApiError> {
+    let core = state.require_core()?;
+    core.vps_pool(input, folder, None).map_err(ApiError::from)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn core_vps_clash_pool_apply(
+    state: State<'_, Arc<CoreState>>,
+    input: VpsRender,
+    folder: Option<String>,
+    preview: VpsPoolPreview,
+) -> Result<VpsPoolPreview, ApiError> {
+    let core = state.require_core()?;
+    core.vps_pool(input, folder, Some(preview))
+        .map_err(ApiError::from)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn core_vps_manual(
+    state: State<'_, Arc<CoreState>>,
+    config: VpsConfig,
+) -> Result<String, ApiError> {
+    let core = state.require_core()?;
+    core.vps_manual(config).map_err(ApiError::from)
 }
 
 #[tauri::command]
@@ -3645,6 +3838,23 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
             core_update_settings,
             core_reset_key_and_secrets,
             core_network_get_capabilities,
+            core_vps_list,
+            core_vps_save,
+            core_vps_remove,
+            core_vps_trust_host_key,
+            core_vps_probe,
+            core_vps_deploy,
+            core_vps_verify,
+            core_vps_diagnose,
+            core_vps_cancel_run,
+            core_vps_list_runs,
+            core_vps_render_artifacts,
+            core_vps_read_clone_command,
+            core_vps_export_artifacts,
+            core_vps_import_to_proxies,
+            core_vps_clash_pool_preview,
+            core_vps_clash_pool_apply,
+            core_vps_manual,
             core_network_get_config,
             core_network_update_config,
             core_proxies_get_state,

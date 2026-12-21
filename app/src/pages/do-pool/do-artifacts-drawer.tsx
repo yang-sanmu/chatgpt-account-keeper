@@ -24,11 +24,13 @@ import { Check, Confirm, CopyButton, Field, attempt, selectClass } from "./share
 export function DoArtifactsDrawer({
   settings,
   droplets,
+  dataVersion,
   defaultClashPath,
   onClose,
 }: {
   settings: DoPoolSettings;
   droplets: DoDropletView[];
+  dataVersion: string;
   defaultClashPath: string | null;
   onClose: () => void;
 }) {
@@ -47,6 +49,7 @@ export function DoArtifactsDrawer({
   const [groupName, setGroupName] = useState(settings.dedicatedGroupName);
 
   const [artifacts, setArtifacts] = useState<DoPoolArtifacts | null>(null);
+  const [refreshing, setRefreshing] = useState(true);
   const [error, setError] = useState("");
   const [ipFormat, setIpFormat] = useState<"plain" | "clash" | "csv">("plain");
   const [jsonMode, setJsonMode] = useState<"masked" | "delivery" | "full">("masked");
@@ -76,27 +79,35 @@ export function DoArtifactsDrawer({
   );
 
   useEffect(() => {
-    setFullJsonText(null);
-    setJsonMode((prev) => (prev === "full" ? "masked" : prev));
-  }, [batchTag]);
-
-  useEffect(() => {
     let alive = true;
+    // [B15] 筛选条件或后台实例/账号/预设变更时立即失效旧结果与已解锁完整 JSON，防止复制陈旧 IP/配置
+    setArtifacts(null);
+    setFullJsonText(null);
+    setSyncPreview(null);
+    setJsonMode((prev) => (prev === "full" ? "masked" : prev));
+    setRefreshing(true);
     setError("");
     const timer = setTimeout(() => {
       void agentCall("doPool.renderArtifacts", { input: renderInput })
         .then((res) => {
-          if (alive) setArtifacts(res);
+          if (alive) {
+            setArtifacts(res);
+            setRefreshing(false);
+          }
         })
         .catch((e) => {
-          if (alive) setError(e instanceof Error ? e.message : "生成交付配置失败");
+          if (alive) {
+            setArtifacts(null);
+            setRefreshing(false);
+            setError(e instanceof Error ? e.message : "生成交付配置失败");
+          }
         });
     }, 180);
     return () => {
       alive = false;
       clearTimeout(timer);
     };
-  }, [renderInput]);
+  }, [renderInput, dataVersion]);
 
   const ipContent =
     ipFormat === "plain"
@@ -201,7 +212,7 @@ export function DoArtifactsDrawer({
                 <CopyButton text={artifacts?.clashScript ?? ""} label="复制完整脚本" />
               </div>
               <pre className="scroll-slim max-h-64 overflow-auto rounded-control bg-sunken p-3 font-mono text-xs">
-                {artifacts?.clashScript || "加载中…"}
+                {artifacts?.clashScript || (refreshing ? "正在生成最新交付脚本…" : "(当前无法生成脚本)")}
               </pre>
 
               <div className="space-y-2.5 rounded-control border border-subtle bg-sunken/50 p-3">
@@ -298,7 +309,7 @@ export function DoArtifactsDrawer({
                 <CopyButton text={ipContent} label="复制列表" />
               </div>
               <pre className="scroll-slim max-h-80 overflow-auto rounded-control bg-sunken p-3 font-mono text-xs">
-                {ipContent || "(当前没有可导出的公网 IP)"}
+                {ipContent || (refreshing ? "正在刷新公网 IP 列表…" : "(当前没有可导出的公网 IP)")}
               </pre>
             </TabsContent>
 
@@ -322,6 +333,7 @@ export function DoArtifactsDrawer({
                   <Button
                     size="sm"
                     variant={jsonMode === "full" ? "danger" : "outline"}
+                    disabled={refreshing || !artifacts}
                     onClick={() => {
                       if (fullJsonText) {
                         setJsonMode("full");
@@ -341,7 +353,7 @@ export function DoArtifactsDrawer({
                 </p>
               )}
               <pre className="scroll-slim max-h-80 overflow-auto rounded-control bg-sunken p-3 font-mono text-xs">
-                {jsonContent || "加载中…"}
+                {jsonContent || (refreshing ? "正在刷新 JSON 清单…" : "(当前无可用 JSON)")}
               </pre>
             </TabsContent>
 
@@ -351,7 +363,7 @@ export function DoArtifactsDrawer({
                 <CopyButton text={artifacts?.shadowrocketLinks ?? ""} label="复制全部链接" />
               </div>
               <pre className="scroll-slim max-h-80 overflow-auto rounded-control bg-sunken p-3 font-mono text-xs break-all whitespace-pre-wrap">
-                {artifacts?.shadowrocketLinks || "(暂无可生成链接)"}
+                {artifacts?.shadowrocketLinks || (refreshing ? "正在刷新链接…" : "(暂无可生成链接)")}
               </pre>
             </TabsContent>
           </div>

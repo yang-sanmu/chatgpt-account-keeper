@@ -273,6 +273,7 @@ pub struct DoPoolBuildSnapshotsInput {
 #[serde(rename_all = "camelCase")]
 pub struct DoPoolUpInput {
     pub account_ids: Vec<String>,
+    pub count_mode: String, // "per_account" | "total" | "uniform"
     pub count_per_account: u32,
     pub total_count: u32,
     pub tag: Option<String>,
@@ -287,6 +288,7 @@ pub struct DoPoolUpInput {
 #[cfg_attr(feature = "specta", derive(specta::Type))]
 #[serde(rename_all = "camelCase")]
 pub struct DoPoolDownInput {
+    pub mode: String, // "by_tag" | "by_droplets"
     pub account_ids: Vec<String>,
     pub tag: Option<String>,
     pub droplets: Vec<DoDropletRef>,

@@ -50,13 +50,17 @@ pub(crate) fn compute_preset_key_fingerprint(
     vless_port: u16,
     hy2_port: u16,
     sni_domain: &str,
+    uuid: &str,
+    hy2_pass: &str,
     reality_public_key: &str,
     reality_short_id: &str,
     cert_fingerprint: &str,
 ) -> String {
     let material = format!(
-        "{vless_port}|{hy2_port}|{}|{reality_public_key}|{reality_short_id}|{cert_fingerprint}",
-        sni_domain.trim().to_ascii_lowercase()
+        "{vless_port}|{hy2_port}|{}|{}|{}|{reality_public_key}|{reality_short_id}|{cert_fingerprint}",
+        sni_domain.trim().to_ascii_lowercase(),
+        uuid.trim(),
+        hy2_pass.trim(),
     );
     hex::encode(Sha256::digest(material.as_bytes()))
 }
@@ -179,6 +183,8 @@ pub(crate) fn generate_local_preset_material(
         vless_port,
         hy2_port,
         &sni,
+        &uuid,
+        &hy2_pass,
         &reality_public_key,
         &reality_short_id,
         &cert_fingerprint,
@@ -280,6 +286,8 @@ pub(crate) fn validate_and_normalize_manual_material(
         vless_port,
         hy2_port,
         &sni,
+        &uuid,
+        &hy2_pass,
         &reality_public_key,
         &reality_short_id,
         &cert_fingerprint,

@@ -703,6 +703,7 @@ export type DoPoolClashSyncPreview = {
 };
 
 export type DoPoolDownInput = {
+	mode: string,
 	accountIds: string[],
 	tag: string | null,
 	droplets: DoDropletRef[],
@@ -857,6 +858,7 @@ export type DoPoolSyncInput = {
 
 export type DoPoolUpInput = {
 	accountIds: string[],
+	countMode: string,
 	countPerAccount: number,
 	totalCount: number,
 	tag: string | null,

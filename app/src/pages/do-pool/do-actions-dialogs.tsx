@@ -39,15 +39,34 @@ export function DoUpDialog({
     activeAccounts.filter((a) => a.enabled).map((a) => a.id),
   );
   const [mode, setMode] = useState<"per_account_cfg" | "total" | "uniform">("per_account_cfg");
-  const [totalCount, setTotalCount] = useState(40);
-  const [countPerAccount, setCountPerAccount] = useState(settings.defaultCount);
-  const [tag, setTag] = useState(settings.defaultTag);
+  const [totalCountText, setTotalCountText] = useState("40");
+  const [countPerAccountText, setCountPerAccountText] = useState(() =>
+    String(settings.defaultCount || 10),
+  );
   const [cloudInitOverride, setCloudInitOverride] = useState<"account" | "cloud_init" | "snapshot">("account");
   const [autoImport, setAutoImport] = useState(false);
   const [importHy2, setImportHy2] = useState(false);
   const [autoSyncClash, setAutoSyncClash] = useState(false);
   const [clashSyncMode, setClashSyncMode] = useState<"full" | "ips_only">("full");
   const [submitting, setSubmitting] = useState(false);
+
+  const parsePositiveInt = (raw: string, min: number, max: number): number | null => {
+    const trimmed = raw.trim();
+    if (!/^\d+$/.test(trimmed)) return null;
+    const n = Number(trimmed);
+    if (!Number.isSafeInteger(n) || n < min || n > max) return null;
+    return n;
+  };
+  const parsedTotal =
+    mode === "total" ? parsePositiveInt(totalCountText, 1, 2000) : null;
+  const parsedUniform =
+    mode === "uniform" ? parsePositiveInt(countPerAccountText, 1, 500) : null;
+  const countError =
+    mode === "total" && parsedTotal === null
+      ? "计划总台数须为 1~2000 之间的正整数"
+      : mode === "uniform" && parsedUniform === null
+        ? "每号创建台数须为 1~500 之间的正整数"
+        : "";
 
   const toggle = (id: string) =>
     setSelectedIds((prev) =>
@@ -59,14 +78,19 @@ export function DoUpDialog({
       notify.warning("请至少选择一个已配置 Token 的启用账号");
       return;
     }
+    if (countError) {
+      notify.warning(countError);
+      return;
+    }
     setSubmitting(true);
     try {
       await agentCall("doPool.up", {
         input: {
           accountIds: selectedIds,
-          countPerAccount: mode === "uniform" ? countPerAccount : 0,
-          totalCount: mode === "total" ? totalCount : 0,
-          tag: tag.trim() || null,
+          countMode: mode === "per_account_cfg" ? "per_account" : mode,
+          countPerAccount: mode === "uniform" ? (parsedUniform ?? 0) : 0,
+          totalCount: mode === "total" ? (parsedTotal ?? 0) : 0,
+          tag: null,
           useCloudInitOverride:
             cloudInitOverride === "account"
               ? null
@@ -162,38 +186,48 @@ export function DoUpDialog({
               </select>
             </Field>
             {mode === "total" ? (
-              <Field label="计划总台数">
+              <Field label="计划总台数" hint="1~2000">
                 <Input
                   type="number"
                   className="tabular"
                   min={1}
                   max={2000}
-                  value={totalCount}
-                  onChange={(e) => setTotalCount(Number(e.target.value))}
+                  value={totalCountText}
+                  onChange={(e) => setTotalCountText(e.target.value)}
                 />
+                {countError && (
+                  <p role="alert" className="text-[11px] text-danger">
+                    {countError}
+                  </p>
+                )}
               </Field>
             ) : mode === "uniform" ? (
-              <Field label="每号创建台数">
+              <Field label="每号创建台数" hint="1~500">
                 <Input
                   type="number"
                   className="tabular"
                   min={1}
                   max={500}
-                  value={countPerAccount}
-                  onChange={(e) => setCountPerAccount(Number(e.target.value))}
+                  value={countPerAccountText}
+                  onChange={(e) => setCountPerAccountText(e.target.value)}
                 />
+                {countError && (
+                  <p role="alert" className="text-[11px] text-danger">
+                    {countError}
+                  </p>
+                )}
               </Field>
             ) : (
-              <Field label="池标签 (Tag)">
-                <Input value={tag} onChange={(e) => setTag(e.target.value)} />
+              <Field label="受管池标签 (Tag)" hint="全局统一">
+                <Input value={settings.defaultTag} disabled readOnly />
               </Field>
             )}
           </div>
 
           <div className="grid grid-cols-2 gap-3">
             {mode !== "per_account_cfg" && (
-              <Field label="池标签 (Tag)">
-                <Input value={tag} onChange={(e) => setTag(e.target.value)} />
+              <Field label="受管池标签 (Tag)" hint="全局统一">
+                <Input value={settings.defaultTag} disabled readOnly />
               </Field>
             )}
             <Field label="镜像策略覆盖">
@@ -251,7 +285,10 @@ export function DoUpDialog({
           <Button variant="outline" onClick={onClose} disabled={submitting}>
             取消
           </Button>
-          <Button onClick={() => void handleStart()} disabled={submitting}>
+          <Button
+            onClick={() => void handleStart()}
+            disabled={submitting || selectedIds.length === 0 || Boolean(countError)}
+          >
             {submitting ? "提交中…" : "立即批量拉起"}
           </Button>
         </DialogFooter>
@@ -489,6 +526,7 @@ export function DoAccountRetireDialog({
     try {
       await agentCall("doPool.down", {
         input: {
+          mode: "by_tag",
           accountIds: [account.id],
           tag: null,
           droplets: [],

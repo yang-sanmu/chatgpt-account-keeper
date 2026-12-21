@@ -81,6 +81,7 @@ export function DoPoolPage() {
   const [artifactsOpen, setArtifactsOpen] = useState(false);
   const [downConfirm, setDownConfirm] = useState<{
     mode: "all" | "selected";
+    targets: { accountId: string; dropletId: string }[];
     includeTempMothers: boolean;
     removeImportedProxies: boolean;
   } | null>(null);
@@ -132,6 +133,7 @@ export function DoPoolPage() {
   }, [refresh]);
 
   const activeActions = state?.activeActions ?? [];
+  const isBuildingSnapshots = activeActions.includes("build-snapshots");
   useEffect(() => {
     if (activeActions.length === 0) return;
     const t = setInterval(() => void refresh(), 4000);
@@ -186,6 +188,26 @@ export function DoPoolPage() {
     [accounts],
   );
   const cost = formatCost(poolDroplets.length + tempMothers.length);
+  const artifactsDataVersion = useMemo(
+    () =>
+      JSON.stringify({
+        s: state?.settings.updatedAt ?? "",
+        p: presets.map((p) => [p.id, p.isActive, p.updatedAt, p.keyFingerprint]),
+        a: accounts.map((a) => [a.id, a.name, a.region, a.lifecycleStatus, a.updatedAt]),
+        d: droplets.map((d) => [
+          d.accountId,
+          d.dropletId,
+          d.status,
+          d.publicIpv4,
+          d.region,
+          d.batchTag,
+          d.presetId,
+          d.isTempMother,
+          d.syncedAt,
+        ]),
+      }),
+    [state?.settings.updatedAt, presets, accounts, droplets],
+  );
 
   const regions = useMemo(
     () => [...new Set(droplets.map((d) => d.region))].sort(),
@@ -367,7 +389,8 @@ export function DoPoolPage() {
           onClick={() =>
             setDownConfirm({
               mode: "all",
-              includeTempMothers: tempMothers.length > 0,
+              targets: [],
+              includeTempMothers: tempMothers.length > 0 && !isBuildingSnapshots,
               removeImportedProxies: true,
             })
           }
@@ -410,7 +433,16 @@ export function DoPoolPage() {
       </div>
 
       {/* 告警与进行中任务条 */}
-      {tempMothers.length > 0 && (
+      {tempMothers.length > 0 && isBuildingSnapshots && (
+        <div className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-control border border-accent/30 bg-accent-soft px-3 py-2 text-xs text-accent">
+          <span className="flex items-center gap-2">
+            <Loader2 className="size-4 animate-spin shrink-0" />
+            正在构建母机快照（当前 {tempMothers.length} 台临时母机正在初始化，快照完成后会自动销毁）。
+          </span>
+        </div>
+      )}
+
+      {tempMothers.length > 0 && !isBuildingSnapshots && (
         <div className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-control bg-warn-soft px-3 py-2 text-xs text-warn">
           <span className="flex items-center gap-2">
             <AlertTriangle className="size-4 shrink-0" />
@@ -423,6 +455,7 @@ export function DoPoolPage() {
               attempt(async () => {
                 await agentCall("doPool.down", {
                   input: {
+                    mode: "by_tag",
                     accountIds: [],
                     tag: "vpn-mother-tmp",
                     droplets: [],
@@ -773,13 +806,18 @@ export function DoPoolPage() {
                       <Button
                         size="sm"
                         variant="danger"
-                        onClick={() =>
+                        onClick={() => {
+                          if (selectedDropletRefs.length === 0) {
+                            notify.warning("请先选择至少一台需要销毁的实例");
+                            return;
+                          }
                           setDownConfirm({
                             mode: "selected",
+                            targets: [...selectedDropletRefs],
                             includeTempMothers: false,
                             removeImportedProxies: true,
-                          })
-                        }
+                          });
+                        }}
                       >
                         <Trash2 className="size-3.5" />
                         销毁选中 ({selectedDropletRefs.length})
@@ -929,6 +967,7 @@ export function DoPoolPage() {
                                     attempt(async () => {
                                       await agentCall("doPool.down", {
                                         input: {
+                                          mode: "by_droplets",
                                           accountIds: [],
                                           tag: null,
                                           droplets: [
@@ -1092,6 +1131,7 @@ export function DoPoolPage() {
         <DoArtifactsDrawer
           settings={state.settings}
           droplets={droplets}
+          dataVersion={artifactsDataVersion}
           defaultClashPath={state.defaultClashScriptPath}
           onClose={() => setArtifactsOpen(false)}
         />
@@ -1101,7 +1141,7 @@ export function DoPoolPage() {
         <Confirm
           title={
             downConfirm.mode === "selected"
-              ? `确认销毁选中的 ${selectedDropletRefs.length} 台实例？`
+              ? `确认销毁选中的 ${downConfirm.targets.length} 台实例？`
               : "确认一键销毁全部账号节点池实例停费？"
           }
           label="确认销毁停费"
@@ -1110,15 +1150,38 @@ export function DoPoolPage() {
           onConfirm={async () => {
             const cfg = downConfirm;
             setDownConfirm(null);
-            await agentCall("doPool.down", {
-              input: {
-                accountIds: [],
-                tag: null,
-                droplets: cfg.mode === "selected" ? selectedDropletRefs : [],
-                includeTempMothers: cfg.includeTempMothers,
-                removeImportedProxies: cfg.removeImportedProxies,
-              },
-            });
+            if (cfg.mode === "selected") {
+              const liveKeys = new Set(droplets.map((d) => dropletKey(d)));
+              const missing = cfg.targets.some(
+                (t) => !liveKeys.has(`${t.accountId}:${t.dropletId}`),
+              );
+              if (cfg.targets.length === 0 || missing) {
+                notify.warning("所选实例已发生变化或已移除，已取消本次销毁，请重新选择确认");
+                setSelectedDroplets([]);
+                return;
+              }
+              await agentCall("doPool.down", {
+                input: {
+                  mode: "by_droplets",
+                  accountIds: [],
+                  tag: null,
+                  droplets: cfg.targets,
+                  includeTempMothers: false,
+                  removeImportedProxies: cfg.removeImportedProxies,
+                },
+              });
+            } else {
+              await agentCall("doPool.down", {
+                input: {
+                  mode: "by_tag",
+                  accountIds: [],
+                  tag: null,
+                  droplets: [],
+                  includeTempMothers: cfg.includeTempMothers && !isBuildingSnapshots,
+                  removeImportedProxies: cfg.removeImportedProxies,
+                },
+              });
+            }
             setSelectedDroplets([]);
             setTab("logs");
             notify.success("已下发销毁停费任务，完成后将自动复核归零");
@@ -1126,13 +1189,18 @@ export function DoPoolPage() {
         >
           <p>
             {downConfirm.mode === "selected"
-              ? "将通过 DigitalOcean API 永久销毁所选实例，单台失败不会中断其余清理。"
+              ? `将通过 DigitalOcean API 永久销毁已锁定的 ${downConfirm.targets.length} 台实例，并在 5 秒后逐台复核状态。`
               : `将遍历全部已配置 Token 的 DO 账号，按标签「${state?.settings.defaultTag ?? "vpn-pool"}」精准销毁全部节点池实例（绝不误删母机快照），并在 5 秒后自动复核是否归零。`}
           </p>
           {downConfirm.mode === "all" && (
             <Check
-              label="同时清理残留临时母机（vpn-mother-tmp）"
-              checked={downConfirm.includeTempMothers}
+              label={
+                isBuildingSnapshots
+                  ? "同时清理残留临时母机（当前正在构建母机快照，暂不可选）"
+                  : "同时清理残留临时母机（vpn-mother-tmp）"
+              }
+              checked={downConfirm.includeTempMothers && !isBuildingSnapshots}
+              disabled={isBuildingSnapshots}
               set={(includeTempMothers) =>
                 setDownConfirm((p) => (p ? { ...p, includeTempMothers } : null))
               }

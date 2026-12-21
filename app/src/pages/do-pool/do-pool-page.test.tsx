@@ -4,10 +4,16 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { DoPoolArtifacts, DoPoolState } from "@/ipc/coreBindings";
 
 const mockAgentCall = vi.fn();
+let latestOnAgentEvent: ((e: { name: string; payload?: unknown }) => void) | null = null;
 
 vi.mock("@/ipc/bridge", () => ({
   agentCall: (...args: unknown[]) => mockAgentCall(...args),
-  subscribeTauriEvents: vi.fn(async () => []),
+  subscribeTauriEvents: vi.fn(
+    async (handlers: { onAgentEvent?: (e: { name: string; payload?: unknown }) => void }) => {
+      latestOnAgentEvent = handlers.onAgentEvent ?? null;
+      return [];
+    },
+  ),
 }));
 
 vi.mock("@tauri-apps/plugin-dialog", () => ({
@@ -141,6 +147,7 @@ const sampleArtifacts: DoPoolArtifacts = {
 
 describe("DoPoolPage", () => {
   beforeEach(() => {
+    latestOnAgentEvent = null;
     mockAgentCall.mockReset();
     mockAgentCall.mockImplementation(async (method: string) => {
       if (method === "doPool.state") return sampleState;
@@ -173,5 +180,124 @@ describe("DoPoolPage", () => {
 
     await user.click(screen.getByRole("tab", { name: /JSON 账号列表/ }));
     expect(await screen.findByText(/dop_v1_\*\*\*\*1234/)).toBeInTheDocument();
+  });
+
+  it("[B01] freezes selected targets and aborts destroy if target disappears before confirm", async () => {
+    let currentState = sampleState;
+    mockAgentCall.mockImplementation(async (method: string) => {
+      if (method === "doPool.state") return currentState;
+      if (method === "doPool.renderArtifacts") return sampleArtifacts;
+      return null;
+    });
+
+    const user = userEvent.setup();
+    render(<DoPoolPage />);
+    await screen.findByText("do-sgp");
+
+    await user.click(screen.getByRole("tab", { name: /节点池实例/ }));
+    await screen.findByText("198.51.100.88");
+
+    // 勾选唯一实例并打开「销毁选中」确认框
+    const checkboxes = screen.getAllByRole("checkbox");
+    await user.click(checkboxes[1]!);
+    await user.click(screen.getByRole("button", { name: /销毁选中/ }));
+    expect(await screen.findByText("确认销毁选中的 1 台实例？")).toBeInTheDocument();
+
+    // 在用户点击确认前，后台同步使该实例消失
+    currentState = { ...sampleState, droplets: [] };
+    latestOnAgentEvent?.({ name: "doPool.changed", payload: {} });
+    await waitFor(() => {
+      expect(
+        mockAgentCall.mock.calls.filter(([m]) => m === "doPool.state").length,
+      ).toBeGreaterThanOrEqual(2);
+    });
+
+    // 点击确认：绝不允许下发空 droplets 的 doPool.down 退化为整池销毁
+    await user.click(screen.getByRole("button", { name: "确认销毁停费" }));
+    expect(mockAgentCall).not.toHaveBeenCalledWith("doPool.down", expect.anything());
+  });
+
+  it("[B08] rejects empty or zero totalCount in Up dialog instead of falling back to defaults", async () => {
+    const user = userEvent.setup();
+    render(<DoPoolPage />);
+    await screen.findByText("do-sgp");
+
+    await user.click(screen.getByRole("button", { name: /批量拉起/ }));
+    expect(await screen.findByText("批量拉起 DO 节点池")).toBeInTheDocument();
+
+    // 切换到「按账号顺序分配总台数」并清空输入框
+    const modeSelect = screen.getByDisplayValue("按各账号配置数量");
+    await user.selectOptions(modeSelect, "total");
+    const numInput = screen.getByDisplayValue("40");
+    await user.clear(numInput);
+
+    const submitBtn = screen.getByRole("button", { name: "立即批量拉起" });
+    expect(submitBtn).toBeDisabled();
+    expect(screen.getByRole("alert")).toHaveTextContent("1~2000");
+
+    await user.type(numInput, "0");
+    expect(submitBtn).toBeDisabled();
+
+    await user.clear(numInput);
+    await user.type(numInput, "12");
+    expect(submitBtn).toBeEnabled();
+    await user.click(submitBtn);
+
+    await waitFor(() => {
+      expect(mockAgentCall).toHaveBeenCalledWith("doPool.up", {
+        input: expect.objectContaining({
+          countMode: "total",
+          totalCount: 12,
+          countPerAccount: 0,
+          tag: null,
+        }),
+      });
+    });
+  });
+
+  it("[B15] invalidates stale artifacts and re-fetches when droplets change while drawer is open", async () => {
+    let currentState = sampleState;
+    let currentArtifacts = sampleArtifacts;
+    mockAgentCall.mockImplementation(async (method: string) => {
+      if (method === "doPool.state") return currentState;
+      if (method === "doPool.renderArtifacts") return currentArtifacts;
+      return null;
+    });
+
+    const user = userEvent.setup();
+    render(<DoPoolPage />);
+    await screen.findByText("do-sgp");
+
+    await user.click(screen.getByRole("button", { name: /交付配置/ }));
+    expect(await screen.findByText(/198\.51\.100\.88/)).toBeInTheDocument();
+    const callsBefore = mockAgentCall.mock.calls.filter(
+      ([m]) => m === "doPool.renderArtifacts",
+    ).length;
+
+    // 后台换 IP / 同步后公网 IP 变更，触发 doPool.changed
+    currentState = {
+      ...sampleState,
+      droplets: [
+        {
+          ...sampleState.droplets[0]!,
+          dropletId: "1002",
+          publicIpv4: "203.0.113.99",
+          syncedAt: "2026-12-21T02:00:00Z",
+        },
+      ],
+    };
+    currentArtifacts = {
+      ...sampleArtifacts,
+      ipsPlain: "203.0.113.99\n",
+      clashScript: 'function main(config) {\n  const poolIPs = [\n    "203.0.113.99",\n  ];\n  return config;\n}\n',
+    };
+    latestOnAgentEvent?.({ name: "doPool.changed", payload: {} });
+
+    await waitFor(() => {
+      expect(
+        mockAgentCall.mock.calls.filter(([m]) => m === "doPool.renderArtifacts").length,
+      ).toBeGreaterThan(callsBefore);
+    });
+    expect(await screen.findByText(/203\.0\.113\.99/)).toBeInTheDocument();
   });
 });

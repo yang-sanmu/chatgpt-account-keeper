@@ -91,6 +91,7 @@ impl DoApiClient {
         api_base: Option<&str>,
     ) -> Result<Self, CoreError> {
         let mut builder = reqwest::Client::builder()
+            .no_proxy()
             .timeout(Duration::from_secs(30))
             .connect_timeout(Duration::from_secs(15));
         if let Some(url) = proxy_url.filter(|s| !s.trim().is_empty()) {
@@ -285,6 +286,44 @@ impl DoApiClient {
                 .map(ToString::to_string);
         }
         Ok(all)
+    }
+
+    pub(crate) async fn get_droplet_optional(
+        &self,
+        droplet_id: i64,
+    ) -> Result<Option<DoApiDroplet>, CoreError> {
+        let url = self.resolve_url(&format!("/droplets/{droplet_id}"));
+        let resp = self
+            .http
+            .get(&url)
+            .bearer_auth(&self.token)
+            .header("Accept", "application/json")
+            .send()
+            .await
+            .map_err(|e| CoreError::proxy_unavailable(format!("请求 DigitalOcean API 失败：{e}")))?;
+        if resp.status() == StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        let status = resp.status();
+        let text = resp
+            .text()
+            .await
+            .map_err(|e| CoreError::internal(format!("读取 DigitalOcean 响应失败：{e}")))?;
+        if !status.is_success() {
+            return Err(CoreError::validation(format!(
+                "查询 Droplet {droplet_id} 失败（HTTP {}）",
+                status.as_u16()
+            )));
+        }
+        let val: Value = serde_json::from_str(&text)
+            .map_err(|e| CoreError::internal(format!("解析 DigitalOcean JSON 响应失败：{e}")))?;
+        let d = val
+            .get("droplet")
+            .cloned()
+            .ok_or_else(|| CoreError::internal("DO 响应缺少 droplet 字段"))?;
+        serde_json::from_value(d)
+            .map(Some)
+            .map_err(|e| CoreError::internal(format!("解析 Droplet 信息失败：{e}")))
     }
 
     pub(crate) async fn get_droplet(&self, droplet_id: i64) -> Result<DoApiDroplet, CoreError> {

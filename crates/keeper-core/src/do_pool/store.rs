@@ -229,6 +229,19 @@ impl KeeperRepository {
         if s.dedicated_group_name.chars().count() > 40 {
             return Err(CoreError::validation("独立策略组名称不能超过 40 个字符"));
         }
+        let prev_settings = self.do_pool_settings()?;
+        if prev_settings.default_tag != s.default_tag {
+            let active_pool_count: i64 = self.connection().query_row(
+                "SELECT COUNT(*) FROM do_droplets WHERE is_temp_mother = 0",
+                [],
+                |r| r.get(0),
+            )?;
+            if active_pool_count > 0 {
+                return Err(CoreError::conflict(
+                    "当前仍有受管节点池实例，请先停费归零后再修改默认池标签",
+                ));
+            }
+        }
         s.updated_at = now_iso();
 
         self.connection().execute(
@@ -463,6 +476,8 @@ impl KeeperRepository {
             node.config.vless_port,
             node.config.hy2_port,
             &sni,
+            &d.uuid,
+            &d.hy2_pass,
             &d.public_key,
             &d.short_id,
             &d.cert_fingerprint,
@@ -551,6 +566,21 @@ impl KeeperRepository {
 
     pub(crate) fn do_pool_remove_preset(&self, id: &str) -> Result<(), CoreError> {
         let target = self.do_pool_preset(id)?;
+        let ref_droplets: i64 = self.connection().query_row(
+            "SELECT COUNT(*) FROM do_droplets WHERE preset_id = ?1 AND is_temp_mother = 0",
+            [id],
+            |r| r.get(0),
+        )?;
+        let ref_snaps: i64 = self.connection().query_row(
+            "SELECT COUNT(*) FROM do_snapshots WHERE preset_id = ?1",
+            [id],
+            |r| r.get(0),
+        )?;
+        if ref_droplets > 0 || ref_snaps > 0 {
+            return Err(CoreError::conflict(format!(
+                "仍有 {ref_droplets} 台运行实例或 {ref_snaps} 个快照关联此预设，请先清理或重建后再删除"
+            )));
+        }
         let tx = self.connection().unchecked_transaction()?;
         tx.execute("DELETE FROM do_pool_presets WHERE id = ?1", [id])?;
         if target.is_active {
@@ -1105,20 +1135,74 @@ impl KeeperRepository {
         Ok(())
     }
 
+    /// 仅刷新指定账号的快照表（保留 preset 关联指纹），绝不触碰 `do_droplets` 缓存。
+    pub(crate) fn do_account_replace_snapshots(
+        &self,
+        account_id: &str,
+        snapshots: &[DoApiSnapshot],
+    ) -> Result<(), CoreError> {
+        let now = now_iso();
+        let tx = self.connection().unchecked_transaction()?;
+        let mut prev_snap_presets: HashMap<String, (Option<String>, Option<String>)> =
+            HashMap::new();
+        {
+            let mut stmt = tx.prepare(
+                "SELECT snapshot_id, preset_id, preset_key_fingerprint FROM do_snapshots WHERE account_id = ?1",
+            )?;
+            let rows = stmt.query_map([account_id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get(1)?, r.get(2)?))
+            })?;
+            for row in rows {
+                let (sid, pid, fp) = row?;
+                prev_snap_presets.insert(sid, (pid, fp));
+            }
+        }
+        tx.execute(
+            "DELETE FROM do_snapshots WHERE account_id = ?1",
+            [account_id],
+        )?;
+        for s in snapshots {
+            let (pid, fp) = prev_snap_presets
+                .get(&s.id)
+                .cloned()
+                .unwrap_or((None, None));
+            tx.execute(
+                "INSERT INTO do_snapshots(
+                    account_id, snapshot_id, name, regions_json, size_gb, min_disk_size,
+                    preset_id, preset_key_fingerprint, created_at, synced_at
+                 ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+                params![
+                    account_id,
+                    s.id,
+                    s.name,
+                    encode_json(&s.regions)?,
+                    s.size_gigabytes,
+                    s.min_disk_size,
+                    pid,
+                    fp,
+                    s.created_at,
+                    now,
+                ],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     pub(crate) fn do_tag_snapshot_preset(
         &self,
         account_id: &str,
         snapshot_name: &str,
         preset_id: &str,
         preset_key_fingerprint: &str,
-    ) -> Result<(), CoreError> {
-        self.connection().execute(
+    ) -> Result<usize, CoreError> {
+        let updated = self.connection().execute(
             "UPDATE do_snapshots
              SET preset_id = ?3, preset_key_fingerprint = ?4
              WHERE account_id = ?1 AND name = ?2",
             params![account_id, snapshot_name, preset_id, preset_key_fingerprint],
         )?;
-        Ok(())
+        Ok(updated)
     }
 
     pub(crate) fn do_remove_snapshot_cache(
@@ -1604,6 +1688,8 @@ impl KeeperRepository {
 
         if mode == "delivery" {
             let mut by_acc: HashMap<&str, Vec<&DoDropletView>> = HashMap::new();
+            let mut delivery_preset_ids: Vec<String> = Vec::new();
+            let mut seen_pids: HashSet<String> = HashSet::new();
             for d in &droplets {
                 if d.is_temp_mother {
                     continue;
@@ -1616,8 +1702,23 @@ impl KeeperRepository {
                         continue;
                     }
                 }
+                if let Some(ref pid) = d.preset_id {
+                    if seen_pids.insert(pid.clone()) {
+                        delivery_preset_ids.push(pid.clone());
+                    }
+                }
                 by_acc.entry(d.account_id.as_str()).or_default().push(d);
             }
+            if delivery_preset_ids.len() > 1 {
+                return Err(CoreError::validation(
+                    "当前筛选范围包含多套不同预设密钥的实例，请先按批次或账号筛选单一预设实例后再导出交付 JSON",
+                ));
+            }
+            let effective_preset = if let Some(pid) = delivery_preset_ids.first() {
+                self.do_pool_preset(pid).ok()
+            } else {
+                active_preset.clone()
+            };
             let accounts_out: Vec<Value> = filtered_accounts
                 .iter()
                 .map(|a| {
@@ -1653,7 +1754,7 @@ impl KeeperRepository {
                 "exportedAt": now_iso(),
                 "mode": "delivery",
                 "defaultTag": settings.default_tag,
-                "preset": active_preset.as_ref().map(|p| json!({
+                "preset": effective_preset.as_ref().map(|p| json!({
                     "name": p.name,
                     "vlessPort": p.vless_port,
                     "hy2Port": p.hy2_port,

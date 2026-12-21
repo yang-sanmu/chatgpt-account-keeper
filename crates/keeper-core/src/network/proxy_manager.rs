@@ -2941,7 +2941,7 @@ impl ProxyManager {
         .await
     }
 
-    async fn with_subscription_http_proxy<T, F, Fut>(
+    pub(crate) async fn with_subscription_http_proxy<T, F, Fut>(
         &self,
         target_url: &str,
         action: F,

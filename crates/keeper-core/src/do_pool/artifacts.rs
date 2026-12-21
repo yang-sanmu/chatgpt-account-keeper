@@ -412,7 +412,28 @@ impl KeeperCore {
             ));
         }
 
-        let resolved = repo.do_pool_active_preset_resolved(&self.sealing).ok();
+        let distinct_presets: Vec<String> = {
+            let mut seen = HashSet::new();
+            let mut list = Vec::new();
+            for d in &droplets {
+                if let Some(ref pid) = d.preset_id {
+                    if seen.insert(pid.clone()) {
+                        list.push(pid.clone());
+                    }
+                }
+            }
+            list
+        };
+        if distinct_presets.len() > 1 {
+            return Err(CoreError::validation(
+                "当前筛选范围包含多套不同预设密钥的实例，请先按批次或账号筛选单一预设实例后再交付",
+            ));
+        }
+        let resolved = if let Some(pid) = distinct_presets.first() {
+            Some(repo.do_pool_resolve_preset(pid, &self.sealing)?)
+        } else {
+            repo.do_pool_active_preset_resolved(&self.sealing).ok()
+        };
         let droplet_refs: Vec<&DoDropletView> = droplets.iter().collect();
         let clash_script = match &resolved {
             Some(r) => render_clash_override_script(&droplet_refs, r, &settings, &input)?,
@@ -633,10 +654,15 @@ impl KeeperCore {
             let (updated, var_name) = replace_ips_in_existing_script(text, &ips)?;
             (updated, Some(var_name))
         } else {
-            // 完整脚本模式必须存在激活预设
-            let _ = self
-                .lock_repo()?
-                .do_pool_active_preset_resolved(&self.sealing)?;
+            // 完整脚本模式必须能解析出单一有效预设（优先匹配筛选实例的实际预设，其次激活预设）
+            if artifacts
+                .clash_script
+                .starts_with("// 请先在「预设密钥」中")
+            {
+                return Err(CoreError::validation(
+                    "尚未激活预设密钥模板，请先在「预设密钥」中生成或导入",
+                ));
+            }
             (artifacts.clash_script, Some("poolIPs".into()))
         };
 

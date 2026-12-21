@@ -467,11 +467,7 @@ pub(crate) fn mask_do_token(token: &str) -> String {
     if trimmed.len() <= 10 {
         return "****".into();
     }
-    let prefix_len = if trimmed.starts_with("dop_v1_") {
-        7
-    } else {
-        4
-    };
+    let prefix_len = if trimmed.starts_with("dop_v1_") { 7 } else { 4 };
     let tail: String = trimmed
         .chars()
         .rev()

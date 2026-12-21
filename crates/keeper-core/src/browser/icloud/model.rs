@@ -304,14 +304,8 @@ impl IcloudStoredData {
         self.recent_deleted.retain(|item| {
             !(!id.is_empty() && item.id == id) && !item.email.eq_ignore_ascii_case(&email)
         });
-        self.recent_deleted.insert(
-            0,
-            RecentDeletedEmail {
-                id,
-                email,
-                at: now,
-            },
-        );
+        self.recent_deleted
+            .insert(0, RecentDeletedEmail { id, email, at: now });
         if self.recent_deleted.len() > MAX_RECENT_DELETED {
             self.recent_deleted.truncate(MAX_RECENT_DELETED);
         }
@@ -344,8 +338,7 @@ fn filter_emails_by_recent_deleted(
         .filter(|s| !s.is_empty())
         .collect();
     emails.retain(|row| {
-        !ids.contains(row.id.as_str())
-            && !addrs.contains(&row.email.trim().to_ascii_lowercase())
+        !ids.contains(row.id.as_str()) && !addrs.contains(&row.email.trim().to_ascii_lowercase())
     });
 }
 
@@ -899,7 +892,10 @@ mod tests {
         let max_allowed = (0..MAX_DELETE_BATCH)
             .map(|i| format!("u{i}@example.com"))
             .collect::<Vec<_>>();
-        assert_eq!(validate_delete_emails(&max_allowed).unwrap().len(), MAX_DELETE_BATCH);
+        assert_eq!(
+            validate_delete_emails(&max_allowed).unwrap().len(),
+            MAX_DELETE_BATCH
+        );
         let too_many = vec!["a@example.com".to_string(); MAX_DELETE_BATCH + 1];
         assert!(validate_delete_emails(&too_many).is_err());
     }
@@ -1030,8 +1026,10 @@ mod tests {
             compute_equivalent_account_keys("p203-maildomainws.icloud.com", "123"),
             vec![k_cn.clone()]
         );
-        assert!(!compute_equivalent_account_keys("p203-maildomainws.icloud.com.cn", "456")
-            .contains(&k_global));
+        assert!(
+            !compute_equivalent_account_keys("p203-maildomainws.icloud.com.cn", "456")
+                .contains(&k_global)
+        );
     }
 
     #[test]
@@ -1294,14 +1292,9 @@ mod tests {
         assert!(!deact_err.message.contains("创建限额"));
         assert_eq!(deact_err.retry_at, Some(now + HOUR_MS));
 
-        let del_429 = classify_icloud_failure_for_action(
-            Some("delete"),
-            Some(429),
-            None,
-            Some("180"),
-            now,
-        )
-        .unwrap();
+        let del_429 =
+            classify_icloud_failure_for_action(Some("delete"), Some(429), None, Some("180"), now)
+                .unwrap();
         assert_eq!(del_429.kind, "rate_limit");
         assert!(del_429.message.contains("删除邮箱请求过于频繁（429）"));
         assert_eq!(del_429.retry_at, Some(now + 180_000));

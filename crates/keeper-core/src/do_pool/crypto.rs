@@ -88,7 +88,9 @@ pub(crate) fn compute_cert_fingerprint_from_b64(cert_b64: &str) -> Result<String
     if !trimmed.starts_with("-----BEGIN CERTIFICATE-----")
         || !trimmed.ends_with("-----END CERTIFICATE-----")
     {
-        return Err(CoreError::validation("证书内容缺少标准 PEM CERTIFICATE 头尾"));
+        return Err(CoreError::validation(
+            "证书内容缺少标准 PEM CERTIFICATE 头尾",
+        ));
     }
     let body: String = trimmed
         .lines()
@@ -132,7 +134,9 @@ pub(crate) fn generate_local_preset_material(
         .trim_start_matches("http://")
         .to_ascii_lowercase();
     if !validate_domain(&sni) {
-        return Err(CoreError::validation("SNI 仅支持完整域名，例如 aws.amazon.com"));
+        return Err(CoreError::validation(
+            "SNI 仅支持完整域名，例如 aws.amazon.com",
+        ));
     }
     if vless_port == 0 || hy2_port == 0 {
         return Err(CoreError::validation("端口必须在 1–65535 之间"));

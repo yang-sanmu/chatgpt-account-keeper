@@ -112,7 +112,8 @@ impl DoPoolManager {
                     "已有正在运行的 DO 任务（{action}），请等待完成或先取消"
                 )));
             }
-            if (existing.is_write || is_write) && scopes_overlap(&existing.account_ids, &account_ids)
+            if (existing.is_write || is_write)
+                && scopes_overlap(&existing.account_ids, &account_ids)
             {
                 return Err(CoreError::conflict(format!(
                     "目标账号正被 DO 任务「{}」占用，请等待其结束或先取消",
@@ -327,9 +328,7 @@ impl KeeperCore {
         F: FnOnce(DoApiClient) -> Fut,
         Fut: Future<Output = Result<T, CoreError>>,
     {
-        let token = self
-            .lock_repo()?
-            .do_account_token(&acc.id, &self.sealing)?;
+        let token = self.lock_repo()?.do_account_token(&acc.id, &self.sealing)?;
         if api_base_override.is_some() {
             let client = DoApiClient::new(token, None, api_base_override)?;
             return action(client).await;
@@ -341,28 +340,30 @@ impl KeeperCore {
             }
             "inherit" => {
                 self.proxies()
-                    .with_subscription_http_proxy(DEFAULT_DO_API_BASE, move |proxy_url| async move {
-                        let client = DoApiClient::new(token, proxy_url.as_deref(), None)?;
-                        action(client).await
-                    })
+                    .with_subscription_http_proxy(
+                        DEFAULT_DO_API_BASE,
+                        move |proxy_url| async move {
+                            let client = DoApiClient::new(token, proxy_url.as_deref(), None)?;
+                            action(client).await
+                        },
+                    )
                     .await
             }
             _ => {
-                let proxy_url = if let Some(pid) =
-                    acc.proxy_id.as_deref().filter(|s| !s.trim().is_empty())
-                {
-                    self.proxies().ensure_running().await?;
-                    match self.proxies().proxy_for_node(Some(pid))? {
-                        Some(url) => Some(url),
-                        None => {
-                            return Err(CoreError::proxy_unavailable(
-                                "该 DO 账号绑定的出口代理不可用，请启用节点或切换 API 网络模式",
-                            ));
+                let proxy_url =
+                    if let Some(pid) = acc.proxy_id.as_deref().filter(|s| !s.trim().is_empty()) {
+                        self.proxies().ensure_running().await?;
+                        match self.proxies().proxy_for_node(Some(pid))? {
+                            Some(url) => Some(url),
+                            None => {
+                                return Err(CoreError::proxy_unavailable(
+                                    "该 DO 账号绑定的出口代理不可用，请启用节点或切换 API 网络模式",
+                                ));
+                            }
                         }
-                    }
-                } else {
-                    None
-                };
+                    } else {
+                        None
+                    };
                 let client = DoApiClient::new(token, proxy_url.as_deref(), None)?;
                 action(client).await
             }
@@ -384,8 +385,7 @@ impl KeeperCore {
         let proxy_nodes = repo.read_proxy_store()?.nodes;
         drop(repo);
 
-        let proxy_map: HashMap<&str, _> =
-            proxy_nodes.iter().map(|n| (n.id.as_str(), n)).collect();
+        let proxy_map: HashMap<&str, _> = proxy_nodes.iter().map(|n| (n.id.as_str(), n)).collect();
 
         let mut snap_count: HashMap<&str, u32> = HashMap::new();
         let mut snap_stale: HashMap<&str, bool> = HashMap::new();
@@ -488,7 +488,9 @@ impl KeeperCore {
         if !self.do_pool.active_actions().is_empty() {
             let prev = self.lock_repo()?.do_pool_settings()?;
             if prev.default_tag != settings.default_tag.trim() {
-                return Err(CoreError::conflict("有 DO 任务正在执行，请完成后再修改默认池标签"));
+                return Err(CoreError::conflict(
+                    "有 DO 任务正在执行，请完成后再修改默认池标签",
+                ));
             }
         }
         let saved = self.lock_repo()?.do_pool_save_settings(settings)?;
@@ -542,7 +544,9 @@ impl KeeperCore {
     pub fn do_pool_remove_preset(&self, id: String) -> Result<(), CoreError> {
         self.ensure_not_draining()?;
         if !self.do_pool.active_actions().is_empty() {
-            return Err(CoreError::conflict("有 DO 任务正在执行，请等待结束后再删除预设"));
+            return Err(CoreError::conflict(
+                "有 DO 任务正在执行，请等待结束后再删除预设",
+            ));
         }
         self.lock_repo()?.do_pool_remove_preset(&id)?;
         self.emit_do_pool_changed();
@@ -563,7 +567,10 @@ impl KeeperCore {
                 ));
             }
             let touches_credentials_or_lifecycle = input.clear_api_token
-                || input.api_token.as_deref().is_some_and(|s| !s.trim().is_empty())
+                || input
+                    .api_token
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty())
                 || input.lifecycle_status != prev.lifecycle_status;
             if touches_credentials_or_lifecycle && self.do_pool.is_account_busy(id) {
                 return Err(CoreError::new(
@@ -740,7 +747,8 @@ impl KeeperCore {
                     }
                     if let Ok(presets) = repo.do_pool_presets() {
                         for p in presets {
-                            if let Ok(resolved) = repo.do_pool_resolve_preset(&p.id, &core.sealing) {
+                            if let Ok(resolved) = repo.do_pool_resolve_preset(&p.id, &core.sealing)
+                            {
                                 secrets.push(resolved.secrets.private_key);
                                 secrets.push(resolved.secrets.hy2_pass);
                                 secrets.push(resolved.secrets.key_b64);
@@ -791,9 +799,15 @@ impl KeeperCore {
         input: DoPoolSyncInput,
     ) -> Result<OperationDto, CoreError> {
         let scope = account_scope_from_ids(&input.account_ids);
-        self.spawn_do_operation("sync", false, scope, None, move |core, logger, cancel| async move {
-            core.execute_do_sync(input, &logger, &cancel, None).await
-        })
+        self.spawn_do_operation(
+            "sync",
+            false,
+            scope,
+            None,
+            move |core, logger, cancel| async move {
+                core.execute_do_sync(input, &logger, &cancel, None).await
+            },
+        )
     }
 
     pub(crate) async fn execute_do_sync(
@@ -928,7 +942,10 @@ impl KeeperCore {
                     if let Ok(repo) = self.lock_repo() {
                         let _ = repo.do_account_save_sync_error(&acc.id, &e.message);
                     }
-                    logger.log(&format!("✗ [{}] 同步失败：{}", acc.name, e.message), "error");
+                    logger.log(
+                        &format!("✗ [{}] 同步失败：{}", acc.name, e.message),
+                        "error",
+                    );
                 }
             }
             logger.progress(
@@ -1270,7 +1287,10 @@ impl KeeperCore {
             }
             logger.progress(
                 "等待关机打快照",
-                &format!("已关机打快照 {off_count}/{}（第 {attempt} 次轮询）", jobs.len()),
+                &format!(
+                    "已关机打快照 {off_count}/{}（第 {attempt} 次轮询）",
+                    jobs.len()
+                ),
                 0.2 + 0.35 * (off_count as f64 / jobs.len() as f64),
             );
             if off_count >= jobs.len() {
@@ -1437,7 +1457,10 @@ impl KeeperCore {
             }
             logger.progress(
                 "等待快照完成",
-                &format!("快照完成进度 {done_count}/{}（第 {attempt} 次轮询）", jobs.len()),
+                &format!(
+                    "快照完成进度 {done_count}/{}（第 {attempt} 次轮询）",
+                    jobs.len()
+                ),
                 0.55 + 0.4 * (done_count as f64 / jobs.len() as f64),
             );
             if done_count >= jobs.len() {
@@ -1455,7 +1478,14 @@ impl KeeperCore {
                 String::new()
             }
         );
-        logger.log(&summary, if mother_cleanup_failed > 0 { "warn" } else { "info" });
+        logger.log(
+            &summary,
+            if mother_cleanup_failed > 0 {
+                "warn"
+            } else {
+                "info"
+            },
+        );
         if succeeded == 0 {
             return Err(CoreError::validation(summary));
         }
@@ -1566,14 +1596,15 @@ impl KeeperCore {
             }
             // 优先级：1. 明确匹配当前预设指纹 -> 2. 未记录指纹的外部快照 -> 全部过期则拒绝
             if let Some(exact) = candidates.iter().copied().find(|s| {
-                find_cached(&s.id).is_some_and(|c| {
-                    c.preset_key_fingerprint.is_some() && c.matches_active_preset
-                })
+                find_cached(&s.id)
+                    .is_some_and(|c| c.preset_key_fingerprint.is_some() && c.matches_active_preset)
             }) {
                 exact
-            } else if let Some(untagged) = candidates.iter().copied().find(|s| {
-                find_cached(&s.id).is_none_or(|c| c.preset_key_fingerprint.is_none())
-            }) {
+            } else if let Some(untagged) = candidates
+                .iter()
+                .copied()
+                .find(|s| find_cached(&s.id).is_none_or(|c| c.preset_key_fingerprint.is_none()))
+            {
                 untagged
             } else {
                 return Err(CoreError::validation(format!(
@@ -1612,9 +1643,15 @@ impl KeeperCore {
         // 入口快速校验 [B08] / [B03]
         self.validate_do_up_input(&input)?;
         let scope = account_scope_from_ids(&input.account_ids);
-        self.spawn_do_operation("up", true, scope, None, move |core, logger, cancel| async move {
-            core.execute_do_up(input, &logger, &cancel, None).await
-        })
+        self.spawn_do_operation(
+            "up",
+            true,
+            scope,
+            None,
+            move |core, logger, cancel| async move {
+                core.execute_do_up(input, &logger, &cancel, None).await
+            },
+        )
     }
 
     fn validate_do_up_input(&self, input: &DoPoolUpInput) -> Result<(), CoreError> {
@@ -1633,7 +1670,9 @@ impl KeeperCore {
             "per_account" => {}
             "total" => {
                 if !(1..=2000).contains(&input.total_count) {
-                    return Err(CoreError::validation("总台数模式下计划总台数需为 1–2000 的正整数"));
+                    return Err(CoreError::validation(
+                        "总台数模式下计划总台数需为 1–2000 的正整数",
+                    ));
                 }
             }
             "uniform" => {
@@ -1644,7 +1683,12 @@ impl KeeperCore {
             _ => return Err(CoreError::validation("不支持的拉起数量模式")),
         }
         let settings = self.lock_repo()?.do_pool_settings()?;
-        if let Some(custom_tag) = input.tag.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(custom_tag) = input
+            .tag
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             if custom_tag != settings.default_tag {
                 return Err(CoreError::validation(format!(
                     "批量拉起统一使用全局默认池标签「{}」，避免自定义标签实例在同步和停费时失联",
@@ -1973,13 +2017,8 @@ impl KeeperCore {
                             .collect();
                         if let Ok(repo) = self.lock_repo() {
                             for d in &matched {
-                                let _ = repo.do_upsert_droplet(
-                                    &aid,
-                                    d,
-                                    false,
-                                    pid.as_deref(),
-                                    use_ci,
-                                );
+                                let _ =
+                                    repo.do_upsert_droplet(&aid, d, false, pid.as_deref(), use_ci);
                             }
                         }
                         for d in matched {
@@ -2130,10 +2169,16 @@ impl KeeperCore {
         } else {
             account_scope_from_ids(&input.account_ids)
         };
-        self.spawn_do_operation("down", true, scope, None, move |core, logger, cancel| async move {
-            core.execute_do_down(input, &logger, &cancel, api_base_override.as_deref())
-                .await
-        })
+        self.spawn_do_operation(
+            "down",
+            true,
+            scope,
+            None,
+            move |core, logger, cancel| async move {
+                core.execute_do_down(input, &logger, &cancel, api_base_override.as_deref())
+                    .await
+            },
+        )
     }
 
     fn validate_do_down_input(&self, input: &DoPoolDownInput) -> Result<(), CoreError> {
@@ -2233,18 +2278,12 @@ impl KeeperCore {
                         Ok(()) => {
                             total_delete_sent += 1;
                             sent_targets.push((acc.clone(), did));
-                            logger.log(
-                                &format!("✓ [{}] 已下发销毁实例 {did}", acc.name),
-                                "info",
-                            );
+                            logger.log(&format!("✓ [{}] 已下发销毁实例 {did}", acc.name), "info");
                         }
                         Err(e) => {
                             failed_accounts += 1;
                             logger.log(
-                                &format!(
-                                    "✗ [{}] 销毁实例 {did} 失败：{}",
-                                    acc.name, e.message
-                                ),
+                                &format!("✗ [{}] 销毁实例 {did} 失败：{}", acc.name, e.message),
                                 "error",
                             );
                         }
@@ -2268,16 +2307,20 @@ impl KeeperCore {
                     match check {
                         Ok(None) => {
                             confirmed_keys.push((acc.id.clone(), did));
-                            if let Some(cached) = cached_droplets.iter().find(|x| {
-                                x.account_id == acc.id && x.droplet_id == did.to_string()
-                            }) {
+                            if let Some(cached) = cached_droplets
+                                .iter()
+                                .find(|x| x.account_id == acc.id && x.droplet_id == did.to_string())
+                            {
                                 confirmed_cached.push(cached.clone());
                             }
                         }
                         Ok(Some(_)) => {
                             still_present += 1;
                             logger.log(
-                                &format!("⚠ [{}] 复核实例 {did} 仍存在，已保留本地追踪记录", acc.name),
+                                &format!(
+                                    "⚠ [{}] 复核实例 {did} 仍存在，已保留本地追踪记录",
+                                    acc.name
+                                ),
                                 "warn",
                             );
                         }
@@ -2436,8 +2479,11 @@ impl KeeperCore {
                             );
                         } else {
                             total_delete_sent += cnt;
-                            let sent_ids: Vec<i64> =
-                                ds.into_iter().chain(tmps.into_iter()).map(|d| d.id).collect();
+                            let sent_ids: Vec<i64> = ds
+                                .into_iter()
+                                .chain(tmps.into_iter())
+                                .map(|d| d.id)
+                                .collect();
                             need_verify_accounts.push((acc.clone(), sent_ids));
                             logger.log(
                                 &format!("✓ [{}] 已一键下发销毁 {cnt} 台实例", acc.name),
@@ -2463,7 +2509,11 @@ impl KeeperCore {
 
             // [B04] 严格复核每个下发删除的账号（含临时母机），仅对已确认消失的实例清除缓存与代理
             if !need_verify_accounts.is_empty() {
-                logger.progress("复核归零", "等待 5 秒后自动复核全部受影响账号残留实例", 0.75);
+                logger.progress(
+                    "复核归零",
+                    "等待 5 秒后自动复核全部受影响账号残留实例",
+                    0.75,
+                );
                 tokio::time::sleep(verify_wait).await;
                 for (acc, sent_ids) in need_verify_accounts {
                     let tt = target_tag.clone();
@@ -2550,9 +2600,10 @@ impl KeeperCore {
                         );
                     }
                 }
-                Err(e) => {
-                    logger.log(&format!("⚠ 清理本程序关联代理节点失败：{}", e.message), "warn")
-                }
+                Err(e) => logger.log(
+                    &format!("⚠ 清理本程序关联代理节点失败：{}", e.message),
+                    "warn",
+                ),
             }
         }
 
@@ -2663,27 +2714,22 @@ impl KeeperCore {
 
         // [B11] 先按旧实例原始区域、镜像模式和预设完成前置校验，通过后再销毁旧机！
         let resolved_img = self
-            .with_do_client_for_account(
-                &settings,
-                &acc,
-                api_base_override,
-                |client| {
-                    let acc_c = acc.clone();
-                    let preset_c = target_preset.clone();
-                    let old_region = old_droplet.region.clone();
-                    let old_ci = old_droplet.use_cloud_init;
-                    async move {
-                        self.resolve_account_image_and_region(
-                            &acc_c,
-                            &client,
-                            preset_c.as_ref(),
-                            Some(old_ci),
-                            Some(&old_region),
-                        )
-                        .await
-                    }
-                },
-            )
+            .with_do_client_for_account(&settings, &acc, api_base_override, |client| {
+                let acc_c = acc.clone();
+                let preset_c = target_preset.clone();
+                let old_region = old_droplet.region.clone();
+                let old_ci = old_droplet.use_cloud_init;
+                async move {
+                    self.resolve_account_image_and_region(
+                        &acc_c,
+                        &client,
+                        preset_c.as_ref(),
+                        Some(old_ci),
+                        Some(&old_region),
+                    )
+                    .await
+                }
+            })
             .await?;
 
         let had_vless = old_droplet.imported_vless_node_id.is_some();
@@ -2724,9 +2770,12 @@ impl KeeperCore {
         let old_size = old_droplet.size_slug.clone();
 
         // 销毁旧机
-        self.with_do_client_for_account(&settings, &acc, api_base_override, move |client| async move {
-            client.delete_droplet(did).await
-        })
+        self.with_do_client_for_account(
+            &settings,
+            &acc,
+            api_base_override,
+            move |client| async move { client.delete_droplet(did).await },
+        )
         .await?;
 
         // [B12] 清理未被引用的旧代理；已被分组/窗口引用的旧代理保留其 ID 供新机原位接管！
@@ -2743,7 +2792,10 @@ impl KeeperCore {
         }
 
         logger.log(
-            &format!("[2/2] 同区（{}）补开 1 台新实例换 IP...", resolved_img.region),
+            &format!(
+                "[2/2] 同区（{}）补开 1 台新实例换 IP...",
+                resolved_img.region
+            ),
             "info",
         );
         let new_d = self
@@ -2752,7 +2804,14 @@ impl KeeperCore {
                 let image = resolved_img.image.clone();
                 async move {
                     let created = client
-                        .create_droplets(&[new_name], &region, &old_size, &image, &tags, ud.as_deref())
+                        .create_droplets(
+                            &[new_name],
+                            &region,
+                            &old_size,
+                            &image,
+                            &tags,
+                            ud.as_deref(),
+                        )
                         .await?;
                     created
                         .into_iter()
@@ -2827,10 +2886,7 @@ impl KeeperCore {
         // [B12] 若旧机已导入代理，将新 IP 原位接管原引用 ID（或重建未引用节点），并严格反馈失败
         if input.sync_imported_proxy && (had_vless || had_hy2) {
             let mut overrides = HashMap::new();
-            overrides.insert(
-                (acc.id.clone(), ready_droplet.id),
-                (carry_vless, carry_hy2),
-            );
+            overrides.insert((acc.id.clone(), ready_droplet.id), (carry_vless, carry_hy2));
             self.execute_do_import_proxies(
                 DoPoolImportProxiesInput {
                     droplets: vec![DoDropletRef {
@@ -2844,7 +2900,10 @@ impl KeeperCore {
                 cancel,
             )
             .await?;
-            logger.log("✓ 已同步更新本程序「分组与代理」并保留原分组/窗口绑定", "info");
+            logger.log(
+                "✓ 已同步更新本程序「分组与代理」并保留原分组/窗口绑定",
+                "info",
+            );
         }
 
         let summary = format!(
@@ -2889,7 +2948,9 @@ impl KeeperCore {
         cancel: &CancellationToken,
     ) -> Result<DoPoolImportProxiesResult, CoreError> {
         if !input.vless && !input.hy2 {
-            return Err(CoreError::validation("请至少选择一种导入协议（VLESS 或 Hy2）"));
+            return Err(CoreError::validation(
+                "请至少选择一种导入协议（VLESS 或 Hy2）",
+            ));
         }
         let (settings, all_droplets, active_preset_opt) = {
             let repo = self.lock_repo()?;
@@ -2907,7 +2968,9 @@ impl KeeperCore {
 
         let targets: Vec<DoDropletView> = all_droplets
             .into_iter()
-            .filter(|d| !d.is_temp_mother && d.public_ipv4.as_deref().is_some_and(|s| !s.is_empty()))
+            .filter(|d| {
+                !d.is_temp_mother && d.public_ipv4.as_deref().is_some_and(|s| !s.is_empty())
+            })
             .filter(|d| {
                 filter.is_empty()
                     || filter.contains(&(d.account_id.as_str(), d.droplet_id.as_str()))

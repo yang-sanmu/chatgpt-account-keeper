@@ -373,11 +373,10 @@ impl BrowserLauncher {
     pub async fn prepare_icloud_spec(
         &self,
         resource_id: &str,
-        profile_rel: &str,
+        profile: (&str, Option<PathBuf>),
         network_mode: &str,
         headless: bool,
         operation_id: Option<String>,
-        user_data_dir_override: Option<PathBuf>,
         cancel: &CancellationToken,
     ) -> Result<LaunchSpec, CoreError> {
         if self.is_shutting_down() {
@@ -387,8 +386,7 @@ impl BrowserLauncher {
                 false,
             ));
         }
-        let resource_id =
-            crate::browser::icloud::validate_icloud_resource_id(resource_id)?;
+        let resource_id = crate::browser::icloud::validate_icloud_resource_id(resource_id)?;
         if let Some(reason) = self.runs.is_quarantined(&resource_id) {
             return Err(CoreError::new(
                 codes::PROFILE_IN_USE,
@@ -397,6 +395,7 @@ impl BrowserLauncher {
             ));
         }
 
+        let (profile_rel, user_data_dir_override) = profile;
         let user_data_dir = match user_data_dir_override {
             Some(dir) => dir,
             None => resolve_icloud_profile_dir(&self.data_dir, profile_rel)?,
@@ -1270,7 +1269,15 @@ mod tests {
             validate_icloud_resource_id("icloud_us-1").unwrap(),
             "icloud_us-1"
         );
-        for bad_id in ["", " ", "icloud_", " icloud_a", "acc_1", "tmp_1", "icloud_a/b"] {
+        for bad_id in [
+            "",
+            " ",
+            "icloud_",
+            " icloud_a",
+            "acc_1",
+            "tmp_1",
+            "icloud_a/b",
+        ] {
             assert!(
                 validate_icloud_resource_id(bad_id).is_err(),
                 "expected error for {bad_id:?}"

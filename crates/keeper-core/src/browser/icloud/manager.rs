@@ -610,8 +610,7 @@ impl IcloudAccountWorker {
     fn persist_and_emit(&self) {
         {
             let guard = self.state.lock().unwrap();
-            let _ =
-                save_account_stored_data(&self.repo, &self.account_id, &guard.data, self.now());
+            let _ = save_account_stored_data(&self.repo, &self.account_id, &guard.data, self.now());
         }
         self.emit_changed();
         self.schedule_notify.notify_one();
@@ -1025,9 +1024,11 @@ impl IcloudAccountWorker {
         d.remove_recent_deleted_from_local();
 
         let pending_create_email = d.pending_create.as_ref().map(|p| p.email.clone());
-        let created = pending_create_email
-            .as_deref()
-            .is_some_and(|pe| effective_remote.iter().any(|r| r.email.eq_ignore_ascii_case(pe)));
+        let created = pending_create_email.as_deref().is_some_and(|pe| {
+            effective_remote
+                .iter()
+                .any(|r| r.email.eq_ignore_ascii_case(pe))
+        });
         let mut created_set: HashSet<String> = d
             .recent_submitted
             .iter()
@@ -1536,7 +1537,9 @@ impl IcloudAccountWorker {
             .as_ref()
             .is_some_and(|cur| Arc::ptr_eq(cur, target));
         let res = if matches {
-            self.close_browser(target).await.map(|_| json!({ "ok": true }))
+            self.close_browser(target)
+                .await
+                .map(|_| json!({ "ok": true }))
         } else {
             Ok(json!({ "ok": true }))
         };
@@ -2469,8 +2472,7 @@ impl IcloudAccountWorker {
                     &format!("开始删除 {total_count} 个邮箱"),
                 );
             }
-            if let Err(err) =
-                save_account_stored_data(&self.repo, &self.account_id, &st.data, now)
+            if let Err(err) = save_account_stored_data(&self.repo, &self.account_id, &st.data, now)
             {
                 st.data = prev_snapshot;
                 return Err(err);
@@ -2576,223 +2578,219 @@ impl IcloudAccountWorker {
             };
             let should_throttle = total > LARGE_BATCH_THRESHOLD;
             match evt {
-                    WorkerDeleteEvent::Syncing {
-                        account_id,
-                        display_name,
-                        total,
-                    } => {
-                        cb(IcloudDeleteProgress {
-                            state: None,
-                            stage: "syncing".into(),
-                            progress: 0.0,
-                            message: format!(
-                                "正在同步账号「{}」列表，准备删除 {} 个邮箱",
-                                display_name, total
-                            ),
-                            result: json!({
-                                "total": total,
-                                "processed": 0,
-                                "count": 0,
-                                "skipped": 0,
-                                "failed": 0,
-                                "remainingCount": total,
-                                "currentAccountId": account_id,
-                                "currentAccountName": display_name,
-                                "currentEmail": Value::Null,
-                            }),
-                            blocks_update: None,
-                        });
+                WorkerDeleteEvent::Syncing {
+                    account_id,
+                    display_name,
+                    total,
+                } => {
+                    cb(IcloudDeleteProgress {
+                        state: None,
+                        stage: "syncing".into(),
+                        progress: 0.0,
+                        message: format!(
+                            "正在同步账号「{}」列表，准备删除 {} 个邮箱",
+                            display_name, total
+                        ),
+                        result: json!({
+                            "total": total,
+                            "processed": 0,
+                            "count": 0,
+                            "skipped": 0,
+                            "failed": 0,
+                            "remainingCount": total,
+                            "currentAccountId": account_id,
+                            "currentAccountName": display_name,
+                            "currentEmail": Value::Null,
+                        }),
+                        blocks_update: None,
+                    });
+                }
+                WorkerDeleteEvent::Started {
+                    account_id,
+                    display_name,
+                    total,
+                } => {
+                    cb(IcloudDeleteProgress {
+                        state: None,
+                        stage: "deleting".into(),
+                        progress: 0.0,
+                        message: format!("开始在账号「{}」中删除 {} 个邮箱", display_name, total),
+                        result: json!({
+                            "total": total,
+                            "processed": 0,
+                            "count": 0,
+                            "skipped": 0,
+                            "failed": 0,
+                            "remainingCount": total,
+                            "currentAccountId": account_id,
+                            "currentAccountName": display_name,
+                            "currentEmail": Value::Null,
+                        }),
+                        blocks_update: None,
+                    });
+                }
+                WorkerDeleteEvent::ItemStarted {
+                    account_id,
+                    display_name,
+                    email,
+                    local_total,
+                    local_processed,
+                    local_count,
+                    local_skipped,
+                    local_failed,
+                } => {
+                    let attempted = local_processed + local_failed;
+                    if should_throttle && attempted > 0 && attempted < local_total {
+                        return;
                     }
-                    WorkerDeleteEvent::Started {
-                        account_id,
-                        display_name,
-                        total,
-                    } => {
-                        cb(IcloudDeleteProgress {
-                            state: None,
-                            stage: "deleting".into(),
-                            progress: 0.0,
-                            message: format!("开始在账号「{}」中删除 {} 个邮箱", display_name, total),
-                            result: json!({
-                                "total": total,
-                                "processed": 0,
-                                "count": 0,
-                                "skipped": 0,
-                                "failed": 0,
-                                "remainingCount": total,
-                                "currentAccountId": account_id,
-                                "currentAccountName": display_name,
-                                "currentEmail": Value::Null,
-                            }),
-                            blocks_update: None,
-                        });
+                    cb(IcloudDeleteProgress {
+                        state: None,
+                        stage: "deleting".into(),
+                        progress: if local_total == 0 {
+                            0.0
+                        } else {
+                            (attempted as f64 / local_total as f64).min(1.0)
+                        },
+                        message: format!(
+                            "正在删除 {} / {}（{}）：{}（已删 {}，跳过 {}）",
+                            (attempted + 1).min(local_total),
+                            local_total,
+                            display_name,
+                            email,
+                            local_count,
+                            local_skipped
+                        ),
+                        result: json!({
+                            "total": local_total,
+                            "processed": local_processed,
+                            "count": local_count,
+                            "skipped": local_skipped,
+                            "failed": local_failed,
+                            "remainingCount": local_total.saturating_sub(local_processed),
+                            "currentAccountId": account_id,
+                            "currentAccountName": display_name,
+                            "currentEmail": email,
+                        }),
+                        blocks_update: None,
+                    });
+                }
+                WorkerDeleteEvent::ItemResolved {
+                    account_id,
+                    display_name,
+                    local_total,
+                    local_processed,
+                    local_count,
+                    local_skipped,
+                    local_failed,
+                    ..
+                } => {
+                    let attempted = local_processed + local_failed;
+                    if should_throttle && attempted % 20 != 0 && attempted < local_total {
+                        return;
                     }
-                    WorkerDeleteEvent::ItemStarted {
-                        account_id,
-                        display_name,
-                        email,
-                        local_total,
-                        local_processed,
-                        local_count,
-                        local_skipped,
-                        local_failed,
-                    } => {
-                        let attempted = local_processed + local_failed;
-                        if should_throttle && attempted > 0 && attempted < local_total {
-                            return;
-                        }
-                        cb(IcloudDeleteProgress {
-                            state: None,
-                            stage: "deleting".into(),
-                            progress: if local_total == 0 {
-                                0.0
-                            } else {
-                                (attempted as f64 / local_total as f64).min(1.0)
-                            },
-                            message: format!(
-                                "正在删除 {} / {}（{}）：{}（已删 {}，跳过 {}）",
-                                (attempted + 1).min(local_total),
-                                local_total,
-                                display_name,
-                                email,
-                                local_count,
-                                local_skipped
-                            ),
-                            result: json!({
-                                "total": local_total,
-                                "processed": local_processed,
-                                "count": local_count,
-                                "skipped": local_skipped,
-                                "failed": local_failed,
-                                "remainingCount": local_total.saturating_sub(local_processed),
-                                "currentAccountId": account_id,
-                                "currentAccountName": display_name,
-                                "currentEmail": email,
-                            }),
-                            blocks_update: None,
-                        });
-                    }
-                    WorkerDeleteEvent::ItemResolved {
-                        account_id,
-                        display_name,
-                        local_total,
-                        local_processed,
-                        local_count,
-                        local_skipped,
-                        local_failed,
-                        ..
-                    } => {
-                        let attempted = local_processed + local_failed;
-                        if should_throttle && attempted % 20 != 0 && attempted < local_total {
-                            return;
-                        }
-                        cb(IcloudDeleteProgress {
-                            state: None,
-                            stage: "deleting".into(),
-                            progress: if local_total == 0 {
-                                0.0
-                            } else {
-                                (attempted as f64 / local_total as f64).min(1.0)
-                            },
-                            message: format!(
-                                "已处理 {} / {}（{}：已删 {}，跳过 {}）",
-                                local_processed,
-                                local_total,
-                                display_name,
-                                local_count,
-                                local_skipped
-                            ),
-                            result: json!({
-                                "total": local_total,
-                                "processed": local_processed,
-                                "count": local_count,
-                                "skipped": local_skipped,
-                                "failed": local_failed,
-                                "remainingCount": local_total.saturating_sub(local_processed),
-                                "currentAccountId": account_id,
-                                "currentAccountName": display_name,
-                                "currentEmail": Value::Null,
-                            }),
-                            blocks_update: None,
-                        });
-                    }
-                    WorkerDeleteEvent::ItemFailed {
-                        account_id,
-                        display_name,
-                        email,
-                        reason,
-                        local_total,
-                        local_processed,
-                        local_count,
-                        local_skipped,
-                        local_failed,
-                    } => {
-                        let attempted = local_processed + local_failed;
-                        cb(IcloudDeleteProgress {
-                            state: None,
-                            stage: "deleting".into(),
-                            progress: if local_total == 0 {
-                                0.0
-                            } else {
-                                (attempted as f64 / local_total as f64).min(1.0)
-                            },
-                            message: format!(
-                                "删除失败已跳过（{}）：{}（{}）",
-                                display_name, email, reason
-                            ),
-                            result: json!({
-                                "total": local_total,
-                                "processed": local_processed,
-                                "count": local_count,
-                                "skipped": local_skipped,
-                                "failed": local_failed,
-                                "remainingCount": local_total.saturating_sub(local_processed),
-                                "currentAccountId": account_id,
-                                "currentAccountName": display_name,
-                                "currentEmail": Value::Null,
-                            }),
-                            blocks_update: None,
-                        });
-                    }
-                    WorkerDeleteEvent::CooldownWaiting {
-                        account_id,
-                        display_name,
-                        retry_at,
-                        reason,
-                        local_total,
-                        local_processed,
-                        local_count,
-                        local_skipped,
-                        local_failed,
-                    } => {
-                        let attempted = local_processed + local_failed;
-                        cb(IcloudDeleteProgress {
-                            state: None,
-                            stage: "cooldown".into(),
-                            progress: if local_total == 0 {
-                                0.0
-                            } else {
-                                (attempted as f64 / local_total as f64).min(1.0)
-                            },
-                            message: format!(
-                                "账号「{}」触发限流，已进入冷却等待自动继续（{}）",
-                                display_name, reason
-                            ),
-                            result: json!({
-                                "total": local_total,
-                                "processed": local_processed,
-                                "count": local_count,
-                                "skipped": local_skipped,
-                                "failed": local_failed,
-                                "remainingCount": local_total.saturating_sub(local_processed),
-                                "currentAccountId": account_id,
-                                "currentAccountName": display_name,
-                                "currentEmail": Value::Null,
-                                "retryAt": retry_at,
-                            }),
-                            blocks_update: None,
-                        });
-                    }
+                    cb(IcloudDeleteProgress {
+                        state: None,
+                        stage: "deleting".into(),
+                        progress: if local_total == 0 {
+                            0.0
+                        } else {
+                            (attempted as f64 / local_total as f64).min(1.0)
+                        },
+                        message: format!(
+                            "已处理 {} / {}（{}：已删 {}，跳过 {}）",
+                            local_processed, local_total, display_name, local_count, local_skipped
+                        ),
+                        result: json!({
+                            "total": local_total,
+                            "processed": local_processed,
+                            "count": local_count,
+                            "skipped": local_skipped,
+                            "failed": local_failed,
+                            "remainingCount": local_total.saturating_sub(local_processed),
+                            "currentAccountId": account_id,
+                            "currentAccountName": display_name,
+                            "currentEmail": Value::Null,
+                        }),
+                        blocks_update: None,
+                    });
+                }
+                WorkerDeleteEvent::ItemFailed {
+                    account_id,
+                    display_name,
+                    email,
+                    reason,
+                    local_total,
+                    local_processed,
+                    local_count,
+                    local_skipped,
+                    local_failed,
+                } => {
+                    let attempted = local_processed + local_failed;
+                    cb(IcloudDeleteProgress {
+                        state: None,
+                        stage: "deleting".into(),
+                        progress: if local_total == 0 {
+                            0.0
+                        } else {
+                            (attempted as f64 / local_total as f64).min(1.0)
+                        },
+                        message: format!(
+                            "删除失败已跳过（{}）：{}（{}）",
+                            display_name, email, reason
+                        ),
+                        result: json!({
+                            "total": local_total,
+                            "processed": local_processed,
+                            "count": local_count,
+                            "skipped": local_skipped,
+                            "failed": local_failed,
+                            "remainingCount": local_total.saturating_sub(local_processed),
+                            "currentAccountId": account_id,
+                            "currentAccountName": display_name,
+                            "currentEmail": Value::Null,
+                        }),
+                        blocks_update: None,
+                    });
+                }
+                WorkerDeleteEvent::CooldownWaiting {
+                    account_id,
+                    display_name,
+                    retry_at,
+                    reason,
+                    local_total,
+                    local_processed,
+                    local_count,
+                    local_skipped,
+                    local_failed,
+                } => {
+                    let attempted = local_processed + local_failed;
+                    cb(IcloudDeleteProgress {
+                        state: None,
+                        stage: "cooldown".into(),
+                        progress: if local_total == 0 {
+                            0.0
+                        } else {
+                            (attempted as f64 / local_total as f64).min(1.0)
+                        },
+                        message: format!(
+                            "账号「{}」触发限流，已进入冷却等待自动继续（{}）",
+                            display_name, reason
+                        ),
+                        result: json!({
+                            "total": local_total,
+                            "processed": local_processed,
+                            "count": local_count,
+                            "skipped": local_skipped,
+                            "failed": local_failed,
+                            "remainingCount": local_total.saturating_sub(local_processed),
+                            "currentAccountId": account_id,
+                            "currentAccountName": display_name,
+                            "currentEmail": Value::Null,
+                            "retryAt": retry_at,
+                        }),
+                        blocks_update: None,
+                    });
+                }
             }
         }) as WorkerDeleteEventFn);
 
@@ -4268,7 +4266,7 @@ impl MultiDeleteSession {
 
 enum DeleteGate {
     Idle,
-    Deleting(MultiDeleteSession),
+    Deleting(Box<MultiDeleteSession>),
     RemovingAccount(usize),
 }
 
@@ -4338,18 +4336,19 @@ impl IcloudMultiManager {
         let launcher_for_factory = Arc::clone(&options.launcher);
         let data_dir_for_factory = options.data_dir.clone();
         let endpoints_for_factory = options.endpoints.clone();
-        let browser_factory: AccountBrowserFactoryFn = options.browser_factory.unwrap_or_else(|| {
-            Arc::new(move |account_id, profile_rel, hooks| {
-                Arc::new(CdpIcloudBrowser::new_for_account(
-                    Arc::clone(&launcher_for_factory),
-                    data_dir_for_factory.clone(),
-                    account_id.to_string(),
-                    profile_rel.to_string(),
-                    endpoints_for_factory.clone(),
-                    hooks,
-                ))
-            })
-        });
+        let browser_factory: AccountBrowserFactoryFn =
+            options.browser_factory.unwrap_or_else(|| {
+                Arc::new(move |account_id, profile_rel, hooks| {
+                    Arc::new(CdpIcloudBrowser::new_for_account(
+                        Arc::clone(&launcher_for_factory),
+                        data_dir_for_factory.clone(),
+                        account_id.to_string(),
+                        profile_rel.to_string(),
+                        endpoints_for_factory.clone(),
+                        hooks,
+                    ))
+                })
+            });
 
         let now = (clock)();
         let rows = match options.repo.lock() {
@@ -4408,9 +4407,8 @@ impl IcloudMultiManager {
         let account_id = row.id.clone();
         let profile_rel = row.profile_rel.clone();
         let factory_outer = Arc::clone(&self.browser_factory);
-        let worker_factory: BrowserFactoryFn = Arc::new(move |hooks| {
-            (factory_outer)(&account_id, &profile_rel, hooks)
-        });
+        let worker_factory: BrowserFactoryFn =
+            Arc::new(move |hooks| (factory_outer)(&account_id, &profile_rel, hooks));
 
         IcloudAccountWorker::new(IcloudAccountWorkerOptions {
             account_id: row.id,
@@ -4671,7 +4669,10 @@ impl IcloudMultiManager {
 
         let worker = self.get_worker(account_id)?;
         let purge_dir = if purge_profile {
-            Some(resolve_icloud_profile_dir(&self.data_dir, worker.profile_rel())?)
+            Some(resolve_icloud_profile_dir(
+                &self.data_dir,
+                worker.profile_rel(),
+            )?)
         } else {
             None
         };
@@ -5029,7 +5030,7 @@ impl IcloudMultiManager {
                     ));
                 }
                 DeleteGate::Idle => {
-                    *gate = DeleteGate::Deleting(MultiDeleteSession {
+                    *gate = DeleteGate::Deleting(Box::new(MultiDeleteSession {
                         cancel_flag: Arc::clone(&cancel_flag),
                         cancel_notify: Arc::clone(&cancel_notify),
                         cancel_requested: false,
@@ -5049,7 +5050,7 @@ impl IcloudMultiManager {
                         last_item_error: None,
                         on_progress: on_progress.clone(),
                         last_progress_emit: None,
-                    });
+                    }));
                 }
             }
         }
@@ -5406,10 +5407,7 @@ impl IcloudMultiManager {
                                     sess.failed
                                 )
                             } else {
-                                format!(
-                                    "开始在账号「{}」中删除 {} 个邮箱",
-                                    display_name, acc_total
-                                )
+                                format!("开始在账号「{}」中删除 {} 个邮箱", display_name, acc_total)
                             };
                         }
                         WorkerDeleteEvent::ItemStarted {
@@ -5570,11 +5568,8 @@ impl IcloudMultiManager {
                             force_emit = true;
                             sess.failed_emails.insert(email.clone());
                             sess.failed = sess.failed_emails.len();
-                            sess.last_item_error = Some((
-                                account_id.clone(),
-                                display_name.clone(),
-                                reason.clone(),
-                            ));
+                            sess.last_item_error =
+                                Some((account_id.clone(), display_name.clone(), reason.clone()));
                             sess.current_account_id = Some(account_id.clone());
                             sess.current_account_name = Some(display_name.clone());
                             sess.current_email = None;
@@ -5982,10 +5977,7 @@ impl IcloudMultiManager {
             }
         }
 
-        let account_results: Vec<Value> = account_results_by_idx
-            .into_iter()
-            .flatten()
-            .collect();
+        let account_results: Vec<Value> = account_results_by_idx.into_iter().flatten().collect();
         account_errors.sort_by_key(|(idx, _, _, _)| *idx);
 
         // 3. 排空/停机优先返回 CANCELLED 错误，并在退出前刷新一次包含完整 remainingEmails 的进度快照
@@ -6022,7 +6014,14 @@ impl IcloudMultiManager {
 
         // 4. 中途取消收口：保留全部未解决（含未开始与已失败）邮箱
         if cancel_flag.load(Ordering::SeqCst) {
-            let (total_count, total_skipped, total_failed, total_processed, remaining_emails, failed_emails) = {
+            let (
+                total_count,
+                total_skipped,
+                total_failed,
+                total_processed,
+                remaining_emails,
+                failed_emails,
+            ) = {
                 let gate = self.delete_gate.lock().unwrap();
                 if let DeleteGate::Deleting(ref sess) = *gate {
                     (
@@ -6137,7 +6136,11 @@ impl IcloudMultiManager {
                     remaining_emails.len(),
                     reasons.join("；")
                 );
-                (Some(first_aid), Some(first_aname), CoreError::internal(summary))
+                (
+                    Some(first_aid),
+                    Some(first_aname),
+                    CoreError::internal(summary),
+                )
             } else if let Some((aid, aname, reason)) = last_item_error {
                 let summary = format!(
                     "部分邮箱删除失败：已删除 {} 个，跳过 {} 个，剩余 {} 个失败（{}：{}）",
@@ -6222,7 +6225,8 @@ impl IcloudMultiManager {
 fn sorted_workers_snapshot(
     workers: &Arc<Mutex<BTreeMap<String, Arc<IcloudAccountWorker>>>>,
 ) -> Vec<Arc<IcloudAccountWorker>> {
-    let mut list: Vec<Arc<IcloudAccountWorker>> = workers.lock().unwrap().values().cloned().collect();
+    let mut list: Vec<Arc<IcloudAccountWorker>> =
+        workers.lock().unwrap().values().cloned().collect();
     list.sort_by(|a, b| {
         a.sort_order()
             .cmp(&b.sort_order())
@@ -6313,7 +6317,10 @@ fn clear_expired_cooldown(data: &mut IcloudStoredData, now: i64) {
 }
 
 fn can_auto_reconcile(data: &IcloudStoredData, cfg: &IcloudStoredConfig) -> bool {
-    cfg.enabled && !is_needs_login(data) && has_pending_reconcile(data) && data.next_run_at.is_some()
+    cfg.enabled
+        && !is_needs_login(data)
+        && has_pending_reconcile(data)
+        && data.next_run_at.is_some()
 }
 
 fn can_auto_schedule(data: &IcloudStoredData, cfg: &IcloudStoredConfig) -> bool {
@@ -6556,6 +6563,7 @@ mod tests {
     use crate::network::ProxyManager;
     use crate::storage::sealing::{MasterKey, SealingBox};
 
+    type DeleteScript = std::collections::VecDeque<Result<(), (IcloudError, bool)>>;
     type OnDeleteEnterFn = Arc<dyn Fn(&str) + Send + Sync>;
 
     struct MockRemote {
@@ -6572,7 +6580,7 @@ mod tests {
         hide_next_list_email: Option<String>,
         sync_error: Option<IcloudError>,
         sync_errors_queue: std::collections::VecDeque<IcloudError>,
-        delete_scripts: HashMap<String, std::collections::VecDeque<Result<(), (IcloudError, bool)>>>,
+        delete_scripts: HashMap<String, DeleteScript>,
         create_delay_ms: u64,
         sync_delay_ms: u64,
         delete_delay_ms: u64,
@@ -7889,7 +7897,10 @@ mod tests {
         );
         // 账号 2 仍能正常自动申请
         h.multi.tick_account(&acc2.account_id).await.unwrap();
-        assert_eq!(h.multi.account_state(&acc2.account_id).unwrap().status, "idle");
+        assert_eq!(
+            h.multi.account_state(&acc2.account_id).unwrap().status,
+            "idle"
+        );
         assert_eq!(
             h.remotes
                 .lock()
@@ -7906,7 +7917,11 @@ mod tests {
         let active_bg = Arc::new(AtomicUsize::new(0));
         let max_bg = Arc::new(AtomicUsize::new(0));
         now.fetch_add(3 * HOUR_MS, Ordering::SeqCst);
-        for aid in [ICLOUD_RESOURCE_ID, acc2.account_id.as_str(), acc3.account_id.as_str()] {
+        for aid in [
+            ICLOUD_RESOURCE_ID,
+            acc2.account_id.as_str(),
+            acc3.account_id.as_str(),
+        ] {
             let remotes = h.remotes.lock().unwrap();
             let mut r = remotes.get(aid).unwrap().lock().unwrap();
             r.create_delay_ms = 120;
@@ -7936,7 +7951,12 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(25)).await;
         // 手动 open 不走后台信号量
         h.multi.open(&acc4.account_id, None).await.unwrap();
-        assert!(h.multi.account_state(&acc4.account_id).unwrap().browser_open);
+        assert!(
+            h.multi
+                .account_state(&acc4.account_id)
+                .unwrap()
+                .browser_open
+        );
         // 打开浏览器的账号拒绝移除
         assert_eq!(
             h.multi
@@ -7968,7 +7988,10 @@ mod tests {
         std::fs::write(acc4_dir.join("marker.txt"), "ok").unwrap();
         let after_remove = h.multi.remove_account(&acc4.account_id, true).unwrap();
         assert_eq!(after_remove.accounts.len(), 3);
-        assert!(!acc4_dir.exists(), "purge_profile=true 必须清理磁盘 Profile 目录");
+        assert!(
+            !acc4_dir.exists(),
+            "purge_profile=true 必须清理磁盘 Profile 目录"
+        );
 
         // 6. 跨账号 update_local 按 account_id 分组落盘并推送单次 icloud.changed
         let mut rx = h.events_tx.subscribe();
@@ -8027,7 +8050,10 @@ mod tests {
                 changed_count += 1;
             }
         }
-        assert_eq!(changed_count, 1, "跨账号 update_local 应聚合推送一次 icloud.changed");
+        assert_eq!(
+            changed_count, 1,
+            "跨账号 update_local 应聚合推送一次 icloud.changed"
+        );
 
         h.multi.shutdown().await;
         let _ = std::fs::remove_dir_all(&h.dir);
@@ -8189,8 +8215,7 @@ mod tests {
             let patches = progresses.lock().unwrap();
             assert!(patches.iter().any(|p| {
                 p.result.get("currentAccountName").and_then(Value::as_str) == Some("国区账号")
-                    && p.result.get("currentEmail").and_then(Value::as_str)
-                        == Some("a1@icloud.com")
+                    && p.result.get("currentEmail").and_then(Value::as_str) == Some("a1@icloud.com")
             }));
             assert!(patches.iter().any(|p| {
                 p.result.get("currentAccountName").and_then(Value::as_str) == Some("美区账号")
@@ -8321,8 +8346,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn multi_manager_handles_sync_fault_tolerance_cancel_during_sync_atomicity_and_no_resurrection()
-    {
+    async fn multi_manager_handles_sync_fault_tolerance_cancel_during_sync_atomicity_and_no_resurrection(
+    ) {
         let now_val = 1_798_200_000_000i64;
         let now = Arc::new(AtomicI64::new(now_val));
         let repo = Arc::new(Mutex::new(
@@ -8371,9 +8396,26 @@ mod tests {
 
         // 1. 仅停止账号 A：账号 B 的 enabled 与 next_run_at 不受影响
         h.multi.stop(&acc_a.account_id).unwrap();
-        assert!(!h.multi.account_state(&acc_a.account_id).unwrap().config.enabled);
-        assert!(h.multi.account_state(&acc_b.account_id).unwrap().config.enabled);
-        assert!(h.multi.account_state(&acc_b.account_id).unwrap().next_run_at.is_some());
+        assert!(
+            !h.multi
+                .account_state(&acc_a.account_id)
+                .unwrap()
+                .config
+                .enabled
+        );
+        assert!(
+            h.multi
+                .account_state(&acc_b.account_id)
+                .unwrap()
+                .config
+                .enabled
+        );
+        assert!(h
+            .multi
+            .account_state(&acc_b.account_id)
+            .unwrap()
+            .next_run_at
+            .is_some());
 
         // 2. 跨账号 update_local 原子校验：B 的 ID 无效时，A 不得被部分写入
         let bad_update = h.multi.update_local(&IcloudLocalUpdateInput {
@@ -8458,7 +8500,10 @@ mod tests {
         let cancel_sync_res = h
             .multi
             .delete(
-                &["unmatched-1@icloud.com".into(), "unmatched-2@icloud.com".into()],
+                &[
+                    "unmatched-1@icloud.com".into(),
+                    "unmatched-2@icloud.com".into(),
+                ],
                 None,
                 None,
                 None,
@@ -8520,7 +8565,10 @@ mod tests {
         std::fs::create_dir_all(&dir_a).unwrap();
         std::fs::write(dir_a.join("keep.txt"), "keep").unwrap();
         h.multi.remove_account(&acc_a.account_id, false).unwrap();
-        assert!(dir_a.exists(), "purge_profile=false 必须保留磁盘 Profile 目录");
+        assert!(
+            dir_a.exists(),
+            "purge_profile=false 必须保留磁盘 Profile 目录"
+        );
         h.multi.remove_account(&acc_b.account_id, true).unwrap();
         assert!(h.multi.overview().accounts.is_empty());
         h.multi.shutdown().await;
@@ -8988,7 +9036,10 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         assert!(entered.load(Ordering::SeqCst), "调度器应已进入 tick 创建");
-        assert!(converged, "set_draining(true) 不得粗暴 abort 在途 tick，必须优雅收尾");
+        assert!(
+            converged,
+            "set_draining(true) 不得粗暴 abort 在途 tick，必须优雅收尾"
+        );
         assert!(
             worker_a.worker.lock().await.is_none(),
             "优雅收尾后不得泄漏 owned worker 浏览器句柄"
@@ -9026,13 +9077,18 @@ mod tests {
             let m = Arc::clone(&h.multi);
             let aid = acc_a.account_id.clone();
             rename_handles.push(tokio::task::spawn_blocking(move || {
-                m.rename_account(&aid, &format!("并发重命名-{idx}")).unwrap()
+                m.rename_account(&aid, &format!("并发重命名-{idx}"))
+                    .unwrap()
             }));
         }
         for handle in rename_handles {
             handle.await.unwrap();
         }
-        let mem_name = h.multi.account_state(&acc_a.account_id).unwrap().display_name;
+        let mem_name = h
+            .multi
+            .account_state(&acc_a.account_id)
+            .unwrap()
+            .display_name;
         let db_name = repo
             .lock()
             .unwrap()
@@ -9240,9 +9296,7 @@ mod tests {
                 "networkMode": "direct",
             });
             if let Some(s) = site {
-                v.as_object_mut()
-                    .unwrap()
-                    .insert("site".into(), json!(s));
+                v.as_object_mut().unwrap().insert("site".into(), json!(s));
             }
             v
         };
@@ -9287,11 +9341,7 @@ mod tests {
             remote.account_key = "different-account-key".into();
             remote.detected_site = Some("cn".into());
         }
-        let mismatch_err = h
-            .multi
-            .sync(&acc_cn.account_id, None)
-            .await
-            .unwrap_err();
+        let mismatch_err = h.multi.sync(&acc_cn.account_id, None).await.unwrap_err();
         assert!(mismatch_err.message.contains("不同的 Apple 账号"));
         let after_mismatch = h.multi.account_state(&acc_cn.account_id).unwrap();
         assert_eq!(
@@ -9500,7 +9550,7 @@ mod tests {
 
         let observed_peak = peak_in_flight.load(Ordering::SeqCst);
         assert!(
-            observed_peak >= 2 && observed_peak <= 6,
+            (2..=6).contains(&observed_peak),
             "8 个账号默认应并行执行且并发峰值不超过 6，实际峰值={observed_peak}"
         );
 
@@ -9606,10 +9656,7 @@ mod tests {
             );
             // 额外模拟一次无头浏览器断连（sync 首次断连 -> 自动重建浏览器后 sync 成功）
             // 注意：先建缓存 sync 后再注入，避免建缓存阶段消费
-            let mut remote_b = MockRemote::new(
-                "key-tol-b",
-                vec![mk_email("b-1", "b1@icloud.com")],
-            );
+            let mut remote_b = MockRemote::new("key-tol-b", vec![mk_email("b-1", "b1@icloud.com")]);
             remote_b.delete_delay_ms = 20;
 
             let mut remotes = h.remotes.lock().unwrap();
@@ -9669,7 +9716,11 @@ mod tests {
         assert_eq!(state_a.status, "idle", "单条失败核对后绝不得卡在 uncertain");
         assert!(worker_a.snapshot_stored_data().pending_delete.is_none());
         assert_eq!(
-            state_a.emails.iter().map(|e| e.email.as_str()).collect::<Vec<_>>(),
+            state_a
+                .emails
+                .iter()
+                .map(|e| e.email.as_str())
+                .collect::<Vec<_>>(),
             vec!["a3@icloud.com"]
         );
 
@@ -9728,8 +9779,18 @@ mod tests {
         assert_eq!(retry_res["ok"], true);
         assert_eq!(retry_res["count"], 2);
         assert_eq!(retry_res["remainingEmails"], json!([]));
-        assert!(h.multi.account_state(&acc_a.account_id).unwrap().emails.is_empty());
-        assert!(h.multi.account_state(&acc_b.account_id).unwrap().emails.is_empty());
+        assert!(h
+            .multi
+            .account_state(&acc_a.account_id)
+            .unwrap()
+            .emails
+            .is_empty());
+        assert!(h
+            .multi
+            .account_state(&acc_b.account_id)
+            .unwrap()
+            .emails
+            .is_empty());
 
         h.multi.shutdown().await;
         let _ = std::fs::remove_dir_all(&h.dir);
@@ -9825,7 +9886,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(cancel_res["cancelled"], true);
-        assert_eq!(cancel_res["failed"], 0, "取消期间的临时失败不应误记为永久失败");
+        assert_eq!(
+            cancel_res["failed"], 0,
+            "取消期间的临时失败不应误记为永久失败"
+        );
         assert_eq!(
             cancel_res["remainingEmails"],
             json!(["rf1@icloud.com", "rf2@icloud.com"])
@@ -9839,8 +9903,14 @@ mod tests {
             r.delete_scripts.insert(
                 "rf1@icloud.com".into(),
                 VecDeque::from([
-                    Err((IcloudError::new("service", "Apple 临时拒绝-具体原因"), false)),
-                    Err((IcloudError::new("service", "Apple 临时拒绝-具体原因"), false)),
+                    Err((
+                        IcloudError::new("service", "Apple 临时拒绝-具体原因"),
+                        false,
+                    )),
+                    Err((
+                        IcloudError::new("service", "Apple 临时拒绝-具体原因"),
+                        false,
+                    )),
                 ]),
             );
         }
@@ -9867,7 +9937,10 @@ mod tests {
         let last_item_patch = item_patches.lock().unwrap().last().cloned().unwrap();
         assert_eq!(last_item_patch.result["count"], 1);
         assert_eq!(last_item_patch.result["currentAccountId"], acc.account_id);
-        assert_eq!(last_item_patch.result["remainingEmails"], json!(["rf1@icloud.com"]));
+        assert_eq!(
+            last_item_patch.result["remainingEmails"],
+            json!(["rf1@icloud.com"])
+        );
 
         // 3. 周期核对（第 50 条后）遇到 auth 失败绝不得吞错，应及时停止并保留剩余第 51 条
         let mut batch_51_rows = Vec::with_capacity(51);
@@ -9893,8 +9966,7 @@ mod tests {
             let r_cb = Arc::clone(&r_arc);
             r_arc.lock().unwrap().on_delete_enter = Some(Arc::new(move |email| {
                 if email == "cp49@icloud.com" {
-                    r_cb
-                        .lock()
+                    r_cb.lock()
                         .unwrap()
                         .sync_errors_queue
                         .push_back(IcloudError::new("auth", "周期核对发现登录失效"));
@@ -9918,7 +9990,10 @@ mod tests {
         );
         let cp_last = cp_patches.lock().unwrap().last().cloned().unwrap();
         assert_eq!(cp_last.result["count"], 50);
-        assert_eq!(cp_last.result["remainingEmails"], json!(["cp50@icloud.com"]));
+        assert_eq!(
+            cp_last.result["remainingEmails"],
+            json!(["cp50@icloud.com"])
+        );
 
         h.multi.shutdown().await;
         let _ = std::fs::remove_dir_all(&h.dir);
@@ -9999,13 +10074,15 @@ mod tests {
         assert_eq!(res["count"], 3);
         assert_eq!(res["remainingEmails"], json!([]));
 
-        let recorded = patches.lock().unwrap();
-        let cd_patch = recorded
-            .iter()
-            .find(|p| p.stage == "cooldown")
-            .expect("冷却等待期间应推送 stage=cooldown 进度事件");
-        assert!(cd_patch.result["retryAt"].is_string());
-        assert_eq!(cd_patch.result["activeAccounts"][0]["stage"], "cooldown");
+        {
+            let recorded = patches.lock().unwrap();
+            let cd_patch = recorded
+                .iter()
+                .find(|p| p.stage == "cooldown")
+                .expect("冷却等待期间应推送 stage=cooldown 进度事件");
+            assert!(cd_patch.result["retryAt"].is_string());
+            assert_eq!(cd_patch.result["activeAccounts"][0]["stage"], "cooldown");
+        }
 
         // 1 次测试前同步 + 1 次批量删除首启 + 1 次冷却后重启 = 3 次 launch / close
         let (launches, closes) = {
@@ -10207,7 +10284,10 @@ mod tests {
             worker.snapshot_stored_data().pending_delete.is_none(),
             "服务端明确拒绝的限流错误应清除 pending_delete，避免落入 uncertain"
         );
-        assert_eq!(h.multi.account_state(&acc.account_id).unwrap().status, "cooldown");
+        assert_eq!(
+            h.multi.account_state(&acc.account_id).unwrap().status,
+            "cooldown"
+        );
 
         // 2. 零进展连续触发限流（如 24h 日上限）：最多自动等 DELETE_MAX_ZERO_PROGRESS_COOLDOWNS 次后熔断退出，且不落 uncertain
         {
@@ -10317,7 +10397,11 @@ mod tests {
         let worker = h.multi.get_worker(&acc.account_id).unwrap();
         // 先标好原始使用状态（unused / used），验证不会被滞后 /hme/list 破坏
         worker
-            .update_local_ids(&["gh-1".into(), "gh-3".into(), "gh-keep".into()], Some("unused"), None)
+            .update_local_ids(
+                &["gh-1".into(), "gh-3".into(), "gh-keep".into()],
+                Some("unused"),
+                None,
+            )
             .unwrap();
         worker
             .update_local_ids(&["gh-2".into()], Some("used"), None)
@@ -10401,12 +10485,10 @@ mod tests {
             2,
             "recent_deleted 墓碑应拦截滞后副本中短暂重现的已删邮箱"
         );
-        assert!(
-            !after_stale_sync
-                .emails
-                .iter()
-                .any(|e| e.email == "gh1@icloud.com" || e.email == "gh2@icloud.com")
-        );
+        assert!(!after_stale_sync
+            .emails
+            .iter()
+            .any(|e| e.email == "gh1@icloud.com" || e.email == "gh2@icloud.com"));
 
         // 3. 下一次 sync 远端读副本终于收敛（不再含 gh-1 / gh-2）：本地仍干净无 missing/unknown 残留
         {

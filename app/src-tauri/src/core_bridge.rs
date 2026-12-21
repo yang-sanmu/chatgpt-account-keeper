@@ -13,6 +13,15 @@ use keeper_core::browser::{
     is_terminal_login_status, IcloudDeleteProgress, LoginOptions, ICLOUD_RESOURCE_ID,
     ICLOUD_RESOURCE_PREFIX,
 };
+use keeper_core::do_pool::{
+    DoAccountBrowserOpenInput, DoAccountRemoveInput, DoAccountSave, DoPoolArtifacts,
+    DoPoolBuildSnapshotsInput, DoPoolClashSyncInput, DoPoolClashSyncPreview, DoPoolDownInput,
+    DoPoolExportBundleInput, DoPoolImportJsonInput, DoPoolImportJsonResult,
+    DoPoolImportProxiesInput, DoPoolJsonExportInput, DoPoolPreset, DoPoolPresetCloneVps,
+    DoPoolPresetCreateLocal, DoPoolPresetImportManual, DoPoolRecreateDropletInput,
+    DoPoolRenderInput, DoPoolSettings, DoPoolState, DoPoolSyncInput, DoPoolUpInput,
+    DoSnapshotDeleteInput,
+};
 use keeper_core::dto::{
     AccountCredentialsInput, AccountInspectInput, AccountPatch, AccountPlanQueryInput,
     AccountPromoQueryInput, AccountRefreshStatusInput, AccountReloginInput, AccountStatusResultDto,
@@ -47,15 +56,6 @@ use keeper_core::paths::{
 };
 use keeper_core::runtime::{OperationDeclareOptions, OperationUpdate, TrackedOutcome};
 use keeper_core::storage::repository::now_iso;
-use keeper_core::do_pool::{
-    DoAccountBrowserOpenInput, DoAccountRemoveInput, DoAccountSave, DoPoolArtifacts,
-    DoPoolBuildSnapshotsInput, DoPoolClashSyncInput, DoPoolClashSyncPreview, DoPoolDownInput,
-    DoPoolExportBundleInput, DoPoolImportJsonInput, DoPoolImportJsonResult,
-    DoPoolImportProxiesInput, DoPoolJsonExportInput, DoPoolPreset, DoPoolPresetCloneVps,
-    DoPoolPresetCreateLocal, DoPoolPresetImportManual, DoPoolRecreateDropletInput,
-    DoPoolRenderInput, DoPoolSettings, DoPoolState, DoPoolSyncInput, DoPoolUpInput,
-    DoSnapshotDeleteInput,
-};
 use keeper_core::vps::{
     VpsArtifacts, VpsConfig, VpsImport, VpsList, VpsNode, VpsPoolPreview, VpsRender, VpsRun,
     VpsSave, VpsStart,
@@ -1175,9 +1175,7 @@ pub async fn core_do_account_open_browser(
         false,
         Some("正在启动 DO 控制台浏览器".into()),
         move |op_id| async move {
-            let ok = core_bg
-                .do_account_open_browser(input, Some(op_id))
-                .await?;
+            let ok = core_bg.do_account_open_browser(input, Some(op_id)).await?;
             Ok(RemoveAccountResult { ok, profile: None })
         },
     ))

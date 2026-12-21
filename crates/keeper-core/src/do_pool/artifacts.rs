@@ -58,11 +58,7 @@ pub(crate) fn droplet_proxy_clients(
     }
     let p = &resolved.preset;
     let s = &resolved.secrets;
-    let suffix = ip
-        .split('.')
-        .skip(2)
-        .collect::<Vec<_>>()
-        .join(".");
+    let suffix = ip.split('.').skip(2).collect::<Vec<_>>().join(".");
     let region_upper = droplet.region.to_ascii_uppercase();
     let tag = format!("{prefix}-{region_upper}-{:02}({suffix})", index + 1);
     Some([
@@ -131,7 +127,12 @@ pub(crate) fn render_clash_override_script(
     let mut seen_ips = HashSet::new();
     let mut unique_nodes: Vec<(&str, &str, &str)> = Vec::new();
     for d in droplets {
-        if let Some(ip) = d.public_ipv4.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+        if let Some(ip) = d
+            .public_ipv4
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+        {
             if seen_ips.insert(ip.to_string()) {
                 unique_nodes.push((ip, d.region.as_str(), d.account_name.as_str()));
             }
@@ -184,7 +185,8 @@ pub(crate) fn render_clash_override_script(
     };
 
     let dedicated_group_block = if render.create_dedicated_group {
-        let gname_json = serde_json::to_string(group_name).unwrap_or_else(|_| "\"DO 节点池\"".into());
+        let gname_json =
+            serde_json::to_string(group_name).unwrap_or_else(|_| "\"DO 节点池\"".into());
         format!(
             r#"
   // 2.5 可选：创建或更新独立的 DO 节点池策略组
@@ -315,7 +317,11 @@ pub(crate) fn replace_ips_in_existing_script(
             "未在目标 Script.js 中找到 const mumbaiIPs / poolIPs / doPoolIPs = [...] 数组，请切换为「覆盖完整脚本」模式",
         ));
     };
-    let var_name = caps.get(2).map(|m| m.as_str()).unwrap_or("poolIPs").to_string();
+    let var_name = caps
+        .get(2)
+        .map(|m| m.as_str())
+        .unwrap_or("poolIPs")
+        .to_string();
     let new_items = if ips.is_empty() {
         "\n  ".to_string()
     } else {
@@ -327,7 +333,9 @@ pub(crate) fn replace_ips_in_existing_script(
                 .join("\n")
         )
     };
-    let updated = re.replace(content, format!("${{1}}{new_items}${{3}}")).into_owned();
+    let updated = re
+        .replace(content, format!("${{1}}{new_items}${{3}}"))
+        .into_owned();
     Ok((updated, var_name))
 }
 
@@ -361,7 +369,11 @@ impl KeeperCore {
         let droplets = {
             let all = repo.do_droplets_all()?;
             let filter_ids: HashSet<&str> = input.account_ids.iter().map(String::as_str).collect();
-            let bt = input.batch_tag.as_deref().map(str::trim).filter(|s| !s.is_empty());
+            let bt = input
+                .batch_tag
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
             all.into_iter()
                 .filter(|d| !d.is_temp_mother)
                 .filter(|d| filter_ids.is_empty() || filter_ids.contains(d.account_id.as_str()))
@@ -372,7 +384,12 @@ impl KeeperCore {
         let mut seen_ips = HashSet::new();
         let mut unique_ips = Vec::new();
         for d in &droplets {
-            if let Some(ip) = d.public_ipv4.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(ip) = d
+                .public_ipv4
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
                 if seen_ips.insert(ip.to_string()) {
                     unique_ips.push(ip.to_string());
                 }
@@ -397,7 +414,8 @@ impl KeeperCore {
             )
         };
 
-        let mut csv = String::from("ip,account,dropletName,region,size,batchTag,status,createdAt\n");
+        let mut csv =
+            String::from("ip,account,dropletName,region,size,batchTag,status,createdAt\n");
         for d in &droplets {
             csv.push_str(&format!(
                 "{},{},{},{},{},{},{},{}\n",
@@ -452,7 +470,12 @@ impl KeeperCore {
             let mut idx = 0usize;
             let mut seen = HashSet::new();
             for d in &droplets {
-                let Some(ip) = d.public_ipv4.as_deref().map(str::trim).filter(|v| !v.is_empty()) else {
+                let Some(ip) = d
+                    .public_ipv4
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                else {
                     continue;
                 };
                 if !seen.insert(ip.to_string()) {
@@ -460,7 +483,10 @@ impl KeeperCore {
                 }
                 idx += 1;
                 let suffix = ip.split('.').skip(2).collect::<Vec<_>>().join(".");
-                let tag = format!("{prefix}-{}-{idx:02}({suffix})", d.region.to_ascii_uppercase());
+                let tag = format!(
+                    "{prefix}-{}-{idx:02}({suffix})",
+                    d.region.to_ascii_uppercase()
+                );
                 sr_links.push(format!(
                     "vless://{}@{}:{}?encryption=none&flow=xtls-rprx-vision&security=reality&sni={}&fp=chrome&pbk={}&sid={}&type=tcp#{}-VLESS",
                     r.secrets.uuid,
@@ -553,10 +579,15 @@ impl KeeperCore {
         self.lock_repo()?.do_pool_export_json(&self.sealing, &input)
     }
 
-    pub fn do_pool_export_bundle(&self, input: DoPoolExportBundleInput) -> Result<String, CoreError> {
+    pub fn do_pool_export_bundle(
+        &self,
+        input: DoPoolExportBundleInput,
+    ) -> Result<String, CoreError> {
         self.ensure_not_draining()?;
         if input.include_full_accounts_json && !input.confirmed {
-            return Err(CoreError::validation("导出完整含密钥账号 JSON 必须确认风险"));
+            return Err(CoreError::validation(
+                "导出完整含密钥账号 JSON 必须确认风险",
+            ));
         }
         let base = PathBuf::from(input.folder.trim());
         if !base.is_absolute() || !base.is_dir() {
@@ -617,7 +648,9 @@ impl KeeperCore {
                 }
             })
             .or_else(default_clash_script_path)
-            .ok_or_else(|| CoreError::validation("无法定位 Clash Verge Rev Script.js 路径，请手动指定"))?;
+            .ok_or_else(|| {
+                CoreError::validation("无法定位 Clash Verge Rev Script.js 路径，请手动指定")
+            })?;
         if !target_path.is_absolute() {
             return Err(CoreError::validation("Clash Script.js 路径必须是绝对路径"));
         }
@@ -640,7 +673,11 @@ impl KeeperCore {
             Ok(m) if m.is_file() && m.len() <= 4_194_304 => {
                 Some(fs::read(&target_path).map_err(io_err)?)
             }
-            _ => return Err(CoreError::validation("目标 Script.js 必须是小于 4 MiB 的普通文件")),
+            _ => {
+                return Err(CoreError::validation(
+                    "目标 Script.js 必须是小于 4 MiB 的普通文件",
+                ))
+            }
         };
 
         let (output_content, matched_array_name) = if mode == "ips_only" {

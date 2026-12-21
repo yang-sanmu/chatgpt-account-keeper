@@ -205,7 +205,10 @@ fn store_import_export_and_clash_sync_preview_apply() {
     assert_eq!(state.accounts.len(), 2);
     assert_eq!(state.presets.len(), 1);
     assert_eq!(state.presets[0].reality_public_key, mat.reality_public_key);
-    assert_eq!(state.accounts[0].token_hint.as_deref(), Some("dop_v1_****1234"));
+    assert_eq!(
+        state.accounts[0].token_hint.as_deref(),
+        Some("dop_v1_****1234")
+    );
     assert_eq!(state.accounts[1].snapshot_mode, "cloud_init");
 
     // 脱敏 JSON 不得泄露真实 Token 或服务端私钥
@@ -249,7 +252,9 @@ fn store_import_export_and_clash_sync_preview_apply() {
             name: "vpn-do-1-001".into(),
             status: "active".into(),
             size_slug: "s-1vcpu-512mb-10gb".into(),
-            region: super::api::DoApiRegion { slug: "sgp1".into() },
+            region: super::api::DoApiRegion {
+                slug: "sgp1".into(),
+            },
             networks: super::api::DoApiNetworks {
                 v4: vec![super::api::DoApiNetworkV4 {
                     ip_address: "198.51.100.42".into(),
@@ -259,8 +264,14 @@ fn store_import_export_and_clash_sync_preview_apply() {
             tags: vec!["vpn-pool".into(), "batch-1221-1000".into()],
             created_at: Some("2026-12-21T02:00:00Z".into()),
         };
-        repo.do_upsert_droplet(&state.accounts[0].id, &d, false, Some(&state.presets[0].id), false)
-            .unwrap();
+        repo.do_upsert_droplet(
+            &state.accounts[0].id,
+            &d,
+            false,
+            Some(&state.presets[0].id),
+            false,
+        )
+        .unwrap();
     }
 
     let script_path = root.join("Script.js");
@@ -385,7 +396,10 @@ async fn mock_do_api_sync_up_import_and_down_cleanup_proxies() {
                     list.clear();
                     list.push(d1.clone());
                     list.push(d2.clone());
-                    ("202 Accepted", serde_json::json!({"droplets": [d1, d2]}).to_string())
+                    (
+                        "202 Accepted",
+                        serde_json::json!({"droplets": [d1, d2]}).to_string(),
+                    )
                 } else if method == "GET" && path.starts_with("/v2/droplets") {
                     if path.contains("vpn-mother-tmp") {
                         ("200 OK", r#"{"droplets":[]}"#.to_string())
@@ -397,7 +411,10 @@ async fn mock_do_api_sync_up_import_and_down_cleanup_proxies() {
                     droplets.lock().unwrap().clear();
                     ("204 No Content", String::new())
                 } else {
-                    ("404 Not Found", r#"{"id":"not_found","message":"unknown"}"#.to_string())
+                    (
+                        "404 Not Found",
+                        r#"{"id":"not_found","message":"unknown"}"#.to_string(),
+                    )
                 };
 
                 let resp = format!(
@@ -422,13 +439,20 @@ async fn mock_do_api_sync_up_import_and_down_cleanup_proxies() {
     // 直接用 DoApiClient 验证 sync / up / import / down 主链路
     let (settings, acc) = {
         let repo = core.lock_repo().unwrap();
-        (repo.do_pool_settings().unwrap(), repo.do_account_raw(&acc_id).unwrap())
+        (
+            repo.do_pool_settings().unwrap(),
+            repo.do_account_raw(&acc_id).unwrap(),
+        )
     };
-    let client = super::api::DoApiClient::new("dop_v1_mock_token_9999", None, Some(&api_base)).unwrap();
+    let client =
+        super::api::DoApiClient::new("dop_v1_mock_token_9999", None, Some(&api_base)).unwrap();
     let info = client.get_account().await.unwrap();
     let bal = client.get_balance_optional().await;
     assert_eq!(info.email.as_deref(), Some("mock@example.com"));
-    assert_eq!(bal.as_ref().and_then(|b| b.month_to_date_usage.as_deref()), Some("2.50"));
+    assert_eq!(
+        bal.as_ref().and_then(|b| b.month_to_date_usage.as_deref()),
+        Some("2.50")
+    );
 
     // 创建 2 台并入库
     let created = client
@@ -607,7 +631,9 @@ async fn b02_duplicate_external_proxy_not_hijacked_and_survives_down() {
         name: "vpn-do-b02-001".into(),
         status: "active".into(),
         size_slug: "s-1vcpu-512mb-10gb".into(),
-        region: super::api::DoApiRegion { slug: "sgp1".into() },
+        region: super::api::DoApiRegion {
+            slug: "sgp1".into(),
+        },
         networks: super::api::DoApiNetworks {
             v4: vec![super::api::DoApiNetworkV4 {
                 ip_address: "198.51.100.77".into(),
@@ -624,7 +650,13 @@ async fn b02_duplicate_external_proxy_not_hijacked_and_survives_down() {
     }
 
     // 先手工写入一条与该实例 VLESS 完全一致的外部自定义代理
-    let droplet_view = core.lock_repo().unwrap().do_droplets_all().unwrap().pop().unwrap();
+    let droplet_view = core
+        .lock_repo()
+        .unwrap()
+        .do_droplets_all()
+        .unwrap()
+        .pop()
+        .unwrap();
     let resolved = core
         .lock_repo()
         .unwrap()
@@ -636,18 +668,20 @@ async fn b02_duplicate_external_proxy_not_hijacked_and_survives_down() {
         let mut repo = core.lock_repo().unwrap();
         let mut store = repo.read_proxy_store().unwrap();
         let id = crate::network::custom_proxy::custom_config_node_id(&vless_raw);
-        store.nodes.push(crate::network::connection_mode::StoredProxyNode {
-            id: id.clone(),
-            sort_order: 0,
-            name: "原有手工 VLESS".into(),
-            custom_name: Some("原有手工 VLESS".into()),
-            source_id: None,
-            port_slot: None,
-            raw: vless_raw,
-            enabled: true,
-            missing: false,
-            direct_outbound: true,
-        });
+        store
+            .nodes
+            .push(crate::network::connection_mode::StoredProxyNode {
+                id: id.clone(),
+                sort_order: 0,
+                name: "原有手工 VLESS".into(),
+                custom_name: Some("原有手工 VLESS".into()),
+                source_id: None,
+                port_slot: None,
+                raw: vless_raw,
+                enabled: true,
+                missing: false,
+                direct_outbound: true,
+            });
         repo.write_proxy_store_with(&store, |_| Ok(())).unwrap();
         id
     };
@@ -669,7 +703,13 @@ async fn b02_duplicate_external_proxy_not_hijacked_and_survives_down() {
     assert_eq!(res.skipped, 1);
     assert_eq!(res.added, 1);
 
-    let after_import = core.lock_repo().unwrap().do_droplets_all().unwrap().pop().unwrap();
+    let after_import = core
+        .lock_repo()
+        .unwrap()
+        .do_droplets_all()
+        .unwrap()
+        .pop()
+        .unwrap();
     assert!(after_import.imported_vless_node_id.is_none());
     assert!(after_import.imported_hy2_node_id.is_some());
 
@@ -769,7 +809,9 @@ fn b03_b05_b10_tag_lock_mutex_and_preset_consistency() {
         name: "vpn-do-a-001".into(),
         status: "active".into(),
         size_slug: "s-1vcpu-512mb-10gb".into(),
-        region: super::api::DoApiRegion { slug: "sgp1".into() },
+        region: super::api::DoApiRegion {
+            slug: "sgp1".into(),
+        },
         networks: super::api::DoApiNetworks {
             v4: vec![super::api::DoApiNetworkV4 {
                 ip_address: "198.51.100.11".into(),
@@ -814,7 +856,9 @@ fn b03_b05_b10_tag_lock_mutex_and_preset_consistency() {
         name: "vpn-do-b-001".into(),
         status: "active".into(),
         size_slug: "s-1vcpu-512mb-10gb".into(),
-        region: super::api::DoApiRegion { slug: "sgp1".into() },
+        region: super::api::DoApiRegion {
+            slug: "sgp1".into(),
+        },
         networks: super::api::DoApiNetworks {
             v4: vec![super::api::DoApiNetworkV4 {
                 ip_address: "198.51.100.12".into(),
@@ -829,7 +873,9 @@ fn b03_b05_b10_tag_lock_mutex_and_preset_consistency() {
         repo.do_upsert_droplet(&acc_id, &d2, false, Some(&preset_b.id), false)
             .unwrap();
     }
-    assert!(core.do_pool_render_artifacts(DoPoolRenderInput::default()).is_err());
+    assert!(core
+        .do_pool_render_artifacts(DoPoolRenderInput::default())
+        .is_err());
 
     // [B05] 重叠账号的生命周期写任务互斥，且占用期间禁止移除账号
     let scope: std::collections::HashSet<String> = [acc_id.clone()].into_iter().collect();
@@ -960,7 +1006,8 @@ async fn b04_b06_b07_b09_b11_b12_orchestration_regressions() {
                     if f422.load(Ordering::SeqCst) {
                         (
                             "422 Unprocessable Entity",
-                            r#"{"id":"unprocessable_entity","message":"limit reached"}"#.to_string(),
+                            r#"{"id":"unprocessable_entity","message":"limit reached"}"#
+                                .to_string(),
                         )
                     } else {
                         let parsed: serde_json::Value =
@@ -1014,25 +1061,44 @@ async fn b04_b06_b07_b09_b11_b12_orchestration_regressions() {
                                 "created_at": "2026-12-21T01:00:00Z"
                             });
                             ds.lock().unwrap().push(d.clone());
-                            ("202 Accepted", serde_json::json!({"droplet": d}).to_string())
+                            (
+                                "202 Accepted",
+                                serde_json::json!({"droplet": d}).to_string(),
+                            )
                         }
                     }
                 } else if method == "GET" && path.starts_with("/v2/droplets/") {
-                    let id_str = path.trim_start_matches("/v2/droplets/").split('?').next().unwrap_or("");
+                    let id_str = path
+                        .trim_start_matches("/v2/droplets/")
+                        .split('?')
+                        .next()
+                        .unwrap_or("");
                     let target_id = id_str.parse::<i64>().unwrap_or(-1);
                     let mut guard = ds.lock().unwrap();
-                    if let Some(item) = guard.iter_mut().find(|d| d["id"].as_i64() == Some(target_id)) {
+                    if let Some(item) = guard
+                        .iter_mut()
+                        .find(|d| d["id"].as_i64() == Some(target_id))
+                    {
                         item["status"] = serde_json::json!("active");
                         item["networks"] = serde_json::json!({
                             "v4": [{"ip_address": format!("198.51.100.{}", (target_id % 200) + 20), "type": "public"}]
                         });
-                        ("200 OK", serde_json::json!({"droplet": item.clone()}).to_string())
+                        (
+                            "200 OK",
+                            serde_json::json!({"droplet": item.clone()}).to_string(),
+                        )
                     } else {
-                        ("404 Not Found", r#"{"id":"not_found","message":"gone"}"#.to_string())
+                        (
+                            "404 Not Found",
+                            r#"{"id":"not_found","message":"gone"}"#.to_string(),
+                        )
                     }
                 } else if method == "GET" && path.starts_with("/v2/droplets") {
                     if f403.load(Ordering::SeqCst) && del.load(Ordering::SeqCst) > 0 {
-                        ("403 Forbidden", r#"{"id":"forbidden","message":"denied"}"#.to_string())
+                        (
+                            "403 Forbidden",
+                            r#"{"id":"forbidden","message":"denied"}"#.to_string(),
+                        )
                     } else if path.contains("vpn-mother-tmp") {
                         ("200 OK", r#"{"droplets":[]}"#.to_string())
                     } else {
@@ -1050,7 +1116,10 @@ async fn b04_b06_b07_b09_b11_b12_orchestration_regressions() {
                             }
                         }
                         // 返回包含旧实例 5999 + 新实例在内的全列表以测试 [B09] 是否严格按 created_ids 过滤
-                        ("200 OK", serde_json::json!({"droplets": guard.clone()}).to_string())
+                        (
+                            "200 OK",
+                            serde_json::json!({"droplets": guard.clone()}).to_string(),
+                        )
                     }
                 } else if method == "DELETE" && path.starts_with("/v2/droplets") {
                     del.fetch_add(1, Ordering::SeqCst);
@@ -1065,7 +1134,10 @@ async fn b04_b06_b07_b09_b11_b12_orchestration_regressions() {
                     }
                     ("204 No Content", String::new())
                 } else {
-                    ("404 Not Found", r#"{"id":"not_found","message":"unknown"}"#.to_string())
+                    (
+                        "404 Not Found",
+                        r#"{"id":"not_found","message":"unknown"}"#.to_string(),
+                    )
                 };
 
                 let resp = format!(
@@ -1149,7 +1221,9 @@ async fn b04_b06_b07_b09_b11_b12_orchestration_regressions() {
         name: "vpn-snap-only".into(),
         status: "active".into(),
         size_slug: "s-1vcpu-512mb-10gb".into(),
-        region: super::api::DoApiRegion { slug: "fra1".into() },
+        region: super::api::DoApiRegion {
+            slug: "fra1".into(),
+        },
         networks: super::api::DoApiNetworks {
             v4: vec![super::api::DoApiNetworkV4 {
                 ip_address: "198.51.100.70".into(),
@@ -1278,9 +1352,17 @@ async fn b04_b06_b07_b09_b11_b12_orchestration_regressions() {
         .await
         .unwrap();
     let log_text = logger_d403.text();
-    assert!(!log_text.contains("$0/小时"), "复核失败不得误报 $0/小时：{log_text}");
+    assert!(
+        !log_text.contains("$0/小时"),
+        "复核失败不得误报 $0/小时：{log_text}"
+    );
     assert!(log_text.contains("复核失败"));
-    assert!(!core.lock_repo().unwrap().do_droplets_all().unwrap().is_empty());
+    assert!(!core
+        .lock_repo()
+        .unwrap()
+        .do_droplets_all()
+        .unwrap()
+        .is_empty());
 
     // 7) [B14] 账号绑定不可用代理节点时，account_proxy 模式必须明确报错而不静默直连
     {
@@ -1451,7 +1533,10 @@ async fn b05_r2_json_import_blocked_during_queued_down_prevents_cross_account_de
                     del.lock().unwrap().insert(auth.clone());
                     ("204 No Content", String::new())
                 } else {
-                    ("404 Not Found", r#"{"id":"not_found","message":"unknown"}"#.to_string())
+                    (
+                        "404 Not Found",
+                        r#"{"id":"not_found","message":"unknown"}"#.to_string(),
+                    )
                 };
 
                 let resp = format!(
@@ -1516,7 +1601,10 @@ async fn b05_r2_json_import_blocked_during_queued_down_prevents_cross_account_de
     );
 
     // 验证 settings 与所有账号原始 Token 均未被提前修改
-    assert_eq!(core.do_pool_state().unwrap().settings.default_tag, "vpn-pool");
+    assert_eq!(
+        core.do_pool_state().unwrap().settings.default_tag,
+        "vpn-pool"
+    );
     {
         let repo = core.lock_repo().unwrap();
         for (idx, aid) in acc_ids.iter().enumerate() {
@@ -1539,7 +1627,8 @@ async fn b05_r2_json_import_blocked_during_queued_down_prevents_cross_account_de
     // 校验所有发出的 GET / DELETE / 复核请求均未使用替换凭据，且 7 个原账号均正常删除
     let reqs = recorded_reqs.lock().unwrap().clone();
     assert!(
-        reqs.iter().all(|(_, _, auth)| !auth.contains(hijacked_token)),
+        reqs.iter()
+            .all(|(_, _, auth)| !auth.contains(hijacked_token)),
         "任何请求均不得使用被拦截的替换凭据：{reqs:?}"
     );
     let delete_auths: HashSet<String> = reqs

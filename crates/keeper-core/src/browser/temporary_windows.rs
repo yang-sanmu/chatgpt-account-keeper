@@ -289,8 +289,11 @@ impl TemporaryWindowManager {
             .lock()
             .ok()
             .and_then(|m| {
-                m.get(&stored.id)
-                    .map(|s| [(stored.id.clone(), s.opened_at.clone())].into_iter().collect())
+                m.get(&stored.id).map(|s| {
+                    [(stored.id.clone(), s.opened_at.clone())]
+                        .into_iter()
+                        .collect()
+                })
             })
             .unwrap_or_default();
         let active_runs: HashMap<String, String> = self
@@ -318,10 +321,11 @@ impl TemporaryWindowManager {
     ) -> TemporaryWindowTrashItemDto {
         let s = &entry.config;
         let node = node_map.get(s.proxy_id.as_str()).copied();
-        let resolved_group = s
-            .group_id
-            .as_deref()
-            .and_then(|gid| group_map.get(gid).map(|&name| (gid.to_string(), name.to_string())));
+        let resolved_group = s.group_id.as_deref().and_then(|gid| {
+            group_map
+                .get(gid)
+                .map(|&name| (gid.to_string(), name.to_string()))
+        });
         let (group_id, group_name) = match resolved_group {
             Some((gid, gname)) => (Some(gid), Some(gname)),
             None => (None, None),
@@ -408,7 +412,9 @@ impl TemporaryWindowManager {
 
         Ok(rows
             .iter()
-            .map(|r| Self::build_view_with_snapshot(r, &node_map, &sessions, &active_runs, &pending))
+            .map(|r| {
+                Self::build_view_with_snapshot(r, &node_map, &sessions, &active_runs, &pending)
+            })
             .collect())
     }
 

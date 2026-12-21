@@ -99,9 +99,10 @@ impl DoAccountBrowserManager {
         if self.stopping.load(Ordering::SeqCst) {
             return;
         }
-        let _ = self
-            .events_tx
-            .send(CoreEvent::new("doPool.changed", json!({ "accountId": account_id })));
+        let _ = self.events_tx.send(CoreEvent::new(
+            "doPool.changed",
+            json!({ "accountId": account_id }),
+        ));
     }
 
     fn check_not_stopping(&self) -> Result<(), CoreError> {
@@ -228,11 +229,8 @@ impl DoAccountBrowserManager {
                     .await?;
                 if acc.timezone_mode != "fixed" || acc.locale_mode != "fixed" {
                     if let Ok(Some(proxy_url)) = self.proxies.proxy_for_node(Some(pid)) {
-                        if let Some(region) = lookup_through_proxy(
-                            &proxy_url,
-                            acc.timezone_mode == "fixed",
-                        )
-                        .await
+                        if let Some(region) =
+                            lookup_through_proxy(&proxy_url, acc.timezone_mode == "fixed").await
                         {
                             if acc.timezone_mode != "fixed" && region.timezone.is_some() {
                                 timezone = region.timezone.clone();

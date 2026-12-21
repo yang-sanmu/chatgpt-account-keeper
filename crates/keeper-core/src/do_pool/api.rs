@@ -99,9 +99,9 @@ impl DoApiClient {
                 .map_err(|e| CoreError::proxy_unavailable(format!("代理地址无效：{e}")))?;
             builder = builder.proxy(proxy);
         }
-        let http = builder
-            .build()
-            .map_err(|e| CoreError::internal(format!("初始化 DigitalOcean HTTP 客户端失败：{e}")))?;
+        let http = builder.build().map_err(|e| {
+            CoreError::internal(format!("初始化 DigitalOcean HTTP 客户端失败：{e}"))
+        })?;
         Ok(Self {
             http,
             api_base: api_base
@@ -135,10 +135,9 @@ impl DoApiClient {
         if let Some(b) = body {
             req = req.json(b);
         }
-        let resp = req
-            .send()
-            .await
-            .map_err(|e| CoreError::proxy_unavailable(format!("请求 DigitalOcean API 失败：{e}")))?;
+        let resp = req.send().await.map_err(|e| {
+            CoreError::proxy_unavailable(format!("请求 DigitalOcean API 失败：{e}"))
+        })?;
         let status = resp.status();
         let text = resp
             .text()
@@ -161,7 +160,10 @@ impl DoApiClient {
                 StatusCode::UNAUTHORIZED => format!("Token 无效或已失效（401）：{api_msg}"),
                 StatusCode::FORBIDDEN => format!("Token 权限不足或账号受限（403）：{api_msg}"),
                 StatusCode::TOO_MANY_REQUESTS => format!("DigitalOcean API 限流（429）：{api_msg}"),
-                _ => format!("DigitalOcean API 错误（HTTP {}）：{api_msg}", status.as_u16()),
+                _ => format!(
+                    "DigitalOcean API 错误（HTTP {}）：{api_msg}",
+                    status.as_u16()
+                ),
             };
             return Err(CoreError::validation(detail));
         }
@@ -300,7 +302,9 @@ impl DoApiClient {
             .header("Accept", "application/json")
             .send()
             .await
-            .map_err(|e| CoreError::proxy_unavailable(format!("请求 DigitalOcean API 失败：{e}")))?;
+            .map_err(|e| {
+                CoreError::proxy_unavailable(format!("请求 DigitalOcean API 失败：{e}"))
+            })?;
         if resp.status() == StatusCode::NOT_FOUND {
             return Ok(None);
         }
@@ -437,8 +441,12 @@ impl DoApiClient {
             tag_name.trim(),
             percent_encoding::NON_ALPHANUMERIC,
         );
-        self.request_json(Method::DELETE, &format!("/droplets?tag_name={encoded}"), None)
-            .await?;
+        self.request_json(
+            Method::DELETE,
+            &format!("/droplets?tag_name={encoded}"),
+            None,
+        )
+        .await?;
         Ok(())
     }
 }

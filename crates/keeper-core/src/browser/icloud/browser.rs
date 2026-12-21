@@ -1327,7 +1327,8 @@ impl CdpIcloudBrowser {
                 return;
             }
             let expected = submitted_now.as_deref().unwrap_or("");
-            let summary = summarize_reserve_response(exchange.status, parsed_body.as_ref(), expected);
+            let summary =
+                summarize_reserve_response(exchange.status, parsed_body.as_ref(), expected);
             if let Ok(mut st) = state.lock() {
                 st.last_reserve_summary = Some(summary);
             }
@@ -1365,11 +1366,13 @@ impl IcloudBrowserDriver for CdpIcloudBrowser {
                 .launcher
                 .prepare_icloud_spec(
                     &self.resource_id,
-                    &self.profile_rel,
+                    (
+                        &self.profile_rel,
+                        self.endpoints.profile_dir_override.clone(),
+                    ),
                     &config.network_mode,
                     !headed,
                     operation_id,
-                    self.endpoints.profile_dir_override.clone(),
                     &cancel,
                 )
                 .await
@@ -2307,9 +2310,18 @@ mod tests {
         assert_eq!(ICLOUD_HOME_URL_GLOBAL, "https://www.icloud.com/icloudplus/");
         let def = IcloudEndpointConfig::default();
         assert_eq!(def.home_url, "https://www.icloud.com.cn/icloudplus/");
-        assert_eq!(def.resolve_home_url("cn"), "https://www.icloud.com.cn/icloudplus/");
-        assert_eq!(def.resolve_home_url("global"), "https://www.icloud.com/icloudplus/");
-        assert_eq!(def.resolve_home_url("unknown"), "https://www.icloud.com.cn/icloudplus/");
+        assert_eq!(
+            def.resolve_home_url("cn"),
+            "https://www.icloud.com.cn/icloudplus/"
+        );
+        assert_eq!(
+            def.resolve_home_url("global"),
+            "https://www.icloud.com/icloudplus/"
+        );
+        assert_eq!(
+            def.resolve_home_url("unknown"),
+            "https://www.icloud.com.cn/icloudplus/"
+        );
 
         // 测试环回覆盖不得被 site 切换破坏
         let loopback = IcloudEndpointConfig {
@@ -2322,14 +2334,26 @@ mod tests {
             "http://127.0.0.1:18080/icloudplus/"
         );
 
-        assert_eq!(detect_icloud_site_from_host("www.icloud.com.cn"), Some("cn"));
-        assert_eq!(detect_icloud_site_from_host("www.icloud.com.cn."), Some("cn"));
+        assert_eq!(
+            detect_icloud_site_from_host("www.icloud.com.cn"),
+            Some("cn")
+        );
+        assert_eq!(
+            detect_icloud_site_from_host("www.icloud.com.cn."),
+            Some("cn")
+        );
         assert_eq!(
             detect_icloud_site_from_host("p203-maildomainws.icloud.com.cn"),
             Some("cn")
         );
-        assert_eq!(detect_icloud_site_from_host("www.icloud.com"), Some("global"));
-        assert_eq!(detect_icloud_site_from_host("www.icloud.com."), Some("global"));
+        assert_eq!(
+            detect_icloud_site_from_host("www.icloud.com"),
+            Some("global")
+        );
+        assert_eq!(
+            detect_icloud_site_from_host("www.icloud.com."),
+            Some("global")
+        );
         assert_eq!(
             detect_icloud_site_from_host("p203-maildomainws.icloud.com"),
             Some("global")
@@ -2409,10 +2433,8 @@ mod tests {
         assert_ne!(snaps[0].account_key, snaps[1].account_key);
         assert!(snaps[1].matches_account_key(&snaps[0].account_key));
         assert!(snaps[0].matches_account_key(&snaps[1].account_key));
-        assert!(!snaps[1].matches_account_key(&compute_account_key(
-            "p203-maildomainws.icloud.com",
-            "9999"
-        )));
+        assert!(!snaps[1]
+            .matches_account_key(&compute_account_key("p203-maildomainws.icloud.com", "9999")));
     }
 
     #[test]
@@ -2771,7 +2793,11 @@ mod tests {
         assert!(summary.contains("id=ok"));
 
         assert_eq!(
-            summarize_reserve_response(Some(200), Some(&json!({ "success": true, "result": null })), "a@icloud.com"),
+            summarize_reserve_response(
+                Some(200),
+                Some(&json!({ "success": true, "result": null })),
+                "a@icloud.com"
+            ),
             "status=200 success=true result=null"
         );
     }

@@ -319,10 +319,9 @@ impl KeeperRepository {
         seal: &SealingBox,
     ) -> Result<DoPresetResolved, CoreError> {
         let presets = self.do_pool_presets()?;
-        let preset = presets
-            .into_iter()
-            .find(|p| p.is_active)
-            .ok_or_else(|| CoreError::validation("尚未激活预设密钥模板，请先在「预设密钥」中生成或导入"))?;
+        let preset = presets.into_iter().find(|p| p.is_active).ok_or_else(|| {
+            CoreError::validation("尚未激活预设密钥模板，请先在「预设密钥」中生成或导入")
+        })?;
         self.do_pool_resolve_preset(&preset.id, seal)
     }
 
@@ -708,15 +707,21 @@ impl KeeperRepository {
             input.snapshot_mode.trim().to_string()
         };
         if !matches!(snapshot_mode.as_str(), "auto" | "pinned" | "cloud_init") {
-            return Err(CoreError::validation("快照模式必须为 auto、pinned 或 cloud_init"));
+            return Err(CoreError::validation(
+                "快照模式必须为 auto、pinned 或 cloud_init",
+            ));
         }
         let pinned_snapshot_id = if snapshot_mode == "pinned" {
             let trimmed = input.pinned_snapshot_id.trim().to_string();
             if trimmed.is_empty()
                 || trimmed.len() > 64
-                || !trimmed.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                || !trimmed
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
             {
-                return Err(CoreError::validation("指定快照模式下必须填写有效的 Snapshot ID"));
+                return Err(CoreError::validation(
+                    "指定快照模式下必须填写有效的 Snapshot ID",
+                ));
             }
             trimmed
         } else {
@@ -1047,11 +1052,7 @@ impl KeeperRepository {
             if !seen.insert(d.id) {
                 continue;
             }
-            let batch_tag = d
-                .tags
-                .iter()
-                .find(|t| t.starts_with("batch-"))
-                .cloned();
+            let batch_tag = d.tags.iter().find(|t| t.starts_with("batch-")).cloned();
             let (pid, ci, v_id, h_id) = prev_droplet_meta
                 .get(&d.id)
                 .cloned()
@@ -1217,10 +1218,7 @@ impl KeeperRepository {
         Ok(())
     }
 
-    pub(crate) fn do_remove_droplets_cache(
-        &self,
-        refs: &[(String, i64)],
-    ) -> Result<(), CoreError> {
+    pub(crate) fn do_remove_droplets_cache(&self, refs: &[(String, i64)]) -> Result<(), CoreError> {
         let tx = self.connection().unchecked_transaction()?;
         for (aid, did) in refs {
             tx.execute(
@@ -1375,13 +1373,21 @@ impl KeeperRepository {
         let mut warnings = Vec::new();
         let mut settings = self.do_pool_settings()?;
         let mut settings_dirty = false;
-        if let Some(tag) = obj.get("defaultTag").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
+        if let Some(tag) = obj
+            .get("defaultTag")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+        {
             if let Ok(v) = validate_tag(tag, "默认标签") {
                 settings.default_tag = v;
                 settings_dirty = true;
             }
         }
-        if let Some(sz) = obj.get("defaultSize").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
+        if let Some(sz) = obj
+            .get("defaultSize")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+        {
             if let Ok(v) = validate_slug_optional(sz, "默认机型") {
                 if !v.is_empty() {
                     settings.default_size = v;
@@ -1403,16 +1409,32 @@ impl KeeperRepository {
         if input.import_preset {
             if let Some(p) = obj.get("preset").and_then(Value::as_object) {
                 let uuid = p.get("uuid").and_then(Value::as_str).unwrap_or("").trim();
-                let priv_k = p.get("privateKey").and_then(Value::as_str).unwrap_or("").trim();
+                let priv_k = p
+                    .get("privateKey")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
                 let pub_k = p
                     .get("publicKey")
                     .and_then(Value::as_str)
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(ToString::to_string);
-                let sid = p.get("shortId").and_then(Value::as_str).unwrap_or("").trim();
-                let hy2 = p.get("hy2Pass").and_then(Value::as_str).unwrap_or("").trim();
-                let cert = p.get("certB64").and_then(Value::as_str).unwrap_or("").trim();
+                let sid = p
+                    .get("shortId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                let hy2 = p
+                    .get("hy2Pass")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                let cert = p
+                    .get("certB64")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
                 let key = p.get("keyB64").and_then(Value::as_str).unwrap_or("").trim();
 
                 let looks_placeholder = uuid.is_empty()
@@ -1681,9 +1703,7 @@ impl KeeperRepository {
             .map(str::trim)
             .filter(|s| !s.is_empty());
         let active_preset = self.do_pool_presets()?.into_iter().find(|p| p.is_active);
-        let active_key_fp = active_preset
-            .as_ref()
-            .map(|p| p.key_fingerprint.as_str());
+        let active_key_fp = active_preset.as_ref().map(|p| p.key_fingerprint.as_str());
         let snapshots = self.do_snapshots_all(active_key_fp)?;
 
         if mode == "delivery" {

@@ -616,7 +616,10 @@ async fn temporary_window_groups_crud_move_and_trash_fallback() {
 
     // 批量移动到指定分组
     let moved = mgr
-        .move_to_group(&[w_ungrouped.id.clone(), w_grouped.id.clone()], Some(&g_shop.id))
+        .move_to_group(
+            &[w_ungrouped.id.clone(), w_grouped.id.clone()],
+            Some(&g_shop.id),
+        )
         .unwrap();
     assert!(moved
         .iter()
@@ -627,7 +630,10 @@ async fn temporary_window_groups_crud_move_and_trash_fallback() {
     // - 回收站窗口恢复时因原分组已删，也安全回落至未分组而非外键报错
     mgr.remove(&w_grouped.id).await.unwrap();
     let trash_before = mgr.list_trash().unwrap();
-    assert_eq!(trash_before[0].group_id.as_deref(), Some(g_shop.id.as_str()));
+    assert_eq!(
+        trash_before[0].group_id.as_deref(),
+        Some(g_shop.id.as_str())
+    );
     assert_eq!(trash_before[0].group_name.as_deref(), Some("电商"));
 
     let remaining_groups = mgr.remove_group(&g_shop.id).unwrap();

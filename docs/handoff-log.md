@@ -2,12 +2,12 @@
 
 ## DO 节点池（DigitalOcean 多账号独立 Profile 管理与节点池原生集成）
 
-- **状态**：待 R2-P0 定向复验封口
+- **状态**：已完成（用户确认在 R2 唯一 P0 `[B05-R2]` 修复并本地测试通过后直接收网）
 - **开发日期**：2026-12-21
 - **基线提交**：`f0c7d85`（`feat(vps): deploy and manage self-hosted VPN nodes from the Run sidebar`）
 - **初版提交**：`27c1c4d`（`feat(do-pool): integrate DigitalOcean multi-account & node pool page`）
 - **R1 修复提交**：`ed777fb`（`fix(do-pool): resolve R1 review blocking items B01-B15`）
-- **R2 P0 定向修复提交**：（见本次 `B05-R2` 修复 commit）
+- **R2 P0 定向修复提交**：`71e60db`（`fix(do-pool): guard JSON import with global lifecycle write lease (B05-R2)`）
 
 ### 本阶段落地范围
 

@@ -20,7 +20,7 @@ export const selectClass =
   "h-9 w-full rounded-control border border-line bg-sunken px-2.5 text-sm text-primary focus-visible:border-accent focus-visible:outline-none";
 
 export const DO_REGIONS = [
-  { value: "", label: "留空（自动选快照可用区）" },
+  { value: "", label: "留空（默认 sgp1 / 自动选区）" },
   { value: "sgp1", label: "sgp1 · 新加坡" },
   { value: "blr1", label: "blr1 · 班加罗尔（印度）" },
   { value: "sfo3", label: "sfo3 · 旧金山 3" },
@@ -49,7 +49,7 @@ export const accountDefaults: DoAccountSave = {
   lifecycleStatus: "active",
   region: "",
   size: "",
-  snapshotMode: "auto",
+  snapshotMode: "cloud_init",
   pinnedSnapshotId: "",
   defaultCount: null,
   browserEngine: "chrome",
@@ -216,6 +216,16 @@ export function LifecycleBadge({
     return <Badge variant="warn">已暂停</Badge>;
   }
   if (doStatus && doStatus !== "active") {
+    if (doStatus === "warning") {
+      return (
+        <Badge
+          variant="warn"
+          title="DigitalOcean 官方返回账号 warning 提醒（未锁号，通常不影响正常建机/停费）；点击「同步云端状态」可在任务日志查看官方原因，或打开控制台查看账单/通知"
+        >
+          DO warning
+        </Badge>
+      );
+    }
     return <Badge variant="danger">DO {doStatus}</Badge>;
   }
   return <Badge variant="ok">启用中</Badge>;

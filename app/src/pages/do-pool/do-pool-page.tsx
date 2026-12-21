@@ -303,9 +303,16 @@ export function DoPoolPage() {
             {enabledAccounts.length} / {accounts.length}
           </div>
           <div className="text-xs text-secondary">
-            {accounts.some((a) => a.doAccountStatus && a.doAccountStatus !== "active")
+            {accounts.some(
+              (a) =>
+                a.doAccountStatus &&
+                a.doAccountStatus !== "active" &&
+                a.doAccountStatus !== "warning",
+            )
               ? "⚠ 存在受限/锁号账号"
-              : "独立 Profile 隔离防关联"}
+              : accounts.some((a) => a.doAccountStatus === "warning")
+                ? "存在 DO warning 提醒（同步日志可查官方原因）"
+                : "独立 Profile 隔离防关联"}
           </div>
         </div>
 
@@ -844,8 +851,27 @@ export function DoPoolPage() {
               </div>
 
               {filteredDroplets.length === 0 ? (
-                <div className="rounded-panel border border-dashed border-line bg-panel py-12 text-center text-sm text-secondary">
-                  当前没有运行中的 DO 池实例（费用 $0/小时）。
+                <div className="rounded-panel border border-dashed border-line bg-panel py-12 text-center text-sm text-secondary space-y-2">
+                  {droplets.length > 0 && (filterAccount || filterRegion || filterBatch) ? (
+                    <>
+                      <p>
+                        当前筛选条件下没有匹配的实例（全池仍有 {droplets.length} 台实例，估算费用 ${cost.perHour}/小时）。
+                      </p>
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        onClick={() => {
+                          setFilterAccount("");
+                          setFilterRegion("");
+                          setFilterBatch("");
+                        }}
+                      >
+                        清空筛选条件
+                      </Button>
+                    </>
+                  ) : (
+                    <p>当前没有运行中的 DO 池实例（费用 $0/小时）。</p>
+                  )}
                 </div>
               ) : (
                 <div className="overflow-x-auto rounded-panel border border-subtle bg-panel">

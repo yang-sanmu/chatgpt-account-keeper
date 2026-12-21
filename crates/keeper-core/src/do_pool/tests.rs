@@ -204,6 +204,7 @@ fn store_import_export_and_clash_sync_preview_apply() {
     let state = core.do_pool_state().unwrap();
     assert_eq!(state.accounts.len(), 2);
     assert_eq!(state.presets.len(), 1);
+    assert_eq!(state.presets[0].base_image, "debian-13-x64");
     assert_eq!(state.presets[0].reality_public_key, mat.reality_public_key);
     assert_eq!(
         state.accounts[0].token_hint.as_deref(),
@@ -310,15 +311,17 @@ fn store_import_export_and_clash_sync_preview_apply() {
 #[tokio::test]
 async fn mock_do_api_sync_up_import_and_down_cleanup_proxies() {
     let (root, core) = temp_core("do-pool-e2e");
-    core.do_pool_create_preset_local(DoPoolPresetCreateLocal {
-        name: "本地预设".into(),
-        base_image: "debian-12-x64".into(),
-        vless_port: 56702,
-        hy2_port: 443,
-        sni_domain: "aws.amazon.com".into(),
-        activate: true,
-    })
-    .unwrap();
+    let preset = core
+        .do_pool_create_preset_local(DoPoolPresetCreateLocal {
+            name: "本地预设".into(),
+            base_image: "ubuntu-24-04-x64".into(),
+            vless_port: 56702,
+            hy2_port: 443,
+            sni_domain: "aws.amazon.com".into(),
+            activate: true,
+        })
+        .unwrap();
+    assert_eq!(preset.base_image, "ubuntu-24-04-x64");
     let st = core
         .do_account_save(DoAccountSave {
             name: "do-mock".into(),
@@ -357,6 +360,10 @@ async fn mock_do_api_sync_up_import_and_down_cleanup_proxies() {
                 let method = parts.next().unwrap_or("GET");
                 let path = parts.next().unwrap_or("/");
 
+                let payload: serde_json::Value = req
+                    .split_once("\r\n\r\n")
+                    .and_then(|(_, body)| serde_json::from_str(body).ok())
+                    .unwrap_or_default();
                 let (status, body) = if method == "GET" && path == "/v2/account" {
                     (
                         "200 OK",
@@ -370,7 +377,20 @@ async fn mock_do_api_sync_up_import_and_down_cleanup_proxies() {
                             .to_string(),
                     )
                 } else if method == "GET" && path.starts_with("/v2/snapshots") {
-                    ("200 OK", r#"{"snapshots":[]}"#.to_string())
+                    (
+                        "200 OK",
+                        r#"{"snapshots":[{"id":"123456789","name":"test","regions":["sgp1"]}]}"#
+                            .to_string(),
+                    )
+                } else if method == "POST"
+                    && path == "/v2/droplets"
+                    && payload["image"] != 123456789
+                {
+                    (
+                        "422 Unprocessable Entity",
+                        r#"{"message":"You specified an invalid image for Droplet creation."}"#
+                            .to_string(),
+                    )
                 } else if method == "POST" && path == "/v2/droplets" {
                     let mut list = droplets.lock().unwrap();
                     let d1 = serde_json::json!({
@@ -454,13 +474,29 @@ async fn mock_do_api_sync_up_import_and_down_cleanup_proxies() {
         Some("2.50")
     );
 
-    // 创建 2 台并入库
+    let invalid = client
+        .create_droplets(
+            &["vpn-invalid".into()],
+            "sgp1",
+            &settings.default_size,
+            "retired-image",
+            &[],
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(invalid.message.contains("HTTP 422"));
+    assert!(invalid.message.contains("retired-image"));
+    assert!(invalid.message.contains("sgp1"));
+
+    // 快照列表返回字符串 ID，创建请求必须发送 JSON 整数。
+    let snapshots = client.list_snapshots().await.unwrap();
     let created = client
         .create_droplets(
             &["vpn-do-mock-001".into(), "vpn-do-mock-002".into()],
             "sgp1",
             &settings.default_size,
-            "debian-12-x64",
+            &snapshots[0].id,
             &["vpn-pool".into()],
             None,
         )
@@ -927,14 +963,27 @@ async fn b04_b06_b07_b09_b11_b12_orchestration_regressions() {
     let st_p = core
         .do_pool_create_preset_local(DoPoolPresetCreateLocal {
             name: "编排预设".into(),
-            base_image: "debian-12-x64".into(),
+            base_image: String::new(),
             vless_port: 56702,
             hy2_port: 443,
             sni_domain: "aws.amazon.com".into(),
             activate: true,
         })
         .unwrap();
+    assert_eq!(st_p.base_image, "debian-13-x64");
     let pid = st_p.id.clone();
+    // 模拟升级前的预设，强制 cloud-init 拉起和换 IP 都必须使用有效镜像且沿用密钥。
+    core.lock_repo()
+        .unwrap()
+        .connection()
+        .execute(
+            "UPDATE do_pool_presets SET base_image = 'debian-12-x64' WHERE id = ?1",
+            [&pid],
+        )
+        .unwrap();
+    let preset = core.do_pool_state().unwrap().presets.remove(0);
+    assert_eq!(preset.base_image, "debian-13-x64");
+    assert_eq!(preset.key_fingerprint, st_p.key_fingerprint);
     let st_a = core
         .do_account_save(DoAccountSave {
             name: "do-orch".into(),
@@ -942,7 +991,7 @@ async fn b04_b06_b07_b09_b11_b12_orchestration_regressions() {
             enabled: true,
             lifecycle_status: "active".into(),
             region: "sgp1".into(),
-            snapshot_mode: "cloud_init".into(),
+            snapshot_mode: "auto".into(),
             browser_engine: "chrome".into(),
             timezone_mode: "auto".into(),
             locale_mode: "auto".into(),
@@ -1012,6 +1061,7 @@ async fn b04_b06_b07_b09_b11_b12_orchestration_regressions() {
                     } else {
                         let parsed: serde_json::Value =
                             serde_json::from_str(req_body).unwrap_or_default();
+                        assert_eq!(parsed["image"], "debian-13-x64");
                         let tags = parsed
                             .get("tags")
                             .cloned()
@@ -1160,6 +1210,7 @@ async fn b04_b06_b07_b09_b11_b12_orchestration_regressions() {
                 count_per_account: 2,
                 total_count: 0,
                 tag: None,
+                region_override: None,
                 use_cloud_init_override: Some(true),
                 auto_import_proxies: false,
                 import_hy2: false,
@@ -1405,6 +1456,398 @@ async fn b04_b06_b07_b09_b11_b12_orchestration_regressions() {
         )
         .await;
     assert!(b14_err.is_err());
+
+    server.abort();
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[tokio::test]
+async fn followups_cloud_init_default_region_override_and_f1_f4_f11_f12_status_msg() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use tokio::sync::Notify;
+
+    let (root, core) = temp_core("do-pool-followups");
+    let _preset = core
+        .do_pool_create_preset_local(DoPoolPresetCreateLocal {
+            name: "默认预设".into(),
+            base_image: String::new(),
+            vless_port: 56702,
+            hy2_port: 443,
+            sni_domain: "aws.amazon.com".into(),
+            activate: true,
+        })
+        .unwrap();
+
+    // 1) 免快照 cloud_init 作为默认选项（新增留空 snapshot_mode & JSON 导入空 snapshotId）
+    let st_default = core
+        .do_account_save(DoAccountSave {
+            name: "do-default-ci".into(),
+            api_token: Some("dop_v1_def_ci_1111".into()),
+            enabled: true,
+            lifecycle_status: "active".into(),
+            region: "sgp1".into(),
+            snapshot_mode: String::new(),
+            browser_engine: "chrome".into(),
+            timezone_mode: "auto".into(),
+            locale_mode: "auto".into(),
+            default_count: Some(2),
+            ..Default::default()
+        })
+        .unwrap();
+    let acc1 = st_default
+        .accounts
+        .iter()
+        .find(|a| a.name == "do-default-ci")
+        .unwrap()
+        .clone();
+    assert_eq!(acc1.snapshot_mode, "cloud_init");
+
+    let json_imp = serde_json::json!({
+        "accounts": [
+            { "name": "do-f1-b", "token": "dop_v1_f1_b_2222", "region": "sgp1", "count": 2 },
+            { "name": "do-f1-c", "token": "dop_v1_f1_c_3333", "region": "sgp1", "count": 2 },
+            { "name": "do-f4-close", "token": "dop_v1_f4_close_4444", "region": "sgp1", "count": 1 }
+        ]
+    })
+    .to_string();
+    core.do_pool_import_json(DoPoolImportJsonInput {
+        json_text: json_imp,
+        import_preset: false,
+        preset_name: None,
+        overwrite_existing: false,
+    })
+    .unwrap();
+    let all_accs = core.do_pool_state().unwrap().accounts;
+    let acc2 = all_accs.iter().find(|a| a.name == "do-f1-b").unwrap().clone();
+    let acc3 = all_accs.iter().find(|a| a.name == "do-f1-c").unwrap().clone();
+    let acc4 = all_accs.iter().find(|a| a.name == "do-f4-close").unwrap().clone();
+    assert_eq!(acc2.snapshot_mode, "cloud_init");
+
+    // 2) [F4] 普通编辑设为 closed 禁止传入新 Token 且必须自动清除已有 Token
+    assert!(core
+        .do_account_save(DoAccountSave {
+            id: Some(acc4.id.clone()),
+            name: acc4.name.clone(),
+            api_token: Some("dop_v1_should_fail".into()),
+            clear_api_token: false,
+            enabled: false,
+            lifecycle_status: "closed".into(),
+            region: acc4.region.clone(),
+            size: acc4.size.clone(),
+            snapshot_mode: acc4.snapshot_mode.clone(),
+            pinned_snapshot_id: acc4.pinned_snapshot_id.clone(),
+            default_count: acc4.default_count,
+            browser_engine: acc4.browser_engine.clone(),
+            proxy_id: acc4.proxy_id.clone(),
+            timezone_mode: acc4.timezone_mode.clone(),
+            locale_mode: acc4.locale_mode.clone(),
+            timezone: acc4.timezone.clone(),
+            locale: acc4.locale.clone(),
+            note: acc4.note.clone(),
+        })
+        .is_err());
+    let st_closed = core
+        .do_account_save(DoAccountSave {
+            id: Some(acc4.id.clone()),
+            name: acc4.name.clone(),
+            api_token: None,
+            clear_api_token: false,
+            enabled: true,
+            lifecycle_status: "closed".into(),
+            region: acc4.region.clone(),
+            size: acc4.size.clone(),
+            snapshot_mode: acc4.snapshot_mode.clone(),
+            pinned_snapshot_id: acc4.pinned_snapshot_id.clone(),
+            default_count: acc4.default_count,
+            browser_engine: acc4.browser_engine.clone(),
+            proxy_id: acc4.proxy_id.clone(),
+            timezone_mode: acc4.timezone_mode.clone(),
+            locale_mode: acc4.locale_mode.clone(),
+            timezone: acc4.timezone.clone(),
+            locale: acc4.locale.clone(),
+            note: acc4.note.clone(),
+        })
+        .unwrap();
+    let closed_view = st_closed
+        .accounts
+        .iter()
+        .find(|a| a.id == acc4.id)
+        .unwrap();
+    assert_eq!(closed_view.lifecycle_status, "closed");
+    assert!(!closed_view.enabled);
+    assert!(!closed_view.has_api_token);
+
+    // 3) [F11] 目标账号全无 Token 时 by_tag Down 必须报错，绝不伪报 $0/小时
+    let logger_empty = make_test_logger(&core).await;
+    let cancel_ok = CancellationToken::new();
+    let empty_down = core
+        .execute_do_down(
+            DoPoolDownInput {
+                mode: "by_tag".into(),
+                account_ids: vec![acc4.id.clone()],
+                ..Default::default()
+            },
+            &logger_empty,
+            &cancel_ok,
+            None,
+        )
+        .await;
+    assert!(empty_down.is_err());
+    assert!(!logger_empty.text().contains("$0/小时"));
+
+    // 启动 Mock Server 验证：[F1] 失败补位 + 临时统一区域 region_override + #4 status_message + [F11] 复核中取消 + [F12] 按 run_id 取消
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let api_base = format!("http://{addr}/v2");
+    let next_id = Arc::new(AtomicUsize::new(8500));
+    let seen_regions = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let created_by_token =
+        Arc::new(std::sync::Mutex::new(std::collections::HashMap::<String, Vec<serde_json::Value>>::new()));
+    let cancel_on_verify = Arc::new(AtomicBool::new(false));
+    let verify_cancel_tok: Arc<std::sync::Mutex<Option<CancellationToken>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let hold_down_get = Arc::new(AtomicBool::new(false));
+    let down_get_arrived = Arc::new(Notify::new());
+    let down_get_release = Arc::new(Notify::new());
+
+    let srv_nid = Arc::clone(&next_id);
+    let srv_regs = Arc::clone(&seen_regions);
+    let srv_ds = Arc::clone(&created_by_token);
+    let srv_cov = Arc::clone(&cancel_on_verify);
+    let srv_vct = Arc::clone(&verify_cancel_tok);
+    let srv_hold = Arc::clone(&hold_down_get);
+    let srv_arr = Arc::clone(&down_get_arrived);
+    let srv_rel = Arc::clone(&down_get_release);
+
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let nid = Arc::clone(&srv_nid);
+            let regs = Arc::clone(&srv_regs);
+            let ds = Arc::clone(&srv_ds);
+            let cov = Arc::clone(&srv_cov);
+            let vct = Arc::clone(&srv_vct);
+            let hold = Arc::clone(&srv_hold);
+            let arr = Arc::clone(&srv_arr);
+            let rel = Arc::clone(&srv_rel);
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 65536];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first = req.lines().next().unwrap_or("");
+                let mut parts = first.split_whitespace();
+                let method = parts.next().unwrap_or("GET");
+                let path = parts.next().unwrap_or("/");
+                let req_body = req.split("\r\n\r\n").nth(1).unwrap_or("");
+                let auth = req
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        if k.eq_ignore_ascii_case("authorization") {
+                            Some(v.trim().to_string())
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or_default();
+
+                let (status, body) = if method == "GET" && path == "/v2/account" {
+                    (
+                        "200 OK",
+                        r#"{"account":{"email":"warn@example.com","droplet_limit":10,"status":"warning","status_message":"Your billing card expires soon."}}"#
+                            .to_string(),
+                    )
+                } else if method == "GET" && path == "/v2/customers/my/balance" {
+                    ("200 OK", r#"{"account_balance":"-5.00"}"#.to_string())
+                } else if method == "GET" && path.starts_with("/v2/snapshots") {
+                    ("200 OK", r#"{"snapshots":[]}"#.to_string())
+                } else if method == "POST" && path == "/v2/droplets" {
+                    let parsed: serde_json::Value =
+                        serde_json::from_str(req_body).unwrap_or_default();
+                    let reg = parsed["region"].as_str().unwrap_or("").to_string();
+                    regs.lock().unwrap().push(reg.clone());
+                    // acc1 故意返回 422 配额不足，触发 [F1] 自动向 acc3 补位
+                    if auth.contains("dop_v1_def_ci_1111") {
+                        (
+                            "422 Unprocessable Entity",
+                            r#"{"id":"unprocessable_entity","message":"droplet limit exceeded"}"#
+                                .to_string(),
+                        )
+                    } else {
+                        let tags = parsed["tags"].clone();
+                        let names = parsed["names"].as_array().cloned().unwrap_or_default();
+                        let mut out = Vec::new();
+                        let mut map = ds.lock().unwrap();
+                        let list = map.entry(auth.clone()).or_default();
+                        for nm in names {
+                            let id = nid.fetch_add(1, Ordering::SeqCst) as i64 + 1;
+                            let d = serde_json::json!({
+                                "id": id,
+                                "name": nm.as_str().unwrap_or("n"),
+                                "status": "active",
+                                "size_slug": "s-1vcpu-512mb-10gb",
+                                "region": {"slug": reg},
+                                "networks": {"v4": [{"ip_address": format!("203.0.113.{}", (id % 200) + 1), "type": "public"}]},
+                                "tags": tags,
+                                "created_at": "2026-12-21T00:00:00Z"
+                            });
+                            list.push(d.clone());
+                            out.push(d);
+                        }
+                        ("202 Accepted", serde_json::json!({"droplets": out}).to_string())
+                    }
+                } else if method == "GET" && path.starts_with("/v2/droplets/") {
+                    // 复核 GET 期间触发取消 [F11]
+                    if cov.load(Ordering::SeqCst) {
+                        if let Some(tok) = vct.lock().unwrap().as_ref() {
+                            tok.cancel();
+                        }
+                    }
+                    ("404 Not Found", r#"{"id":"not_found","message":"gone"}"#.to_string())
+                } else if method == "GET" && path.starts_with("/v2/droplets") {
+                    if hold.load(Ordering::SeqCst) {
+                        arr.notify_waiters();
+                        while hold.load(Ordering::SeqCst) {
+                            rel.notified().await;
+                        }
+                    }
+                    if path.contains("vpn-mother-tmp") {
+                        ("200 OK", r#"{"droplets":[]}"#.to_string())
+                    } else {
+                        let list = ds.lock().unwrap().get(&auth).cloned().unwrap_or_default();
+                        ("200 OK", serde_json::json!({"droplets": list}).to_string())
+                    }
+                } else if method == "DELETE" && path.starts_with("/v2/droplets") {
+                    ds.lock().unwrap().remove(&auth);
+                    ("204 No Content", String::new())
+                } else {
+                    ("404 Not Found", r#"{"id":"not_found","message":"unknown"}"#.to_string())
+                };
+
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    // 4) #4 同步云端状态日志必须透传 DigitalOcean 官方 status_message
+    let logger_sync = make_test_logger(&core).await;
+    core.execute_do_sync(
+        DoPoolSyncInput {
+            account_ids: vec![acc2.id.clone()],
+            tag: None,
+        },
+        &logger_sync,
+        &cancel_ok,
+        Some(&api_base),
+    )
+    .await
+    .unwrap();
+    assert!(logger_sync
+        .text()
+        .contains("Your billing card expires soon."));
+
+    // 5) [F1] + 临时统一区域 region_override：总台数=4，acc1 失败后自动补位到 acc3，且全走 fra1
+    let logger_up = make_test_logger(&core).await;
+    let up_sum = core
+        .execute_do_up(
+            DoPoolUpInput {
+                account_ids: vec![acc1.id.clone(), acc2.id.clone(), acc3.id.clone()],
+                count_mode: "total".into(),
+                total_count: 4,
+                count_per_account: 0,
+                tag: None,
+                region_override: Some("fra1".into()),
+                use_cloud_init_override: None,
+                auto_import_proxies: false,
+                import_hy2: false,
+                auto_sync_clash: false,
+                clash_sync_mode: None,
+            },
+            &logger_up,
+            &cancel_ok,
+            Some(&api_base),
+        )
+        .await
+        .unwrap();
+    assert!(up_sum.unwrap_or_default().contains("4/4"));
+    assert!(seen_regions.lock().unwrap().iter().all(|r| r == "fra1"));
+    let created_all = core.lock_repo().unwrap().do_droplets_all().unwrap();
+    assert_eq!(created_all.len(), 4);
+    assert!(created_all.iter().all(|d| d.region == "fra1"));
+    assert!(created_all.iter().any(|d| d.account_id == acc2.id));
+    assert!(created_all.iter().any(|d| d.account_id == acc3.id));
+
+    // 6) [F11] 精准 Down 在复核 GET 期间收到取消，应仍清理确认消失的缓存且最终返回 CANCELLED（不误报 $0/小时）
+    let victim = created_all[0].clone();
+    let verify_cancel = CancellationToken::new();
+    *verify_cancel_tok.lock().unwrap() = Some(verify_cancel.clone());
+    cancel_on_verify.store(true, Ordering::SeqCst);
+    let logger_vc = make_test_logger(&core).await;
+    let vc_res = core
+        .execute_do_down(
+            DoPoolDownInput {
+                mode: "by_droplets".into(),
+                droplets: vec![DoDropletRef {
+                    account_id: victim.account_id.clone(),
+                    droplet_id: victim.droplet_id.clone(),
+                }],
+                ..Default::default()
+            },
+            &logger_vc,
+            &verify_cancel,
+            Some(&api_base),
+        )
+        .await;
+    assert_eq!(vc_res.unwrap_err().code, crate::error::codes::CANCELLED);
+    assert!(!logger_vc.text().contains("$0/小时"));
+    assert!(!core
+        .lock_repo()
+        .unwrap()
+        .do_droplets_all()
+        .unwrap()
+        .iter()
+        .any(|d| d.droplet_id == victim.droplet_id));
+    cancel_on_verify.store(false, Ordering::SeqCst);
+
+    // 7) [F12] 传真实 OperationDto.id 调用 do_pool_cancel_run 必须能取消活动任务
+    hold_down_get.store(true, Ordering::SeqCst);
+    let op_dto = core
+        .do_pool_start_down_with_base(
+            DoPoolDownInput {
+                mode: "by_tag".into(),
+                account_ids: vec![acc2.id.clone()],
+                ..Default::default()
+            },
+            api_base.clone(),
+        )
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), down_get_arrived.notified())
+        .await
+        .expect("Down 请求应抵达 Mock");
+    core.do_pool_cancel_run(op_dto.id.clone());
+    hold_down_get.store(false, Ordering::SeqCst);
+    down_get_release.notify_waiters();
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while !core.do_pool.active_actions().is_empty() {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("Down 任务应被取消并结束");
+    let run_rec = core
+        .do_pool_state()
+        .unwrap()
+        .runs
+        .into_iter()
+        .find(|r| r.id == op_dto.id)
+        .expect("应找到对应任务历史记录");
+    assert_eq!(run_rec.status, "cancelled");
 
     server.abort();
     std::fs::remove_dir_all(&root).ok();

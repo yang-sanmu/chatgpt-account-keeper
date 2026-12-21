@@ -44,7 +44,7 @@ const sampleState: DoPoolState = {
       id: "dopreset_1",
       name: "默认预设",
       isActive: true,
-      baseImage: "debian-12-x64",
+      baseImage: "debian-13-x64",
       vlessPort: 56702,
       hy2Port: 443,
       sniDomain: "aws.amazon.com",
@@ -182,6 +182,18 @@ describe("DoPoolPage", () => {
     expect(await screen.findByText(/dop_v1_\*\*\*\*1234/)).toBeInTheDocument();
   });
 
+  it("uses Debian 13 for new cloud-init presets", async () => {
+    const user = userEvent.setup();
+    render(<DoPoolPage />);
+    await screen.findByText("do-sgp");
+    await user.click(screen.getByRole("button", { name: "预设密钥与设置" }));
+    expect(await screen.findByDisplayValue("debian-13-x64")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "本地一键生成并激活" }));
+    expect(mockAgentCall).toHaveBeenCalledWith("doPool.createPresetLocal", {
+      input: expect.objectContaining({ baseImage: "debian-13-x64" }),
+    });
+  });
+
   it("[B01] freezes selected targets and aborts destroy if target disappears before confirm", async () => {
     let currentState = sampleState;
     mockAgentCall.mockImplementation(async (method: string) => {
@@ -312,5 +324,68 @@ describe("DoPoolPage", () => {
     render(<DoPoolPage />);
     await screen.findByText("do-sgp");
     expect(screen.getByRole("button", { name: /导入 JSON/ })).toBeDisabled();
+  });
+
+  it("defaults new account to cloud_init, supports Up regionOverride, distinguishes filtered empty state [F7], and shows DO warning cleanly", async () => {
+    mockAgentCall.mockImplementation(async (method: string) => {
+      if (method === "doPool.state") {
+        return {
+          ...sampleState,
+          accounts: [
+            {
+              ...sampleState.accounts[0]!,
+              doAccountStatus: "warning",
+            },
+            {
+              ...sampleState.accounts[0]!,
+              id: "doacc_2",
+              name: "do-empty",
+              doAccountStatus: "active",
+              activeDropletCount: 0,
+            },
+          ],
+        };
+      }
+      if (method === "doPool.renderArtifacts") return sampleArtifacts;
+      return null;
+    });
+
+    const user = userEvent.setup();
+    render(<DoPoolPage />);
+
+    // #4 DO warning 提醒展示而不误报锁号
+    expect(await screen.findByText("DO warning")).toBeInTheDocument();
+    expect(screen.getByText(/DO warning 提醒/)).toBeInTheDocument();
+
+    // #1 新增 DO 账号默认选中免快照 cloud_init（推荐）
+    await user.click(screen.getByRole("button", { name: /新增 DO 账号/ }));
+    expect(
+      await screen.findByDisplayValue("免快照 cloud-init 自动装 sing-box（推荐）"),
+    ).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "取消" }));
+
+    // #2 拉起弹窗支持「临时统一区域」
+    await user.click(screen.getByRole("button", { name: /批量拉起/ }));
+    const regionSelect = await screen.findByDisplayValue("跟随各账号自身区域");
+    await user.selectOptions(regionSelect, "fra1");
+    await user.click(screen.getByRole("button", { name: "立即批量拉起" }));
+    await waitFor(() => {
+      expect(mockAgentCall).toHaveBeenCalledWith("doPool.up", {
+        input: expect.objectContaining({
+          regionOverride: "fra1",
+        }),
+      });
+    });
+
+    // [F7] 实例表筛选为空时不误报“费用 $0/小时”，且支持一键清空筛选
+    await user.click(screen.getByRole("tab", { name: /节点池实例/ }));
+    await screen.findByText("198.51.100.88");
+    const accFilter = screen.getByDisplayValue("全部账号");
+    await user.selectOptions(accFilter, "doacc_2");
+    expect(
+      await screen.findByText(/当前筛选条件下没有匹配的实例（全池仍有 1 台实例/),
+    ).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "清空筛选条件" }));
+    expect(await screen.findByText("198.51.100.88")).toBeInTheDocument();
   });
 });

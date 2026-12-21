@@ -277,6 +277,8 @@ pub struct DoPoolUpInput {
     pub count_per_account: u32,
     pub total_count: u32,
     pub tag: Option<String>,
+    #[serde(default)]
+    pub region_override: Option<String>,
     pub use_cloud_init_override: Option<bool>,
     pub auto_import_proxies: bool,
     pub import_hy2: bool,

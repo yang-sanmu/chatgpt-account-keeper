@@ -19,7 +19,7 @@ import type {
   DoSnapshotView,
 } from "@/ipc/coreBindings";
 import { notify } from "@/lib/notify";
-import { Check, Confirm, Field, attempt, selectClass } from "./shared";
+import { Check, Confirm, DO_REGIONS, Field, attempt, selectClass } from "./shared";
 
 export function DoUpDialog({
   accounts,
@@ -43,6 +43,7 @@ export function DoUpDialog({
   const [countPerAccountText, setCountPerAccountText] = useState(() =>
     String(settings.defaultCount || 10),
   );
+  const [regionOverride, setRegionOverride] = useState("");
   const [cloudInitOverride, setCloudInitOverride] = useState<"account" | "cloud_init" | "snapshot">("account");
   const [autoImport, setAutoImport] = useState(false);
   const [importHy2, setImportHy2] = useState(false);
@@ -91,6 +92,7 @@ export function DoUpDialog({
           countPerAccount: mode === "uniform" ? (parsedUniform ?? 0) : 0,
           totalCount: mode === "total" ? (parsedTotal ?? 0) : 0,
           tag: null,
+          regionOverride: regionOverride.trim() || null,
           useCloudInitOverride:
             cloudInitOverride === "account"
               ? null
@@ -230,6 +232,20 @@ export function DoUpDialog({
                 <Input value={settings.defaultTag} disabled readOnly />
               </Field>
             )}
+            <Field label="临时统一区域" hint="仅本次生效，留空按各账号配置">
+              <select
+                className={selectClass}
+                value={regionOverride}
+                onChange={(e) => setRegionOverride(e.target.value)}
+              >
+                <option value="">跟随各账号自身区域</option>
+                {DO_REGIONS.filter((r) => r.value).map((r) => (
+                  <option key={r.value} value={r.value}>
+                    {r.label}
+                  </option>
+                ))}
+              </select>
+            </Field>
             <Field label="镜像策略覆盖">
               <select
                 className={selectClass}
@@ -238,9 +254,9 @@ export function DoUpDialog({
                   setCloudInitOverride(e.target.value as typeof cloudInitOverride)
                 }
               >
-                <option value="account">遵循各账号自身配置</option>
-                <option value="snapshot">强制走母机快照（最快 30-50s）</option>
-                <option value="cloud_init">强制免快照 cloud-init 直装</option>
+                <option value="account">遵循各账号自身配置（默认免快照）</option>
+                <option value="cloud_init">强制免快照 cloud-init 直装（推荐）</option>
+                <option value="snapshot">强制走母机快照（需先构建快照）</option>
               </select>
             </Field>
           </div>

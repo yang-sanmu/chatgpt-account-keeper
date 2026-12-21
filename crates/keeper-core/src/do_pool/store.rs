@@ -112,6 +112,14 @@ fn validate_account_name(raw: &str) -> Result<String, CoreError> {
     Ok(trimmed.to_string())
 }
 
+// DO 已下架 Debian 12。读取旧预设和导入旧配置时沿用密钥，仅替换失效的默认镜像。
+fn effective_base_image(raw: &str) -> &str {
+    match raw.trim() {
+        "" | "debian-12-x64" => "debian-13-x64",
+        image => image,
+    }
+}
+
 fn validate_preset_name(raw: &str) -> Result<String, CoreError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.chars().count() > 64 {
@@ -290,7 +298,7 @@ impl KeeperRepository {
                 id: r.get(0)?,
                 name: r.get(1)?,
                 is_active: r.get::<_, i64>(2)? != 0,
-                base_image: r.get(3)?,
+                base_image: effective_base_image(&r.get::<_, String>(3)?).to_owned(),
                 vless_port: r.get(4)?,
                 hy2_port: r.get(5)?,
                 sni_domain: r.get(6)?,
@@ -421,11 +429,7 @@ impl KeeperRepository {
         input: DoPoolPresetCreateLocal,
     ) -> Result<DoPoolPreset, CoreError> {
         let name = validate_preset_name(&input.name)?;
-        let base_image = validate_base_image(if input.base_image.trim().is_empty() {
-            "debian-12-x64"
-        } else {
-            &input.base_image
-        })?;
+        let base_image = validate_base_image(effective_base_image(&input.base_image))?;
         let sni = input
             .sni_domain
             .trim()
@@ -466,14 +470,9 @@ impl KeeperRepository {
                 .filter(|s| !s.is_empty())
                 .unwrap_or(&default_name),
         )?;
-        let base_image = validate_base_image(
-            input
-                .base_image
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("debian-12-x64"),
-        )?;
+        let base_image = validate_base_image(effective_base_image(
+            input.base_image.as_deref().unwrap_or_default(),
+        ))?;
         let sni = node.config.sni_domain.trim().to_ascii_lowercase();
         let key_fp = compute_preset_key_fingerprint(
             node.config.vless_port,
@@ -515,11 +514,7 @@ impl KeeperRepository {
         input: DoPoolPresetImportManual,
     ) -> Result<DoPoolPreset, CoreError> {
         let name = validate_preset_name(&input.name)?;
-        let base_image = validate_base_image(if input.base_image.trim().is_empty() {
-            "debian-12-x64"
-        } else {
-            &input.base_image
-        })?;
+        let base_image = validate_base_image(effective_base_image(&input.base_image))?;
         let sni = input
             .sni_domain
             .trim()
@@ -706,7 +701,7 @@ impl KeeperRepository {
         let region = validate_slug_optional(&input.region, "区域")?;
         let size = validate_slug_optional(&input.size, "机型")?;
         let snapshot_mode = if input.snapshot_mode.trim().is_empty() {
-            "auto".to_string()
+            "cloud_init".to_string()
         } else {
             input.snapshot_mode.trim().to_string()
         };
@@ -792,31 +787,38 @@ impl KeeperRepository {
             return Err(CoreError::conflict("DO 账号名称已存在"));
         }
 
-        let (sealed_token, token_hint): (Option<String>, Option<String>) = if input.clear_api_token
-        {
-            (None, None)
-        } else if let Some(raw_tok) = input
+        // [F4] 普通编辑设为已注销归档（closed）时统一清除本地 API Token，且禁止同时写入新 Token
+        let raw_token_input = input
             .api_token
             .as_deref()
             .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            if raw_tok.len() > 512 || raw_tok.contains(['\r', '\n', '\0']) {
-                return Err(CoreError::validation("API Token 格式无效"));
-            }
-            (
-                Some(seal.seal_do_account_token(&id, raw_tok)?),
-                Some(mask_do_token(raw_tok)),
-            )
-        } else if existing.is_some() {
-            db.query_row(
-                "SELECT sealed_api_token, token_hint FROM do_accounts WHERE id = ?1",
-                [&id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )?
-        } else {
-            (None, None)
-        };
+            .filter(|s| !s.is_empty());
+        if lifecycle == "closed" && raw_token_input.is_some() {
+            return Err(CoreError::validation(
+                "已注销归档状态的账号不能保存 API Token，请先切换为启用状态",
+            ));
+        }
+
+        let (sealed_token, token_hint): (Option<String>, Option<String>) =
+            if lifecycle == "closed" || input.clear_api_token {
+                (None, None)
+            } else if let Some(raw_tok) = raw_token_input {
+                if raw_tok.len() > 512 || raw_tok.contains(['\r', '\n', '\0']) {
+                    return Err(CoreError::validation("API Token 格式无效"));
+                }
+                (
+                    Some(seal.seal_do_account_token(&id, raw_tok)?),
+                    Some(mask_do_token(raw_tok)),
+                )
+            } else if existing.is_some() {
+                db.query_row(
+                    "SELECT sealed_api_token, token_hint FROM do_accounts WHERE id = ?1",
+                    [&id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?
+            } else {
+                (None, None)
+            };
 
         let now = now_iso();
         if let Some(prev) = existing {
@@ -1450,7 +1452,7 @@ impl KeeperRepository {
                     let base_image = p
                         .get("baseImage")
                         .and_then(Value::as_str)
-                        .unwrap_or("debian-12-x64")
+                        .unwrap_or_default()
                         .to_string();
                     let vless_port = p
                         .get("vlessPort")
@@ -1564,10 +1566,12 @@ impl KeeperRepository {
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .trim();
-            let (snapshot_mode, pinned_snapshot_id) = if raw_snap.eq_ignore_ascii_case("cloud-init")
+            let (snapshot_mode, pinned_snapshot_id) = if raw_snap.is_empty()
+                || raw_snap.eq_ignore_ascii_case("cloud-init")
+                || raw_snap.eq_ignore_ascii_case("cloud_init")
             {
                 ("cloud_init".into(), String::new())
-            } else if raw_snap.is_empty() {
+            } else if raw_snap.eq_ignore_ascii_case("auto") {
                 ("auto".into(), String::new())
             } else {
                 ("pinned".into(), raw_snap.to_string())

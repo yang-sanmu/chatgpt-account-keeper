@@ -21,6 +21,8 @@ import type {
 import { notify } from "@/lib/notify";
 import { Check, Field, attempt, selectClass } from "./shared";
 
+const DEFAULT_BASE_IMAGE = "debian-13-x64";
+
 export function DoPresetAndSettingsDialog({
   settings,
   presets,
@@ -41,7 +43,7 @@ export function DoPresetAndSettingsDialog({
 
   // 本地一键生成表单
   const [localName, setLocalName] = useState("默认 DO 预设");
-  const [localImage, setLocalImage] = useState("debian-12-x64");
+  const [localImage, setLocalImage] = useState(DEFAULT_BASE_IMAGE);
   const [localVless, setLocalVless] = useState(56702);
   const [localHy2, setLocalHy2] = useState(443);
   const [localSni, setLocalSni] = useState("aws.amazon.com");
@@ -53,7 +55,7 @@ export function DoPresetAndSettingsDialog({
   // 手动导入表单
   const [manual, setManual] = useState({
     name: "手动导入预设",
-    baseImage: "debian-12-x64",
+    baseImage: DEFAULT_BASE_IMAGE,
     vlessPort: 56702,
     hy2Port: 443,
     sniDomain: "aws.amazon.com",
@@ -87,7 +89,7 @@ export function DoPresetAndSettingsDialog({
       await agentCall("doPool.createPresetLocal", {
         input: {
           name: localName.trim() || "默认 DO 预设",
-          baseImage: localImage.trim() || "debian-12-x64",
+          baseImage: localImage.trim() || DEFAULT_BASE_IMAGE,
           vlessPort: localVless,
           hy2Port: localHy2,
           sniDomain: localSni.trim() || "aws.amazon.com",
@@ -114,7 +116,7 @@ export function DoPresetAndSettingsDialog({
         input: {
           vpsId: cloneVpsId,
           name: cloneName.trim() || null,
-          baseImage: "debian-12-x64",
+          baseImage: DEFAULT_BASE_IMAGE,
           activate: true,
         },
       });

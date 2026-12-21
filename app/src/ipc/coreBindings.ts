@@ -862,6 +862,7 @@ export type DoPoolUpInput = {
 	countPerAccount: number,
 	totalCount: number,
 	tag: string | null,
+	regionOverride?: string | null,
 	useCloudInitOverride: boolean | null,
 	autoImportProxies: boolean,
 	importHy2: boolean,

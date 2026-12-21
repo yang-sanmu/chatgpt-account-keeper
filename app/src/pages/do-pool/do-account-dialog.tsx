@@ -122,15 +122,28 @@ export function DoAccountDialog({
                 value={form.lifecycleStatus}
                 onChange={(e) => {
                   const next = e.target.value;
-                  patch({
-                    lifecycleStatus: next,
-                    enabled: next === "active" ? form.enabled : false,
-                  });
+                  if (next === "closed") {
+                    patch({
+                      lifecycleStatus: next,
+                      enabled: false,
+                      clearApiToken: true,
+                    });
+                    setTokenInput("");
+                  } else {
+                    patch({
+                      lifecycleStatus: next,
+                      enabled: next === "active" ? form.enabled : false,
+                      clearApiToken:
+                        form.lifecycleStatus === "closed"
+                          ? false
+                          : form.clearApiToken,
+                    });
+                  }
                 }}
               >
                 <option value="active">正常启用</option>
                 <option value="disabled">暂停使用（不参与批量拉起）</option>
-                <option value="closed">已注销归档</option>
+                <option value="closed">已注销归档（保存时清除 Token）</option>
               </select>
             </Field>
           </div>
@@ -139,33 +152,43 @@ export function DoAccountDialog({
             <Field
               label="DigitalOcean API Token"
               hint={
-                account?.hasApiToken
-                  ? `已加密保存（${account.tokenHint ?? "****"}），留空保持不变`
-                  : "个人访问令牌 dop_v1_..."
+                form.lifecycleStatus === "closed"
+                  ? "已注销归档状态将自动清除本地 API Token"
+                  : account?.hasApiToken
+                    ? `已加密保存（${account.tokenHint ?? "****"}），留空保持不变`
+                    : "个人访问令牌 dop_v1_..."
               }
             >
               <Input
                 type="password"
                 autoComplete="off"
                 value={tokenInput}
-                disabled={form.clearApiToken}
+                disabled={form.clearApiToken || form.lifecycleStatus === "closed"}
                 placeholder={
-                  account?.hasApiToken
-                    ? "输入新 Token 以替换，或留空保持原 Token"
-                    : "粘贴 dop_v1_...（也可先保存后打开 Profile 控制台去申请）"
+                  form.lifecycleStatus === "closed"
+                    ? "已注销归档状态不保存 API Token"
+                    : account?.hasApiToken
+                      ? "输入新 Token 以替换，或留空保持原 Token"
+                      : "粘贴 dop_v1_...（也可先保存后打开 Profile 控制台去申请）"
                 }
                 onChange={(e) => setTokenInput(e.target.value)}
               />
             </Field>
-            {account?.hasApiToken && (
-              <Check
-                label="清除已保存的 API Token"
-                checked={form.clearApiToken}
-                set={(clearApiToken) => {
-                  patch({ clearApiToken });
-                  if (clearApiToken) setTokenInput("");
-                }}
-              />
+            {form.lifecycleStatus === "closed" ? (
+              <p className="text-xs text-warn">
+                保存为已注销归档后将自动清除本地已保存的 API Token，且该账号不再参与云端同步或一键销毁。
+              </p>
+            ) : (
+              account?.hasApiToken && (
+                <Check
+                  label="清除已保存的 API Token"
+                  checked={form.clearApiToken}
+                  set={(clearApiToken) => {
+                    patch({ clearApiToken });
+                    if (clearApiToken) setTokenInput("");
+                  }}
+                />
+              )
             )}
           </div>
 
@@ -233,9 +256,9 @@ export function DoAccountDialog({
                 value={form.snapshotMode}
                 onChange={(e) => patch({ snapshotMode: e.target.value })}
               >
-                <option value="auto">自动匹配母机快照（推荐）</option>
+                <option value="cloud_init">免快照 cloud-init 自动装 sing-box（推荐）</option>
+                <option value="auto">自动匹配母机快照</option>
                 <option value="pinned">严格指定快照 ID</option>
-                <option value="cloud_init">免快照 cloud-init 自动装 sing-box</option>
               </select>
             </Field>
             {form.snapshotMode === "pinned" && (

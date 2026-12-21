@@ -29,6 +29,7 @@ type DropletProxyOverrides = HashMap<(String, i64), (Option<String>, Option<Stri
 #[derive(Clone)]
 struct ActiveDoTask {
     action: String,
+    run_id: Option<String>,
     is_write: bool,
     /// `None` 表示作用范围为全局/全部账号；`Some(set)` 表示限定账号集合。
     account_ids: Option<HashSet<String>>,
@@ -63,9 +64,19 @@ impl DoPoolManager {
                 return;
             }
             for task in map.values() {
-                if task.action == run_id_or_action {
+                if task.run_id.as_deref() == Some(run_id_or_action)
+                    || task.action == run_id_or_action
+                {
                     task.cancel.cancel();
                 }
+            }
+        }
+    }
+
+    pub(crate) fn bind_run_id(&self, lease_key: &str, run_id: String) {
+        if let Ok(mut map) = self.active.lock() {
+            if let Some(task) = map.get_mut(lease_key) {
+                task.run_id = Some(run_id);
             }
         }
     }
@@ -128,6 +139,7 @@ impl DoPoolManager {
             lease_key,
             ActiveDoTask {
                 action: action.to_string(),
+                run_id: None,
                 is_write,
                 account_ids,
                 cancel,
@@ -717,6 +729,8 @@ impl KeeperCore {
             scope_account_ids,
             cancel.clone(),
         )?;
+        let lease_key_for_bind = lease_key.clone();
+        let lease_key_for_bg = lease_key.clone();
         let lease = ActiveLease {
             core: Arc::clone(self),
             lease_key,
@@ -724,7 +738,7 @@ impl KeeperCore {
         let core = Arc::clone(self);
         let cancel_bg = cancel.clone();
 
-        self.operations().try_spawn_tracked(
+        let dto = self.operations().try_spawn_tracked(
             &format!("do-pool-{action}"),
             OperationDeclareOptions {
                 resource_id,
@@ -734,6 +748,7 @@ impl KeeperCore {
             move |op| async move {
                 let _lease = lease;
                 let run_id = op.id().to_string();
+                core.do_pool.bind_run_id(&lease_key_for_bg, run_id.clone());
                 if let Ok(repo) = core.lock_repo() {
                     let _ = repo.do_pool_run_start(&run_id, action);
                 }
@@ -794,7 +809,9 @@ impl KeeperCore {
                     }))
                 })
             },
-        )
+        )?;
+        self.do_pool.bind_run_id(&lease_key_for_bind, dto.id.clone());
+        Ok(dto)
     }
 
     pub fn do_pool_start_sync(
@@ -923,9 +940,28 @@ impl KeeperCore {
                     } else {
                         format!("，⚠ 残留临时母机 {} 台", tmp_ds.len())
                     };
+                    let status_note = match info.status.as_deref() {
+                        Some(st) if st != "active" => {
+                            let msg = info
+                                .status_message
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty());
+                            match msg {
+                                Some(m) => format!(" | DO 状态 {st}（{m}）"),
+                                None => format!(" | DO 状态 {st}"),
+                            }
+                        }
+                        _ => String::new(),
+                    };
+                    let log_level = if status_note.is_empty() {
+                        "info"
+                    } else {
+                        "warn"
+                    };
                     logger.log(
                         &format!(
-                            "✓ [{}] 上限 {} | 快照 {} | 实例 {}{}",
+                            "✓ [{}] 上限 {} | 快照 {} | 实例 {}{}{}",
                             acc.name,
                             info.droplet_limit
                                 .map(|n| n.to_string())
@@ -933,8 +969,9 @@ impl KeeperCore {
                             snaps.len(),
                             pool_ds.len(),
                             extra,
+                            status_note,
                         ),
-                        "info",
+                        log_level,
                     );
                 }
                 Err(e) => {
@@ -1699,6 +1736,22 @@ impl KeeperCore {
                 )));
             }
         }
+        if let Some(custom_region) = input
+            .region_override
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if custom_region.len() > 32
+                || !custom_region
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            {
+                return Err(CoreError::validation(
+                    "临时统一区域格式无效，请使用类似 sgp1 / fra1 / blr1 的区域代码",
+                ));
+            }
+        }
         Ok(())
     }
 
@@ -1750,25 +1803,28 @@ impl KeeperCore {
         let ts = format_timestamp_tag();
         // [B09] 每次拉起使用唯一批次 Tag，杜绝同分钟串批
         let batch_tag = make_unique_batch_tag();
-        let mut plan: Vec<(RawDoAccountRow, u32)> = Vec::new();
-        let mut remaining_total = input.total_count;
-        for acc in targets {
-            let mut cnt = match count_mode {
-                "uniform" => input.count_per_account,
-                _ => acc.default_count.unwrap_or(settings.default_count),
-            };
-            if count_mode == "total" {
-                if remaining_total == 0 {
-                    break;
+        let region_override: Option<String> = input
+            .region_override
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase);
+
+        let mut remaining_caps: Vec<(RawDoAccountRow, u32)> = targets
+            .into_iter()
+            .filter_map(|acc| {
+                let cap = match count_mode {
+                    "uniform" => input.count_per_account,
+                    _ => acc.default_count.unwrap_or(settings.default_count),
+                };
+                if cap > 0 {
+                    Some((acc, cap))
+                } else {
+                    None
                 }
-                cnt = cnt.min(remaining_total);
-                remaining_total -= cnt;
-            }
-            if cnt > 0 {
-                plan.push((acc, cnt));
-            }
-        }
-        if plan.is_empty() {
+            })
+            .collect();
+        if remaining_caps.is_empty() {
             return Err(CoreError::validation("计划创建台数为 0"));
         }
 
@@ -1776,10 +1832,14 @@ impl KeeperCore {
             .as_ref()
             .map(|p| build_preset_user_data(p, false));
 
+        let region_hint = region_override
+            .as_deref()
+            .map(|r| format!("，临时统一区域：{r}"))
+            .unwrap_or_default();
         logger.log(
             &format!(
-                "[1/2] 开始向 {} 个账号并发批量创建实例（标签：{active_tag}, {batch_tag}）...",
-                plan.len()
+                "[1/2] 开始向最多 {} 个候选账号并发批量创建实例（标签：{active_tag}, {batch_tag}{region_hint}）...",
+                remaining_caps.len()
             ),
             "info",
         );
@@ -1793,88 +1853,138 @@ impl KeeperCore {
         }
 
         let sem = Arc::new(Semaphore::new(DO_API_CONCURRENCY));
-        let mut futs = FuturesUnordered::new();
         let chunk_sleep = if api_base_override.is_some() {
             Duration::from_millis(5)
         } else {
             Duration::from_secs(2)
         };
 
-        for (acc, cnt) in plan {
-            let sem = Arc::clone(&sem);
-            let settings = settings.clone();
-            let active_tag = active_tag.clone();
-            let batch_tag = batch_tag.clone();
-            let ts = ts.clone();
-            let resolved_preset = resolved_preset.clone();
-            let cloud_init_script = cloud_init_script.clone();
-            let force_ci = input.use_cloud_init_override;
-            let cancel = cancel.clone();
-            let api_base = api_base_override.map(ToString::to_string);
+        // [F1] total 模式支持账号失败/配额不足后自动向后续有余量账号动态补位，同时保持单轮多号并发
+        let mut submitted: Vec<SubmittedAcc> = Vec::new();
+        let mut failed_account_ids: HashSet<String> = HashSet::new();
+        let mut round: u32 = 0;
 
-            futs.push(async move {
-                let _permit = sem.acquire_owned().await.ok();
-                if cancel.is_cancelled() {
-                    return (
-                        acc.name.clone(),
-                        Err(CoreError::new(codes::CANCELLED, "任务已取消", false)),
-                    );
+        loop {
+            round += 1;
+            let round_plan: Vec<(RawDoAccountRow, u32)> = if count_mode == "total" {
+                let submitted_so_far: usize = submitted.iter().map(|s| s.created_ids.len()).sum();
+                let mut need = (input.total_count as usize).saturating_sub(submitted_so_far) as u32;
+                if need == 0 {
+                    break;
                 }
-                let acc_name = acc.name.clone();
-                let acc_inner = acc.clone();
-                let default_size = settings.default_size.clone();
-                let res: Result<(SubmittedAcc, Option<String>, String), CoreError> = self
-                    .with_do_client_for_account(
-                        &settings,
-                        &acc,
-                        api_base.as_deref(),
-                        |client| async move {
-                            let resolved = self
-                                .resolve_account_image_and_region(
-                                    &acc_inner,
-                                    &client,
-                                    resolved_preset.as_ref(),
-                                    force_ci,
-                                    None,
-                                )
-                                .await?;
-                            let size = if acc_inner.size.trim().is_empty() {
-                                default_size
-                            } else {
-                                acc_inner.size.clone()
-                            };
-                            let safe_acc = sanitize_droplet_slug(&acc_inner.name);
-                            let names: Vec<String> = (1..=cnt)
-                                .map(|i| format!("vpn-{safe_acc}-{ts}-{i:03}"))
-                                .collect();
-                            let ud = if resolved.use_cloud_init {
-                                cloud_init_script.as_deref()
-                            } else {
-                                None
-                            };
-                            let tags = vec![active_tag.clone(), batch_tag.clone()];
-                            let mut created_ids: HashSet<i64> = HashSet::new();
-                            let mut partial_warn: Option<String> = None;
-                            for (chunk_idx, chunk) in names.chunks(10).enumerate() {
-                                if cancel.is_cancelled() {
-                                    if created_ids.is_empty() {
-                                        return Err(CoreError::new(
-                                            codes::CANCELLED,
-                                            "任务已取消",
-                                            false,
-                                        ));
-                                    }
-                                    partial_warn = Some(format!(
-                                        "账号 [{}] 已取消后续分批（此前已提交 {} 台将继续追踪）",
-                                        acc_inner.name,
-                                        created_ids.len()
-                                    ));
-                                    break;
-                                }
-                                if chunk_idx > 0 {
-                                    if let Err(e) = sleep_or_cancel(chunk_sleep, &cancel).await {
+                let mut next_plan = Vec::new();
+                let mut next_caps = Vec::new();
+                for (acc, cap) in remaining_caps {
+                    if failed_account_ids.contains(&acc.id) || cap == 0 {
+                        continue;
+                    }
+                    if need > 0 {
+                        let take = cap.min(need);
+                        need -= take;
+                        next_plan.push((acc.clone(), take));
+                        if cap > take {
+                            next_caps.push((acc, cap - take));
+                        }
+                    } else {
+                        next_caps.push((acc, cap));
+                    }
+                }
+                remaining_caps = next_caps;
+                next_plan
+            } else {
+                std::mem::take(&mut remaining_caps)
+            };
+
+            if round_plan.is_empty() {
+                break;
+            }
+            if round > 1 {
+                let shortfall = (input.total_count as usize)
+                    .saturating_sub(submitted.iter().map(|s| s.created_ids.len()).sum::<usize>());
+                logger.log(
+                    &format!(
+                        "⚠ 第 {} 轮后存在缺额 {shortfall} 台，自动向后续 {} 个有余量账号动态补位...",
+                        round - 1,
+                        round_plan.len()
+                    ),
+                    "warn",
+                );
+            }
+
+            let mut futs = FuturesUnordered::new();
+            for (acc, cnt) in round_plan {
+                let sem = Arc::clone(&sem);
+                let settings = settings.clone();
+                let active_tag = active_tag.clone();
+                let batch_tag = batch_tag.clone();
+                let ts = ts.clone();
+                let resolved_preset = resolved_preset.clone();
+                let cloud_init_script = cloud_init_script.clone();
+                let force_ci = input.use_cloud_init_override;
+                let region_ov = region_override.clone();
+                let cancel = cancel.clone();
+                let api_base = api_base_override.map(ToString::to_string);
+
+                futs.push(async move {
+                    let _permit = sem.acquire_owned().await.ok();
+                    if cancel.is_cancelled() {
+                        return (
+                            acc.id.clone(),
+                            acc.name.clone(),
+                            cnt,
+                            Err(CoreError::new(codes::CANCELLED, "任务已取消", false)),
+                        );
+                    }
+                    let acc_id = acc.id.clone();
+                    let acc_name = acc.name.clone();
+                    let acc_inner = acc.clone();
+                    let default_size = settings.default_size.clone();
+                    let res: Result<(SubmittedAcc, Option<String>, String), CoreError> = self
+                        .with_do_client_for_account(
+                            &settings,
+                            &acc,
+                            api_base.as_deref(),
+                            |client| async move {
+                                let resolved = self
+                                    .resolve_account_image_and_region(
+                                        &acc_inner,
+                                        &client,
+                                        resolved_preset.as_ref(),
+                                        force_ci,
+                                        region_ov.as_deref(),
+                                    )
+                                    .await?;
+                                let size = if acc_inner.size.trim().is_empty() {
+                                    default_size
+                                } else {
+                                    acc_inner.size.clone()
+                                };
+                                let safe_acc = sanitize_droplet_slug(&acc_inner.name);
+                                let names: Vec<String> = (1..=cnt)
+                                    .map(|i| {
+                                        if round == 1 {
+                                            format!("vpn-{safe_acc}-{ts}-{i:03}")
+                                        } else {
+                                            format!("vpn-{safe_acc}-{ts}-r{round}-{i:03}")
+                                        }
+                                    })
+                                    .collect();
+                                let ud = if resolved.use_cloud_init {
+                                    cloud_init_script.as_deref()
+                                } else {
+                                    None
+                                };
+                                let tags = vec![active_tag.clone(), batch_tag.clone()];
+                                let mut created_ids: HashSet<i64> = HashSet::new();
+                                let mut partial_warn: Option<String> = None;
+                                for (chunk_idx, chunk) in names.chunks(10).enumerate() {
+                                    if cancel.is_cancelled() {
                                         if created_ids.is_empty() {
-                                            return Err(e);
+                                            return Err(CoreError::new(
+                                                codes::CANCELLED,
+                                                "任务已取消",
+                                                false,
+                                            ));
                                         }
                                         partial_warn = Some(format!(
                                             "账号 [{}] 已取消后续分批（此前已提交 {} 台将继续追踪）",
@@ -1883,96 +1993,139 @@ impl KeeperCore {
                                         ));
                                         break;
                                     }
-                                }
-                                match client
-                                    .create_droplets(
-                                        chunk,
-                                        &resolved.region,
-                                        &size,
-                                        &resolved.image,
-                                        &tags,
-                                        ud,
-                                    )
-                                    .await
-                                {
-                                    Ok(created) => {
-                                        if let Ok(repo) = self.lock_repo() {
-                                            for d in &created {
-                                                let _ = repo.do_upsert_droplet(
-                                                    &acc_inner.id,
-                                                    d,
-                                                    false,
-                                                    resolved.preset_id.as_deref(),
-                                                    resolved.use_cloud_init,
-                                                );
+                                    if chunk_idx > 0 {
+                                        if let Err(e) = sleep_or_cancel(chunk_sleep, &cancel).await
+                                        {
+                                            if created_ids.is_empty() {
+                                                return Err(e);
+                                            }
+                                            partial_warn = Some(format!(
+                                                "账号 [{}] 已取消后续分批（此前已提交 {} 台将继续追踪）",
+                                                acc_inner.name,
+                                                created_ids.len()
+                                            ));
+                                            break;
+                                        }
+                                    }
+                                    match client
+                                        .create_droplets(
+                                            chunk,
+                                            &resolved.region,
+                                            &size,
+                                            &resolved.image,
+                                            &tags,
+                                            ud,
+                                        )
+                                        .await
+                                    {
+                                        Ok(created) => {
+                                            if let Ok(repo) = self.lock_repo() {
+                                                for d in &created {
+                                                    let _ = repo.do_upsert_droplet(
+                                                        &acc_inner.id,
+                                                        d,
+                                                        false,
+                                                        resolved.preset_id.as_deref(),
+                                                        resolved.use_cloud_init,
+                                                    );
+                                                }
+                                            }
+                                            for d in created {
+                                                created_ids.insert(d.id);
                                             }
                                         }
-                                        for d in created {
-                                            created_ids.insert(d.id);
+                                        Err(e) if !created_ids.is_empty() => {
+                                            partial_warn = Some(format!(
+                                                "账号 [{}] 后续分批提交失败（已提交 {}/{cnt} 台，将继续等待已创建实例就绪）：{}",
+                                                acc_inner.name,
+                                                created_ids.len(),
+                                                e.message
+                                            ));
+                                            break;
                                         }
+                                        Err(e) => return Err(e),
                                     }
-                                    Err(e) if !created_ids.is_empty() => {
-                                        partial_warn = Some(format!(
-                                            "账号 [{}] 后续分批提交失败（已提交 {}/{cnt} 台，将继续等待已创建实例就绪）：{}",
-                                            acc_inner.name,
-                                            created_ids.len(),
-                                            e.message
-                                        ));
-                                        break;
-                                    }
-                                    Err(e) => return Err(e),
                                 }
-                            }
-                            let created_total = created_ids.len();
-                            let info_line = format!(
-                                "  -> [{}] 区域={} | 镜像={} ({}) | 已提交 {created_total} 台",
-                                acc_inner.name, resolved.region, resolved.image, resolved.desc
-                            );
-                            Ok((
-                                SubmittedAcc {
-                                    acc: acc_inner,
-                                    created_ids,
-                                    use_cloud_init: resolved.use_cloud_init,
-                                    preset_id: resolved.preset_id,
-                                },
-                                partial_warn,
-                                info_line,
-                            ))
-                        },
-                    )
-                    .await;
-                (acc_name, res)
-            });
-        }
+                                let created_total = created_ids.len();
+                                let info_line = format!(
+                                    "  -> [{}] 区域={} | 镜像={} ({}) | 已提交 {created_total} 台",
+                                    acc_inner.name, resolved.region, resolved.image, resolved.desc
+                                );
+                                Ok((
+                                    SubmittedAcc {
+                                        acc: acc_inner,
+                                        created_ids,
+                                        use_cloud_init: resolved.use_cloud_init,
+                                        preset_id: resolved.preset_id,
+                                    },
+                                    partial_warn,
+                                    info_line,
+                                ))
+                            },
+                        )
+                        .await;
+                    (acc_id, acc_name, cnt, res)
+                });
+            }
 
-        let mut submitted: Vec<SubmittedAcc> = Vec::new();
-        while let Some((acc_name, res)) = futs.next().await {
-            match res {
-                Ok((sub, warn, line)) => {
-                    if let Some(w) = warn {
-                        logger.log(&format!("⚠ {w}"), "warn");
+            while let Some((acc_id, acc_name, planned_cnt, res)) = futs.next().await {
+                match res {
+                    Ok((sub, warn, line)) => {
+                        if let Some(w) = warn {
+                            logger.log(&format!("⚠ {w}"), "warn");
+                        }
+                        logger.log(&line, "info");
+                        if sub.created_ids.len() < planned_cnt as usize {
+                            failed_account_ids.insert(acc_id.clone());
+                        }
+                        if let Some(existing) = submitted.iter_mut().find(|s| s.acc.id == acc_id) {
+                            existing.created_ids.extend(sub.created_ids);
+                        } else {
+                            submitted.push(sub);
+                        }
                     }
-                    logger.log(&line, "info");
-                    submitted.push(sub);
-                }
-                Err(e) => {
-                    if e.code == codes::CANCELLED && submitted.is_empty() {
-                        return Err(e);
+                    Err(e) => {
+                        if e.code == codes::CANCELLED && submitted.is_empty() {
+                            return Err(e);
+                        }
+                        failed_account_ids.insert(acc_id);
+                        logger.log(
+                            &format!(
+                                "✗ 账号 [{acc_name}] 创建失败（继续其余账号）：{}",
+                                e.message
+                            ),
+                            "error",
+                        );
                     }
-                    logger.log(
-                        &format!(
-                            "✗ 账号 [{acc_name}] 创建失败（继续其余账号）：{}",
-                            e.message
-                        ),
-                        "error",
-                    );
                 }
+            }
+
+            if count_mode != "total" || cancel.is_cancelled() {
+                break;
+            }
+            let total_now: usize = submitted.iter().map(|s| s.created_ids.len()).sum();
+            if total_now >= input.total_count as usize {
+                break;
+            }
+            remaining_caps.retain(|(acc, cap)| !failed_account_ids.contains(&acc.id) && *cap > 0);
+            if remaining_caps.is_empty() {
+                break;
             }
         }
 
         let total_expected: usize = submitted.iter().map(|s| s.created_ids.len()).sum();
         if total_expected == 0 {
             return Err(CoreError::validation("没有成功提交任何实例创建请求"));
+        }
+        if count_mode == "total" && total_expected < input.total_count as usize {
+            logger.log(
+                &format!(
+                    "⚠ 已尝试全部可用账号，实际提交 {total_expected}/{} 台（缺额 {} 台）",
+                    input.total_count,
+                    (input.total_count as usize).saturating_sub(total_expected)
+                ),
+                "warn",
+            );
         }
 
         logger.log(
@@ -2355,6 +2508,12 @@ impl KeeperCore {
                 .filter(|a| filter.is_empty() || filter.contains(a.id.as_str()))
                 .cloned()
                 .collect();
+            // [F11] 无已配置 Token 的目标账号时明确报错，不伪报“费用 $0/小时”
+            if targets.is_empty() {
+                return Err(CoreError::validation(
+                    "没有已配置 API Token 的目标 DO 账号可执行销毁",
+                ));
+            }
 
             logger.log(
                 &format!(
@@ -2608,6 +2767,11 @@ impl KeeperCore {
             if let Ok(repo) = self.lock_repo() {
                 let _ = repo.do_remove_droplets_cache(&confirmed_keys);
             }
+        }
+
+        // [F11] 合并复核 GET 期间收到的取消信号，确保已下发目标完成复核清理后最终状态准确反映已取消
+        if cancel.is_cancelled() {
+            was_cancelled = true;
         }
 
         // [B04] 仅当全部目标复核确认 0 残留且零失败时才宣告费用归零

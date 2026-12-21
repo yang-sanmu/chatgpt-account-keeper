@@ -65,28 +65,35 @@ R2 复审确认 `[B01]`–`[B15]` 中 14 项已关闭，仅 `[B05]` 存在一处
   - `app/src/pages/do-pool/do-pool-page.tsx`：`activeActions.length > 0` 期间禁用页面「导入 JSON」入口（后端互斥仍独立生效）。
   - `crates/keeper-core/src/do_pool/tests.rs` & `app/src/pages/do-pool/do-pool-page.test.tsx`：新增 7 账号并发排队 Down + 同名 JSON 覆盖阻断真实编排 Mock 回归用例（验证活跃期间覆盖被拒、原始凭据与默认标签保持不变、7 次 DELETE 均未使用替换凭据、任务结束及异常 JSON 失败后均正常释放占位并恢复导入）及前端禁用断言。
 
-### 自动化验证结果
+- **自动化验证结果（最新）**
+  - `cargo test -p keeper-core --lib -j 2`：151 passed, 0 failed（含 11 个 `do_pool` 单元/编排回归测试与 6 个迁移测试）
+  - `cargo test -p keeper-app --lib -j 2 exported_typescript_bindings_are_up_to_date`：通过（[coreBindings.ts](file:///E:/GptAccount/app/src/ipc/coreBindings.ts) 已同步）
+  - `npm run typecheck` (`tsc --noEmit`)：0 errors
+  - `vitest run src/pages/do-pool/do-pool-page.test.tsx`：7 passed, 0 failed
+  - `npm run build` (`tsc --noEmit && vite build`)：通过
 
-- `cargo test -p keeper-core --lib -j 2`：150 passed, 0 failed（含 10 个 `do_pool` 单元/编排回归测试与 6 个迁移测试）
-- `cargo test -p keeper-app --lib -j 2`：47 passed, 0 failed（含 `exported_typescript_bindings_are_up_to_date`）
-- `npm run typecheck` (`tsc --noEmit`)：0 errors
-- `vitest run src/pages/do-pool/do-pool-page.test.tsx`：5 passed, 0 failed（全量前端 43 files / 386+ tests 见上轮基线，本轮仅改 `do-pool` 页面及测试）
-- `npm run build` (`tsc --noEmit && vite build`)：通过
+### 后续增强与遗留项收口（Debian 13 + 免快照默认 + 临时统一区域 + F1/F4/F7/F11/F12 + DO warning 透传）
+
+1. **Debian 13 镜像与数字快照 ID 修复（沿用本地未提交修复）**：`debian-12-x64` 映射升级为 `debian-13-x64`，数字快照 ID 以 JSON 整数发送至 `/v2/droplets`，补充无效镜像错误提示。
+2. **免快照（`cloud_init`）设为默认与推荐**：新增账号、后端缺省及 JSON 导入缺省 `snapshotId` 均默认 `cloud_init`，弹窗下拉将免快照置顶并标为推荐。
+3. **批量拉起支持「临时统一区域」**：`DoPoolUpInput` 新增 `region_override: Option<String>`，拉起弹窗新增「临时统一区域」下拉（仅本次生效，留空跟随各账号自身区域）。
+4. **DO `warning` 状态解析与提示优化**：`DoApiAccount` 解析 `status_message`，同步云端状态日志直接透传 DigitalOcean 官方原因；UI 将 `DO warning` 由红色降级为琥珀色提醒徽章并与锁号区分。
+5. **已修复高优工单**：`[F1]`、`[F4]`、`[F7]`、`[F11]`、`[F12]` 均已修复并补齐自动化回归用例。
 
 ### 后续工单登记
 
-- `[F1]` 总台数模式在账号创建失败后向后续有余量账号动态补位或展示缺额说明（`manager.rs`）
+- `[F1]` ~~总台数模式在账号创建失败后向后续有余量账号动态补位或展示缺额说明（`manager.rs`）~~（已修复）
 - `[F2]` 兼容旧 `do-accounts.json` 中数字型 `snapshotId` 导入（`store.rs`）
 - `[F3]` JSON 导入前先校验根对象与 `accounts` 数组结构再落盘设置/预设（`store.rs`）
-- `[F4]` 统一账号普通编辑设为 `closed` 与安全注销向导的清空 Token 归档语义（`do-account-dialog.tsx` / `store.rs`）
+- `[F4]` ~~统一账号普通编辑设为 `closed` 与安全注销向导的清空 Token 归档语义（`do-account-dialog.tsx` / `store.rs`）~~（已修复）
 - `[F5]` 账号删除后 Profile 清理失败重试入口及浏览器 `close_failed` 状态交互完善（`manager.rs` / `browser.rs` / `do-pool-page.tsx`）
 - `[F6]` 切换出口或自动环境策略时清理旧探测时区/语言/出口缓存（`store.rs` / `browser.rs`）
-- `[F7]` 统一实例状态统计、筛选空结果文案与交付过滤语义（`manager.rs` / `artifacts.rs` / `do-pool-page.tsx`）
+- `[F7]` ~~统一实例状态统计、筛选空结果文案与交付过滤语义（`manager.rs` / `artifacts.rs` / `do-pool-page.tsx`）~~（已修复）
 - `[F8]` Clash 异常回滚磁盘错误反馈及 `ips_only` 模式新增 IP 区域显示优化（`artifacts.rs`）
 - `[F9]` 完整迁移 JSON 导出区分未配置 Token 与读取失败并明示导出范围（`store.rs` / `do-artifacts-drawer.tsx`）
 - `[F10]` 持续补齐端到端编排测试、修正迁移模块历史 v21/v22 注释及维护交接文档（`do_pool/tests.rs` / `migrations.rs` / `docs/handoff-log.md`）
-- `[F11]` Down 空目标反馈及复核 GET 期间收到取消时的最终取消状态合并（`manager.rs`）
-- `[F12]` 活动任务表保留真实 `run_id` 并兼容按 `OperationDto.id` 或 `action` 取消（`manager.rs`）
+- `[F11]` ~~Down 空目标反馈及复核 GET 期间收到取消时的最终取消状态合并（`manager.rs`）~~（已修复）
+- `[F12]` ~~活动任务表保留真实 `run_id` 并兼容按 `OperationDto.id` 或 `action` 取消（`manager.rs`）~~（已修复）
 - `[F13]` 统一拒绝空白 `countMode`，保持 IPC 与页面枚举校验一致（`manager.rs`）
 - `[F14]` 交付物与交付 JSON 先为每台实例解析有效预设再判断是否允许单模板交付（`artifacts.rs` / `store.rs`）
 - `[F15]` 将交付抽屉数据版本过期响应保护扩展至 `clashSyncPreview` 与完整 JSON 导出请求（`do-artifacts-drawer.tsx`）

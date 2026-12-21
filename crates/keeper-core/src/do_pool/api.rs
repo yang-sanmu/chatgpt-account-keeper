@@ -21,6 +21,8 @@ pub(crate) struct DoApiAccount {
     pub email: Option<String>,
     pub droplet_limit: Option<u32>,
     pub status: Option<String>,
+    #[serde(default)]
+    pub status_message: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -354,10 +356,15 @@ impl DoApiClient {
         if names.is_empty() {
             return Ok(Vec::new());
         }
+        // /snapshots 返回字符串 ID，但创建 Droplet 时只有公开镜像的 slug 使用字符串。
+        let image_value = image
+            .parse::<u64>()
+            .map(Value::from)
+            .unwrap_or_else(|_| Value::from(image));
         let mut payload = json!({
             "region": region,
             "size": size,
-            "image": image,
+            "image": image_value,
             "tags": tags,
         });
         if names.len() == 1 {
@@ -370,7 +377,15 @@ impl DoApiClient {
         }
         let (_, val) = self
             .request_json(Method::POST, "/droplets", Some(&payload))
-            .await?;
+            .await
+            .map_err(|mut err| {
+                if err.message.to_ascii_lowercase().contains("invalid image") {
+                    err.message.push_str(&format!(
+                        " 请确认镜像 [{image}] 仍可用，且当前账号可在区域 [{region}] 使用该镜像。"
+                    ));
+                }
+                err
+            })?;
         let mut out = Vec::new();
         if let Some(arr) = val.get("droplets").and_then(Value::as_array) {
             for item in arr {

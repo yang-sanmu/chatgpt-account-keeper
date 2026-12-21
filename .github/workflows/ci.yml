@@ -83,6 +83,17 @@ jobs:
       - name: Rust lint
         run: cargo clippy --workspace --all-targets -- -D warnings
 
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .node-version
+
+      # The DO pool tests update a live proxy route after replacing a Droplet.
+      - name: Provide verified mihomo for proxy integration tests
+        shell: bash
+        run: |
+          node scripts/download-release-runtime.mjs --rid '${{ matrix.rid }}' --output artifacts/ci-runtime
+          node -p "require('node:path').resolve('artifacts/ci-runtime/mihomo')" >> "$GITHUB_PATH"
+
       - name: Rust workspace tests (Linux with Xvfb)
         if: matrix.rid == 'linux-x64'
         run: |

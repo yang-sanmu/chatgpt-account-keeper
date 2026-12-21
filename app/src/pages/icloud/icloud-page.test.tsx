@@ -1820,3 +1820,163 @@ it("does not block recovery delete when an unrelated account is pending", async 
   const dialog = screen.getByRole("dialog");
   expect(within(dialog).getByRole("button", { name: "永久删除 1 个邮箱" })).toBeEnabled();
 });
+
+it("renders cooldown auto-resume banner and tab badges when batch delete enters cooldown", async () => {
+  const user = userEvent.setup();
+  let cancelCalled = 0;
+  tauri.onMethod("icloud.cancelDelete", () => {
+    cancelCalled += 1;
+    return useKeeperStore.getState().icloud;
+  });
+
+  const retryIso = "2026-12-15T18:30:00.000Z";
+  const primaryCooling: IcloudAccountState = {
+    ...structuredClone(initial),
+    status: "cooldown",
+    busy: true,
+    cooldownUntil: retryIso,
+  };
+  const secondCooling = makeSecondAccount({
+    status: "cooldown",
+    busy: true,
+    cooldownUntil: retryIso,
+  });
+
+  useKeeperStore.setState({
+    icloud: wrap(primaryCooling, secondCooling),
+    operations: [
+      makeOperation({
+        id: "op-del-cooldown-all",
+        kind: "icloud-delete",
+        resourceId: "icloud_batch_delete",
+        state: "running",
+        stage: "cooldown",
+        progress: 0.9,
+        message: "2 个账号均触发限流，已进入冷却等待，冷却结束后将自动继续删除剩余 113 个邮箱",
+        result: {
+          total: 1313,
+          processed: 1200,
+          count: 1200,
+          skipped: 0,
+          failed: 0,
+          remainingCount: 113,
+          retryAt: retryIso,
+          activeAccounts: [
+            {
+              accountId: "icloud_primary",
+              displayName: "默认 iCloud",
+              stage: "cooldown",
+              total: 650,
+              processed: 600,
+              count: 600,
+              skipped: 0,
+              failed: 0,
+              currentEmail: null,
+              retryAt: retryIso,
+            },
+            {
+              accountId: "icloud_second",
+              displayName: "备用 iCloud",
+              stage: "cooldown",
+              total: 663,
+              processed: 600,
+              count: 600,
+              skipped: 0,
+              failed: 0,
+              currentEmail: null,
+              retryAt: retryIso,
+            },
+          ],
+        },
+      }),
+    ],
+  });
+
+  render(<IcloudPage />);
+  expect(screen.getByText("冷却等待续删")).toBeInTheDocument();
+  expect(
+    screen.getByText("已触发 Apple 频率限流，冷却结束后将自动继续删除剩余邮箱…")
+  ).toBeInTheDocument();
+  expect(screen.getByText(/预计 .* 自动继续/)).toBeInTheDocument();
+  expect(screen.getByText("冷却等待 2 个账号")).toBeInTheDocument();
+
+  // 即使 worker 持有 busy 锁，处于冷却等待的账号标签仍应展示「冷却中」而非「删除中/运行中」
+  expect(screen.getByRole("tab", { name: /默认 iCloud/ })).toHaveTextContent("冷却中");
+  expect(screen.getByRole("tab", { name: /备用 iCloud/ })).toHaveTextContent("冷却中");
+
+  const stopBtn = screen.getByRole("button", { name: "停止批量删除" });
+  expect(stopBtn).toBeEnabled();
+  await user.click(stopBtn);
+  await waitFor(() => expect(cancelCalled).toBe(1));
+});
+
+it("renders mixed deleting and cooldown counts while some accounts keep deleting", () => {
+  const retryIso = "2026-12-15T18:45:00.000Z";
+  const primaryCooling: IcloudAccountState = {
+    ...structuredClone(initial),
+    status: "cooldown",
+    busy: true,
+    cooldownUntil: retryIso,
+  };
+  const secondDeleting = makeSecondAccount({
+    status: "deleting",
+    busy: true,
+  });
+
+  useKeeperStore.setState({
+    icloud: wrap(primaryCooling, secondDeleting),
+    operations: [
+      makeOperation({
+        id: "op-del-mixed",
+        kind: "icloud-delete",
+        resourceId: "icloud_batch_delete",
+        state: "running",
+        stage: "deleting",
+        progress: 0.5,
+        message: "账号「默认 iCloud」已进入冷却等待（1 个账号仍在删除，1 个冷却中）",
+        result: {
+          total: 20,
+          processed: 10,
+          count: 10,
+          skipped: 0,
+          failed: 0,
+          remainingCount: 10,
+          retryAt: retryIso,
+          activeAccounts: [
+            {
+              accountId: "icloud_primary",
+              displayName: "默认 iCloud",
+              stage: "cooldown",
+              total: 10,
+              processed: 5,
+              count: 5,
+              skipped: 0,
+              failed: 0,
+              currentEmail: null,
+              retryAt: retryIso,
+            },
+            {
+              accountId: "icloud_second",
+              displayName: "备用 iCloud",
+              stage: "deleting",
+              total: 10,
+              processed: 5,
+              count: 5,
+              skipped: 0,
+              failed: 0,
+              currentEmail: "second0@icloud.com",
+              retryAt: null,
+            },
+          ],
+        },
+      }),
+    ],
+  });
+
+  render(<IcloudPage />);
+  expect(screen.getByText("正在后台删除")).toBeInTheDocument();
+  expect(screen.getByText("删除中 1 个")).toBeInTheDocument();
+  expect(screen.getByText("冷却等待 1 个")).toBeInTheDocument();
+  expect(screen.getByRole("tab", { name: /默认 iCloud/ })).toHaveTextContent("冷却中");
+  expect(screen.getByRole("tab", { name: /备用 iCloud/ })).toHaveTextContent("删除中");
+});

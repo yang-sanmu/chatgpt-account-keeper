@@ -23,8 +23,8 @@ use tokio_util::sync::CancellationToken;
 use url::Url;
 
 use crate::browser::icloud::model::{
-    classify_icloud_failure, compute_account_key, compute_equivalent_account_keys, now_ms,
-    parse_icloud_list, IcloudError, IcloudStoredConfig,
+    classify_icloud_failure_for_action, compute_account_key, compute_equivalent_account_keys,
+    now_ms, parse_icloud_list, IcloudError, IcloudStoredConfig,
 };
 use crate::browser::launcher::{AutomationBrowserHandle, BrowserLauncher};
 use crate::browser::page_scripts::{
@@ -1029,13 +1029,22 @@ impl CdpIcloudBrowser {
             .body
             .as_deref()
             .and_then(|s| serde_json::from_str::<Value>(s).ok());
-        if let Some(err) = classify_icloud_failure(
+        if let Some(err) = classify_icloud_failure_for_action(
+            Some(detail_action),
             exchange.status,
             body.as_ref(),
             exchange.headers.get("retry-after").map(String::as_str),
             now_ms(),
         ) {
-            return Err(err);
+            // 仅当 POST /hme/delete 收到非 5xx 的明确服务端拒绝（且未断连）时，标记 delete_rejected，避免多余 uncertain 状态
+            let is_explicit_delete_reject = detail_action == "delete"
+                && exchange.status.is_some_and(|s| s < 500)
+                && exchange.loading_failed.is_none();
+            return Err(if is_explicit_delete_reject {
+                err.delete_rejected()
+            } else {
+                err
+            });
         }
         if body
             .as_ref()
@@ -1073,7 +1082,8 @@ impl CdpIcloudBrowser {
                 .status
                 .is_some_and(|s| matches!(s, 401 | 403 | 421 | 429 | 450))
             {
-                if let Some(err) = classify_icloud_failure(
+                if let Some(err) = classify_icloud_failure_for_action(
+                    Some(action.as_str()),
                     exchange.status,
                     parsed_body.as_ref(),
                     retry_after,
@@ -1106,7 +1116,8 @@ impl CdpIcloudBrowser {
                 return;
             }
 
-            if let Some(err) = classify_icloud_failure(
+            if let Some(err) = classify_icloud_failure_for_action(
+                Some(action.as_str()),
                 exchange.status,
                 parsed_body.as_ref(),
                 retry_after,
@@ -1220,7 +1231,8 @@ impl CdpIcloudBrowser {
         if action == "generate" {
             // 候选地址生成阶段（提交前，pendingCreate 为空）：将 429/限额/鉴权/服务错误交由现有分类与冷却逻辑，
             // 绝不设 creation_rejected（仅匹配本次提交候选的 reserve 拒绝可设 creation_rejected）。
-            if let Some(err) = classify_icloud_failure(
+            if let Some(err) = classify_icloud_failure_for_action(
+                Some(action.as_str()),
                 exchange.status,
                 parsed_body.as_ref(),
                 retry_after,
@@ -1250,7 +1262,8 @@ impl CdpIcloudBrowser {
             // 收到 HTTP 429 响应头时即按 Retry-After 记冷却，即使响应体中途断流也不得丢失；
             // 仅当 reserve 明确归属本次提交候选地址时，才可将本次创建标为 creation_rejected。
             if exchange.status == Some(429) {
-                if let Some(err) = classify_icloud_failure(
+                if let Some(err) = classify_icloud_failure_for_action(
+                    Some(action.as_str()),
                     exchange.status,
                     parsed_body.as_ref(),
                     retry_after,
@@ -1290,7 +1303,8 @@ impl CdpIcloudBrowser {
                 return;
             }
 
-            if let Some(err) = classify_icloud_failure(
+            if let Some(err) = classify_icloud_failure_for_action(
+                Some(action.as_str()),
                 exchange.status,
                 parsed_body.as_ref(),
                 retry_after,

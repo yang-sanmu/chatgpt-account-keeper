@@ -252,9 +252,11 @@ function accountTabTag(
   acc: IcloudAccountState,
   effectiveStatus: IcloudAccountState["status"],
   accRunning: boolean,
-  deletingThisAccount: boolean
+  deletingThisAccount: boolean,
+  coolingThisAccount: boolean
 ): { label: string; variant: "info" | "warn" | "neutral" | "accent" } | null {
   if (deletingThisAccount) return { label: "删除中", variant: "info" };
+  if (coolingThisAccount) return { label: "冷却中", variant: "warn" };
   if (accRunning || effectiveStatus === "running") return { label: "运行中", variant: "info" };
   if (effectiveStatus === "cooldown" || acc.cooldownUntil) return { label: "冷却中", variant: "warn" };
   if (acc.pendingEmail || effectiveStatus === "uncertain") return { label: "待核对", variant: "warn" };
@@ -275,6 +277,7 @@ interface IcloudActiveDeleteAccount {
   skipped: number;
   failed: number;
   currentEmail: string | null;
+  retryAt: string | null;
 }
 
 interface IcloudDeleteProgress {
@@ -287,6 +290,7 @@ interface IcloudDeleteProgress {
   currentAccountId: string | null;
   currentAccountName: string | null;
   currentEmail: string | null;
+  retryAt: string | null;
   activeAccounts: IcloudActiveDeleteAccount[];
   remainingEmails: string[];
   failedEmails: string[];
@@ -314,6 +318,7 @@ function parseDeleteProgress(result: unknown): IcloudDeleteProgress | null {
       : null;
   const currentEmail =
     typeof raw.currentEmail === "string" && raw.currentEmail ? raw.currentEmail : null;
+  const retryAt = typeof raw.retryAt === "string" && raw.retryAt ? raw.retryAt : null;
   const activeAccounts: IcloudActiveDeleteAccount[] = Array.isArray(raw.activeAccounts)
     ? raw.activeAccounts
         .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === "object"))
@@ -333,6 +338,7 @@ function parseDeleteProgress(result: unknown): IcloudDeleteProgress | null {
             typeof item.failed === "number" && Number.isFinite(item.failed) ? item.failed : 0,
           currentEmail:
             typeof item.currentEmail === "string" && item.currentEmail ? item.currentEmail : null,
+          retryAt: typeof item.retryAt === "string" && item.retryAt ? item.retryAt : null,
         }))
         .filter(item => item.accountId.length > 0)
     : [];
@@ -352,6 +358,7 @@ function parseDeleteProgress(result: unknown): IcloudDeleteProgress | null {
     currentAccountId,
     currentAccountName,
     currentEmail,
+    retryAt,
     activeAccounts,
     remainingEmails,
     failedEmails,
@@ -581,7 +588,7 @@ function IcloudDeleteDialog({
         <DialogHeader>
           <DialogTitle>删除 iCloud 邮箱</DialogTitle>
           <DialogDescription>
-            支持粘贴或勾选跨账号混合邮箱（单次最多 {MAX_DELETE_BATCH} 个），多账号将自动并行执行（最多 6 并发）；单条失败自动同步核对重试并跳过继续，删除后无法恢复。
+            支持粘贴或勾选跨账号混合邮箱（单次最多 {MAX_DELETE_BATCH} 个），多账号将自动并行执行（最多 6 并发）；单条失败自动同步核对重试并跳过继续，触发 Apple 限流将自动冷却并在冷却后继续删除，删除后无法恢复。
           </DialogDescription>
         </DialogHeader>
         <div className="space-y-3">
@@ -929,6 +936,23 @@ export function IcloudPage() {
       : 0
     : null;
   const cancellingDelete = activeDeleteOp?.stage === "cancelling";
+  const coolingDelete = !cancellingDelete && activeDeleteOp?.stage === "cooldown";
+  const coolingActiveAccounts =
+    deleteProgress?.activeAccounts.filter(item => item.stage === "cooldown") ?? [];
+  const runningActiveAccounts =
+    deleteProgress?.activeAccounts.filter(item => item.stage !== "cooldown") ?? [];
+  const earliestDeleteRetryAt = useMemo(() => {
+    if (deleteProgress?.retryAt) return deleteProgress.retryAt;
+    let best: { ms: number; iso: string } | null = null;
+    for (const item of coolingActiveAccounts) {
+      if (!item.retryAt) continue;
+      const ms = Date.parse(item.retryAt);
+      if (Number.isFinite(ms) && (!best || ms < best.ms)) {
+        best = { ms, iso: item.retryAt };
+      }
+    }
+    return best?.iso ?? null;
+  }, [deleteProgress?.retryAt, coolingActiveAccounts]);
   const latestDeleteProgress =
     latestDeleteOp && !isDeletingBackground ? parseDeleteProgress(latestDeleteOp.result) : null;
   const isStaleDeletingState = (acc: IcloudAccountState) =>
@@ -981,11 +1005,32 @@ export function IcloudPage() {
   const getAccountAction = (accountId: string): keyof typeof ACTION | null =>
     accountActions[accountId] ?? activeAccountOpAction[accountId] ?? null;
 
-  const isAccountDeletingNow = (acc: IcloudAccountState) =>
-    (acc.status === "deleting" && !latestDeleteTerminal) ||
-    (isDeletingBackground &&
-      (deleteProgress?.currentAccountId === acc.accountId ||
-        Boolean(deleteProgress?.activeAccounts.some(item => item.accountId === acc.accountId))));
+  const isAccountCoolingInDelete = (acc: IcloudAccountState) =>
+    isDeletingBackground &&
+    (Boolean(
+      deleteProgress?.activeAccounts.some(
+        item => item.accountId === acc.accountId && item.stage === "cooldown"
+      )
+    ) ||
+      (coolingDelete &&
+        (deleteProgress?.activeAccounts.length ?? 0) === 0 &&
+        deleteProgress?.currentAccountId === acc.accountId) ||
+      (acc.busy && effectiveAccountStatus(acc) === "cooldown"));
+
+  const isAccountDeletingNow = (acc: IcloudAccountState) => {
+    if (isAccountCoolingInDelete(acc)) return false;
+    return (
+      (acc.status === "deleting" && !latestDeleteTerminal) ||
+      (isDeletingBackground &&
+        ((deleteProgress?.activeAccounts.length ?? 0) > 0
+          ? Boolean(
+              deleteProgress?.activeAccounts.some(
+                item => item.accountId === acc.accountId && item.stage !== "cooldown"
+              )
+            )
+          : deleteProgress?.currentAccountId === acc.accountId))
+    );
+  };
 
   const isAccountOwnBusy = (acc: IcloudAccountState) =>
     Boolean(getAccountAction(acc.accountId)) || (acc.busy && !isStaleDeletingState(acc));
@@ -993,10 +1038,14 @@ export function IcloudPage() {
   const isAccountBusy = (acc: IcloudAccountState) =>
     isAccountOwnBusy(acc) || isDeletingBackground;
 
-  const isAccountRunning = (acc: IcloudAccountState) =>
-    isAccountOwnBusy(acc) ||
-    effectiveAccountStatus(acc) === "running" ||
-    isAccountDeletingNow(acc);
+  const isAccountRunning = (acc: IcloudAccountState) => {
+    if (isAccountCoolingInDelete(acc)) return false;
+    return (
+      isAccountOwnBusy(acc) ||
+      effectiveAccountStatus(acc) === "running" ||
+      isAccountDeletingNow(acc)
+    );
+  };
 
   const refresh = async () => {
     try {
@@ -1464,6 +1513,8 @@ export function IcloudPage() {
 
   const deleteRunningHeadline = cancellingDelete
     ? "正在停止后台批量删除，等待当前邮箱处理完成…"
+    : coolingDelete
+    ? "已触发 Apple 频率限流，冷却结束后将自动继续删除剩余邮箱…"
     : activeDeleteOp?.stage === "syncing" || activeDeleteOp?.state === "queued"
     ? "正在同步云端列表并准备后台批量删除…"
     : "正在后台批量删除 iCloud 邮箱…";
@@ -1646,10 +1697,17 @@ export function IcloudPage() {
               {accounts.map(acc => {
                 const isSelected = !isOverviewMode && selectedAccount?.accountId === acc.accountId;
                 const deletingAcc = isAccountDeletingNow(acc);
+                const coolingAcc = isAccountCoolingInDelete(acc);
                 const accRunning = isAccountRunning(acc);
                 const accEffectiveStatus = effectiveAccountStatus(acc);
                 const accIndicator = statusIndicator(accEffectiveStatus, accRunning);
-                const tag = accountTabTag(acc, accEffectiveStatus, accRunning, deletingAcc);
+                const tag = accountTabTag(
+                  acc,
+                  accEffectiveStatus,
+                  accRunning,
+                  deletingAcc,
+                  coolingAcc
+                );
 
                 return (
                   <button
@@ -1705,20 +1763,98 @@ export function IcloudPage() {
 
         {/* 全局跨账号后台批量删除进度条（总览与分账号视图均可见） */}
         {isDeletingBackground && (
-          <div className="overflow-hidden rounded-panel border border-info bg-info-soft shadow-panel">
-            <div className="h-1 w-full overflow-hidden bg-info-soft">
-              <div className="h-full w-full animate-pulse bg-info" />
+          <div
+            className={cn(
+              "overflow-hidden rounded-panel border shadow-panel",
+              coolingDelete
+                ? "border-warn bg-warn-soft"
+                : "border-info bg-info-soft"
+            )}
+          >
+            <div
+              className={cn(
+                "h-1 w-full overflow-hidden",
+                coolingDelete ? "bg-warn-soft" : "bg-info-soft"
+              )}
+            >
+              <div
+                className={cn(
+                  "h-full w-full",
+                  coolingDelete ? "bg-warn/70" : "animate-pulse bg-info"
+                )}
+              />
             </div>
             <div className="space-y-2 px-4 py-3 text-xs">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex flex-wrap items-center gap-2 font-medium text-info">
-                  <Badge variant="info" className="gap-1.5 px-2.5 py-0.5 font-medium">
-                    <Loader2 className="size-3 animate-spin" />
-                    {cancellingDelete ? "正在停止删除" : "正在后台删除"}
+                <div
+                  className={cn(
+                    "flex flex-wrap items-center gap-2 font-medium",
+                    coolingDelete ? "text-warn" : "text-info"
+                  )}
+                >
+                  <Badge
+                    variant={coolingDelete ? "warn" : "info"}
+                    className="gap-1.5 px-2.5 py-0.5 font-medium"
+                  >
+                    {coolingDelete ? (
+                      <Clock className="size-3" />
+                    ) : (
+                      <Loader2 className="size-3 animate-spin" />
+                    )}
+                    {cancellingDelete
+                      ? "正在停止删除"
+                      : coolingDelete
+                      ? "冷却等待续删"
+                      : "正在后台删除"}
                   </Badge>
-                  <Activity className="size-4 shrink-0 animate-pulse" />
+                  {coolingDelete ? (
+                    <Clock className="size-4 shrink-0" />
+                  ) : (
+                    <Activity className="size-4 shrink-0 animate-pulse" />
+                  )}
                   <span>{deleteRunningHeadline}</span>
-                  {deleteProgress && deleteProgress.activeAccounts.length > 1 ? (
+                  {coolingDelete ? (
+                    <>
+                      {earliestDeleteRetryAt && (
+                        <Badge variant="warn" className="font-normal tabular">
+                          预计 {time(earliestDeleteRetryAt)} 自动继续
+                        </Badge>
+                      )}
+                      {coolingActiveAccounts.length > 1 ? (
+                        <>
+                          <Badge variant="neutral" className="font-normal">
+                            冷却等待 {coolingActiveAccounts.length} 个账号
+                          </Badge>
+                          <span className="font-normal text-secondary">
+                            {coolingActiveAccounts.map(a => a.displayName).join("、")}
+                          </span>
+                        </>
+                      ) : (
+                        (coolingActiveAccounts[0]?.displayName ??
+                          deleteProgress?.currentAccountName) && (
+                          <Badge variant="neutral" className="font-normal">
+                            账号：
+                            {coolingActiveAccounts[0]?.displayName ??
+                              deleteProgress?.currentAccountName}
+                          </Badge>
+                        )
+                      )}
+                    </>
+                  ) : deleteProgress && coolingActiveAccounts.length > 0 && runningActiveAccounts.length > 0 ? (
+                    <>
+                      <Badge variant="accent" className="font-normal">
+                        删除中 {runningActiveAccounts.length} 个
+                      </Badge>
+                      <Badge variant="warn" className="font-normal">
+                        冷却等待 {coolingActiveAccounts.length} 个
+                      </Badge>
+                      {earliestDeleteRetryAt && (
+                        <span className="font-normal text-secondary tabular">
+                          最早 {time(earliestDeleteRetryAt)} 续删
+                        </span>
+                      )}
+                    </>
+                  ) : deleteProgress && deleteProgress.activeAccounts.length > 1 ? (
                     <>
                       <Badge variant="accent" className="font-normal">
                         并行 {deleteProgress.activeAccounts.length} 个账号
@@ -1745,7 +1881,7 @@ export function IcloudPage() {
                 <div className="flex flex-wrap items-center gap-2">
                   {deleteProgress && (
                     <>
-                      <Badge variant="info" className="tabular">
+                      <Badge variant={coolingDelete ? "warn" : "info"} className="tabular">
                         删除进度 {deleteAttempted} / {deleteProgress.total}（
                         {deletePercent ?? 0}%）
                       </Badge>
@@ -1775,7 +1911,11 @@ export function IcloudPage() {
               <Progress aria-label="批量删除进度" value={deletePercent ?? 0} className="h-1.5" />
               <div className="flex flex-wrap items-center justify-between gap-2 text-2xs text-secondary">
                 <span>{activeDeleteOp?.message || "正在跨账号同步并删除目标邮箱…"}</span>
-                <span className="text-muted">可自由切换页面或复制其他邮箱，完成后自动通知</span>
+                <span className="text-muted">
+                  {coolingDelete
+                    ? "冷却期间已自动关闭无头浏览器释放资源，可自由切换页面或随时停止"
+                    : "可自由切换页面或复制其他邮箱，完成后自动通知"}
+                </span>
               </div>
             </div>
           </div>

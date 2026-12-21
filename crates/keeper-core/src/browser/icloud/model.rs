@@ -17,6 +17,9 @@ use crate::error::{codes, CoreError};
 pub const HOUR_MS: i64 = 60 * 60 * 1_000;
 pub const RECENT_SUBMITTED_TTL_MS: i64 = 24 * HOUR_MS;
 const MAX_RECENT_SUBMITTED: usize = 50;
+/// 已确认永久删除邮箱的墓碑有效期（防止页面滞后 `/hme/list` 或 Apple 读副本最终一致性把已删邮箱复活为 `unknown`/`missing`）。
+pub const RECENT_DELETED_TTL_MS: i64 = 15 * 60 * 1_000;
+const MAX_RECENT_DELETED: usize = 600;
 const MIN_RETRY_AFTER_MS: i64 = 60_000;
 const ROLLING_CAP_PER_HOUR: usize = 5;
 pub const MAX_DELETE_BATCH: usize = 5_000;
@@ -36,6 +39,7 @@ pub struct IcloudError {
     pub message: String,
     pub retry_at: Option<i64>,
     pub creation_rejected: bool,
+    pub delete_rejected: bool,
 }
 
 impl IcloudError {
@@ -45,6 +49,7 @@ impl IcloudError {
             message: message.into(),
             retry_at: None,
             creation_rejected: false,
+            delete_rejected: false,
         }
     }
 
@@ -58,11 +63,17 @@ impl IcloudError {
             message: message.into(),
             retry_at,
             creation_rejected: false,
+            delete_rejected: false,
         }
     }
 
     pub fn rejected(mut self) -> Self {
         self.creation_rejected = true;
+        self
+    }
+
+    pub fn delete_rejected(mut self) -> Self {
+        self.delete_rejected = true;
         self
     }
 }
@@ -160,6 +171,14 @@ pub struct PendingDeleteIntent {
     pub email: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecentDeletedEmail {
+    pub id: String,
+    pub email: String,
+    pub at: i64,
+}
+
 /// 持久化在 SQLite `icloud_accounts.data_json`（及兼容旧版 `icloud_state(id=1).data_json`）的完整结构。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -191,6 +210,9 @@ pub struct IcloudStoredData {
     pub recent_submitted: Vec<PendingCreateIntent>,
     #[serde(default)]
     pub pending_delete: Option<PendingDeleteIntent>,
+    /// 近期已确认永久删除的邮箱墓碑，避免滞后 `/hme/list` 响应将其重新复活为 `unknown` 随后转成 `missing`。
+    #[serde(default)]
+    pub recent_deleted: Vec<RecentDeletedEmail>,
     #[serde(default)]
     pub emails: Vec<IcloudEmailDto>,
     #[serde(default)]
@@ -221,6 +243,7 @@ impl Default for IcloudStoredData {
             pending_create: None,
             recent_submitted: Vec::new(),
             pending_delete: None,
+            recent_deleted: Vec::new(),
             emails: Vec::new(),
             history: Vec::new(),
         }
@@ -267,6 +290,63 @@ impl IcloudStoredData {
             self.recent_submitted.truncate(MAX_RECENT_SUBMITTED);
         }
     }
+
+    pub fn prune_recent_deleted(&mut self, now: i64) {
+        let cutoff = now.saturating_sub(RECENT_DELETED_TTL_MS);
+        self.recent_deleted.retain(|item| item.at >= cutoff);
+        if self.recent_deleted.len() > MAX_RECENT_DELETED {
+            self.recent_deleted.truncate(MAX_RECENT_DELETED);
+        }
+    }
+
+    pub fn remember_recent_deleted(&mut self, id: String, email: String, now: i64) {
+        self.prune_recent_deleted(now);
+        self.recent_deleted.retain(|item| {
+            !(!id.is_empty() && item.id == id) && !item.email.eq_ignore_ascii_case(&email)
+        });
+        self.recent_deleted.insert(
+            0,
+            RecentDeletedEmail {
+                id,
+                email,
+                at: now,
+            },
+        );
+        if self.recent_deleted.len() > MAX_RECENT_DELETED {
+            self.recent_deleted.truncate(MAX_RECENT_DELETED);
+        }
+    }
+
+    pub fn filter_out_recent_deleted(&self, emails: &mut Vec<IcloudEmailDto>) {
+        filter_emails_by_recent_deleted(&self.recent_deleted, emails);
+    }
+
+    pub fn remove_recent_deleted_from_local(&mut self) {
+        filter_emails_by_recent_deleted(&self.recent_deleted, &mut self.emails);
+    }
+}
+
+fn filter_emails_by_recent_deleted(
+    recent_deleted: &[RecentDeletedEmail],
+    emails: &mut Vec<IcloudEmailDto>,
+) {
+    if recent_deleted.is_empty() || emails.is_empty() {
+        return;
+    }
+    let ids: HashSet<&str> = recent_deleted
+        .iter()
+        .map(|item| item.id.as_str())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let addrs: HashSet<String> = recent_deleted
+        .iter()
+        .map(|item| item.email.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    emails.retain(|row| {
+        !ids.contains(row.id.as_str())
+            && !addrs.contains(&row.email.trim().to_ascii_lowercase())
+    });
 }
 
 pub fn now_ms() -> i64 {
@@ -631,6 +711,36 @@ pub fn classify_icloud_failure(
     retry_after: Option<&str>,
     now: i64,
 ) -> Option<IcloudError> {
+    classify_icloud_failure_for_action(None, status, body, retry_after, now)
+}
+
+fn format_limit_detail(err_code: &str, reason_str: &str) -> String {
+    let code = err_code.trim();
+    let trimmed_reason = reason_str.trim();
+    let short_reason: String = if trimmed_reason.chars().count() > 120 {
+        let mut s: String = trimmed_reason.chars().take(120).collect();
+        s.push('…');
+        s
+    } else {
+        trimmed_reason.to_string()
+    };
+    match (code.is_empty(), short_reason.is_empty()) {
+        (false, false) => format!("{code}：{short_reason}"),
+        (false, true) => code.to_string(),
+        (true, false) => short_reason,
+        (true, true) => "-41015".to_string(),
+    }
+}
+
+/// 按具体 HME 动作（`list` / `generate` / `reserve` / `deactivate` / `delete`）分类失败，
+/// 区分创建限额与停用/删除限流并保留 Apple 原始错误码与原因文案。
+pub fn classify_icloud_failure_for_action(
+    action: Option<&str>,
+    status: Option<u16>,
+    body: Option<&Value>,
+    retry_after: Option<&str>,
+    now: i64,
+) -> Option<IcloudError> {
     if let Some(code) = status {
         if matches!(code, 401 | 403 | 421 | 450) {
             return Some(IcloudError::new(
@@ -640,9 +750,15 @@ pub fn classify_icloud_failure(
         }
         if code == 429 {
             let retry_at = retry_after_time(retry_after, now).unwrap_or(now + HOUR_MS);
+            let msg = match action {
+                Some("deactivate") => "iCloud 停用邮箱请求过于频繁（429），已进入冷却等待",
+                Some("delete") => "iCloud 删除邮箱请求过于频繁（429），已进入冷却等待",
+                Some("list") => "iCloud 同步列表请求过于频繁（429），已进入冷却等待",
+                _ => "iCloud 提示请求过于频繁（429），已进入冷却等待",
+            };
             return Some(IcloudError::with_retry_at(
                 "rate_limit",
-                "iCloud 提示请求过于频繁（429），已进入冷却等待",
+                msg,
                 Some(retry_at),
             ));
         }
@@ -675,22 +791,51 @@ pub fn classify_icloud_failure(
             .filter(|v| v.is_finite() && *v > 0.0)
             .map(|s| now + (s * 1_000.0) as i64);
 
-        let effective_retry = retry_after_time(retry_after, now)
-            .or(body_retry_secs)
-            .map(|t| t.max(now + HOUR_MS))
-            .unwrap_or(now + HOUR_MS);
+        let is_delete_action = matches!(action, Some("deactivate" | "delete"));
+        let effective_retry = if is_delete_action {
+            // 删除/停用接口：若服务端明确给出 >= 60s 的 Retry-After 或 retryAfter 则尊重之，否则回退 1 小时
+            retry_after_time(retry_after, now)
+                .or_else(|| body_retry_secs.filter(|&t| t >= now + MIN_RETRY_AFTER_MS))
+                .unwrap_or(now + HOUR_MS)
+        } else {
+            retry_after_time(retry_after, now)
+                .or(body_retry_secs)
+                .map(|t| t.max(now + HOUR_MS))
+                .unwrap_or(now + HOUR_MS)
+        };
 
         if err_code == "-41015" || LIMIT_TEXT_RE.is_match(reason_str) {
+            let detail = format_limit_detail(&err_code, reason_str);
+            let msg = match action {
+                Some("deactivate") => {
+                    format!("iCloud 停用邮箱触发频率限额（{detail}），已进入冷却等待")
+                }
+                Some("delete") => {
+                    format!("iCloud 删除邮箱触发频率限额（{detail}），已进入冷却等待")
+                }
+                Some("list") => {
+                    format!("iCloud 同步列表触发频率限额（{detail}），已进入冷却等待")
+                }
+                _ => {
+                    if err_code == "-41015" {
+                        "iCloud 已达到每小时创建限额（-41015），已进入冷却等待".to_string()
+                    } else {
+                        format!("iCloud 已达到创建限额（{detail}），已进入冷却等待")
+                    }
+                }
+            };
             return Some(IcloudError::with_retry_at(
                 "limit",
-                "iCloud 已达到每小时创建限额（-41015），已进入冷却等待",
+                msg,
                 Some(effective_retry),
             ));
         }
 
         if success == Some(false) {
-            let msg = if !reason_str.trim().is_empty() {
-                format!("iCloud 拒绝了请求：{reason_str}")
+            let msg = if !reason_str.trim().is_empty() && !err_code.is_empty() {
+                format!("iCloud 拒绝了请求（{err_code}）：{}", reason_str.trim())
+            } else if !reason_str.trim().is_empty() {
+                format!("iCloud 拒绝了请求：{}", reason_str.trim())
             } else if !err_code.is_empty() {
                 format!("iCloud 返回错误（{err_code}）")
             } else {
@@ -1125,5 +1270,87 @@ mod tests {
             .unwrap_err();
             assert_eq!(err.kind, "validation");
         }
+    }
+
+    #[test]
+    fn classifies_action_specific_rate_limit_messages_and_retry_after() {
+        let now = 1_760_000_000_000i64;
+
+        let deact_err = classify_icloud_failure_for_action(
+            Some("deactivate"),
+            Some(200),
+            Some(&json!({
+                "success": false,
+                "error": { "errorCode": "-41015", "errorMessage": "Too many deactivate requests" }
+            })),
+            None,
+            now,
+        )
+        .unwrap();
+        assert_eq!(deact_err.kind, "limit");
+        assert!(deact_err.message.contains("停用邮箱触发频率限额"));
+        assert!(deact_err.message.contains("-41015"));
+        assert!(deact_err.message.contains("Too many deactivate requests"));
+        assert!(!deact_err.message.contains("创建限额"));
+        assert_eq!(deact_err.retry_at, Some(now + HOUR_MS));
+
+        let del_429 = classify_icloud_failure_for_action(
+            Some("delete"),
+            Some(429),
+            None,
+            Some("180"),
+            now,
+        )
+        .unwrap();
+        assert_eq!(del_429.kind, "rate_limit");
+        assert!(del_429.message.contains("删除邮箱请求过于频繁（429）"));
+        assert_eq!(del_429.retry_at, Some(now + 180_000));
+
+        // 删除接口若服务端明确给出 >= 60s 的 retryAfter，则尊重而不强拉到 1 小时
+        let del_short_retry = classify_icloud_failure_for_action(
+            Some("delete"),
+            Some(200),
+            Some(&json!({
+                "success": false,
+                "error": { "errorCode": "-41015", "retryAfter": 120 }
+            })),
+            None,
+            now,
+        )
+        .unwrap();
+        assert_eq!(del_short_retry.kind, "limit");
+        assert!(del_short_retry.message.contains("删除邮箱触发频率限额"));
+        assert_eq!(del_short_retry.retry_at, Some(now + 120_000));
+
+        // 创建接口（reserve）遇 -41015 仍保持每小时创建限额提示与 1 小时冷却下限
+        let reserve_err = classify_icloud_failure_for_action(
+            Some("reserve"),
+            Some(200),
+            Some(&json!({
+                "success": false,
+                "error": { "errorCode": "-41015", "retryAfter": 120 }
+            })),
+            None,
+            now,
+        )
+        .unwrap();
+        assert_eq!(reserve_err.kind, "limit");
+        assert!(reserve_err.message.contains("每小时创建限额（-41015）"));
+        assert_eq!(reserve_err.retry_at, Some(now + HOUR_MS));
+
+        let list_err = classify_icloud_failure_for_action(
+            Some("list"),
+            Some(200),
+            Some(&json!({
+                "success": false,
+                "reason": "Rate limit exceeded"
+            })),
+            None,
+            now,
+        )
+        .unwrap();
+        assert_eq!(list_err.kind, "limit");
+        assert!(list_err.message.contains("同步列表触发频率限额"));
+        assert!(list_err.message.contains("Rate limit exceeded"));
     }
 }

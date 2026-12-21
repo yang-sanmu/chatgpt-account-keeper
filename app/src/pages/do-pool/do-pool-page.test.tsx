@@ -300,4 +300,17 @@ describe("DoPoolPage", () => {
     });
     expect(await screen.findByText(/203\.0\.113\.99/)).toBeInTheDocument();
   });
+
+  it("[B05-R2] disables JSON import button while a DO task is active", async () => {
+    mockAgentCall.mockImplementation(async (method: string) => {
+      if (method === "doPool.state") {
+        return { ...sampleState, activeActions: ["down"] };
+      }
+      return null;
+    });
+
+    render(<DoPoolPage />);
+    await screen.findByText("do-sgp");
+    expect(screen.getByRole("button", { name: /导入 JSON/ })).toBeDisabled();
+  });
 });

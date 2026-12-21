@@ -1327,3 +1327,263 @@ async fn b04_b06_b07_b09_b11_b12_orchestration_regressions() {
     server.abort();
     std::fs::remove_dir_all(&root).ok();
 }
+
+#[tokio::test]
+async fn b05_r2_json_import_blocked_during_queued_down_prevents_cross_account_delete() {
+    use std::collections::HashSet;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::Notify;
+
+    let (root, core) = temp_core("do-pool-b05-r2");
+    let mut acc_ids = Vec::new();
+    for i in 1..=7 {
+        let st = core
+            .do_account_save(DoAccountSave {
+                name: format!("do-q-{i}"),
+                api_token: Some(format!("dop_v1_orig_token_{i:02}_aaaa")),
+                enabled: true,
+                lifecycle_status: "active".into(),
+                region: "sgp1".into(),
+                snapshot_mode: "cloud_init".into(),
+                browser_engine: "chrome".into(),
+                timezone_mode: "auto".into(),
+                locale_mode: "auto".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let created_id = st
+            .accounts
+            .into_iter()
+            .find(|a| a.name == format!("do-q-{i}"))
+            .unwrap()
+            .id;
+        acc_ids.push(created_id);
+    }
+
+    // 启动本机回环 Mock：扣留前 6 个并发 GET（并发上限=6），使第 7 个账号处于排队等待状态
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let api_base = format!("http://{addr}/v2");
+
+    let in_flight_first_six = Arc::new(AtomicUsize::new(0));
+    let six_arrived = Arc::new(Notify::new());
+    let release_gate = Arc::new(Notify::new());
+    let gate_released = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let deleted_tokens = Arc::new(std::sync::Mutex::new(HashSet::<String>::new()));
+    let recorded_reqs = Arc::new(std::sync::Mutex::new(Vec::<(String, String, String)>::new()));
+
+    let srv_cnt = Arc::clone(&in_flight_first_six);
+    let srv_six = Arc::clone(&six_arrived);
+    let srv_rel = Arc::clone(&release_gate);
+    let srv_flag = Arc::clone(&gate_released);
+    let srv_del = Arc::clone(&deleted_tokens);
+    let srv_log = Arc::clone(&recorded_reqs);
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let cnt = Arc::clone(&srv_cnt);
+            let six = Arc::clone(&srv_six);
+            let rel = Arc::clone(&srv_rel);
+            let flag = Arc::clone(&srv_flag);
+            let del = Arc::clone(&srv_del);
+            let log = Arc::clone(&srv_log);
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 32768];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first = req.lines().next().unwrap_or("");
+                let mut parts = first.split_whitespace();
+                let method = parts.next().unwrap_or("GET").to_string();
+                let path = parts.next().unwrap_or("/").to_string();
+                let auth = req
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        if k.eq_ignore_ascii_case("authorization") {
+                            Some(v.trim().to_string())
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or_default();
+
+                log.lock()
+                    .unwrap()
+                    .push((method.clone(), path.clone(), auth.clone()));
+
+                let (status, body) = if method == "GET" && path.starts_with("/v2/droplets") {
+                    if !flag.load(Ordering::SeqCst) {
+                        let seen = cnt.fetch_add(1, Ordering::SeqCst) + 1;
+                        if seen == 6 {
+                            six.notify_waiters();
+                        }
+                        if seen <= 6 {
+                            while !flag.load(Ordering::SeqCst) {
+                                rel.notified().await;
+                            }
+                        }
+                    }
+                    let already_deleted = del.lock().unwrap().contains(&auth);
+                    if already_deleted {
+                        ("200 OK", r#"{"droplets":[]}"#.to_string())
+                    } else {
+                        let id = 9100 + (auth.bytes().fold(0i64, |a, b| a + b as i64) % 500);
+                        (
+                            "200 OK",
+                            serde_json::json!({
+                                "droplets": [{
+                                    "id": id,
+                                    "name": "vpn-q-node",
+                                    "status": "active",
+                                    "size_slug": "s-1vcpu-512mb-10gb",
+                                    "region": {"slug": "sgp1"},
+                                    "networks": {"v4": [{"ip_address": "198.51.100.55", "type": "public"}]},
+                                    "tags": ["vpn-pool"],
+                                    "created_at": "2026-12-21T00:00:00Z"
+                                }]
+                            })
+                            .to_string(),
+                        )
+                    }
+                } else if method == "DELETE" && path.starts_with("/v2/droplets") {
+                    del.lock().unwrap().insert(auth.clone());
+                    ("204 No Content", String::new())
+                } else {
+                    ("404 Not Found", r#"{"id":"not_found","message":"unknown"}"#.to_string())
+                };
+
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    // 通过真实入口 spawn_do_operation 启动 7 账号按标签全量 Down
+    let _op = core
+        .do_pool_start_down_with_base(
+            DoPoolDownInput {
+                mode: "by_tag".into(),
+                account_ids: vec![],
+                tag: None,
+                droplets: vec![],
+                include_temp_mothers: false,
+                remove_imported_proxies: false,
+            },
+            api_base,
+        )
+        .unwrap();
+
+    // 等待首批 6 个请求全部抵达并被闸门扣留（此时第 7 个账号正在等待并发许可）
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while in_flight_first_six.load(Ordering::SeqCst) < 6 {
+            six_arrived.notified().await;
+        }
+    })
+    .await
+    .expect("应有 6 个并发请求同时在途");
+
+    // 全部 7 个账号均处于 busy 状态
+    for aid in &acc_ids {
+        assert!(core.do_pool.is_account_busy(aid));
+    }
+
+    // 活跃 Down 期间尝试通过同名 JSON 覆盖修改全部账号 Token 及默认标签，必须被后端互斥拒绝！
+    let hijacked_token = "dop_v1_OTHER_ACCOUNT_B_9999";
+    let hijack_json = serde_json::json!({
+        "defaultTag": "hijacked-tag",
+        "accounts": (1..=7).map(|i| serde_json::json!({
+            "name": format!("do-q-{i}"),
+            "token": hijacked_token,
+            "region": "sgp1"
+        })).collect::<Vec<_>>()
+    })
+    .to_string();
+
+    let import_during_down = core.do_pool_import_json(DoPoolImportJsonInput {
+        json_text: hijack_json,
+        import_preset: false,
+        preset_name: None,
+        overwrite_existing: true,
+    });
+    assert!(
+        import_during_down.is_err(),
+        "活跃 Down 任务期间必须拒绝 JSON 导入覆盖"
+    );
+
+    // 验证 settings 与所有账号原始 Token 均未被提前修改
+    assert_eq!(core.do_pool_state().unwrap().settings.default_tag, "vpn-pool");
+    {
+        let repo = core.lock_repo().unwrap();
+        for (idx, aid) in acc_ids.iter().enumerate() {
+            let tok = repo.do_account_token(aid, &core.sealing).unwrap();
+            assert_eq!(tok, format!("dop_v1_orig_token_{:02}_aaaa", idx + 1));
+        }
+    }
+
+    // 释放闸门并等待 7 账号 Down 任务彻底结束
+    gate_released.store(true, Ordering::SeqCst);
+    release_gate.notify_waiters();
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while !core.do_pool.active_actions().is_empty() {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("Down 任务应在超时内结束并释放占位");
+
+    // 校验所有发出的 GET / DELETE / 复核请求均未使用替换凭据，且 7 个原账号均正常删除
+    let reqs = recorded_reqs.lock().unwrap().clone();
+    assert!(
+        reqs.iter().all(|(_, _, auth)| !auth.contains(hijacked_token)),
+        "任何请求均不得使用被拦截的替换凭据：{reqs:?}"
+    );
+    let delete_auths: HashSet<String> = reqs
+        .iter()
+        .filter(|(m, p, _)| m == "DELETE" && p.starts_with("/v2/droplets"))
+        .map(|(_, _, a)| a.clone())
+        .collect();
+    assert_eq!(delete_auths.len(), 7, "7 个原账号应各自发出一次 DELETE");
+
+    // 任务结束后：畸形 JSON 失败路径也必须正确释放短时写占位
+    assert!(core
+        .do_pool_import_json(DoPoolImportJsonInput {
+            json_text: "{not-json".into(),
+            import_preset: false,
+            preset_name: None,
+            overwrite_existing: false,
+        })
+        .is_err());
+    assert!(core.do_pool.active_actions().is_empty());
+
+    // 任务结束后正常 JSON 覆盖导入恢复可用
+    let ok_json = serde_json::json!({
+        "accounts": [
+            { "name": "do-q-7", "token": "dop_v1_after_done_token_7777", "region": "fra1" }
+        ]
+    })
+    .to_string();
+    let res = core
+        .do_pool_import_json(DoPoolImportJsonInput {
+            json_text: ok_json,
+            import_preset: false,
+            preset_name: None,
+            overwrite_existing: true,
+        })
+        .unwrap();
+    assert_eq!(res.updated_accounts, 1);
+    assert!(core.do_pool.active_actions().is_empty());
+    let updated_tok = core
+        .lock_repo()
+        .unwrap()
+        .do_account_token(&acc_ids[6], &core.sealing)
+        .unwrap();
+    assert_eq!(updated_tok, "dop_v1_after_done_token_7777");
+
+    server.abort();
+    std::fs::remove_dir_all(&root).ok();
+}

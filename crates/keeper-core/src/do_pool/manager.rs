@@ -139,6 +139,17 @@ impl DoPoolManager {
     }
 }
 
+struct ScopedDoLease<'a> {
+    manager: &'a DoPoolManager,
+    lease_key: String,
+}
+
+impl Drop for ScopedDoLease<'_> {
+    fn drop(&mut self) {
+        self.manager.release(&self.lease_key);
+    }
+}
+
 struct ActiveLease {
     core: Arc<KeeperCore>,
     lease_key: String,
@@ -606,6 +617,20 @@ impl KeeperCore {
         input: DoPoolImportJsonInput,
     ) -> Result<DoPoolImportJsonResult, CoreError> {
         self.ensure_not_draining()?;
+        // [B05-R2] 复用 try_reserve 取得全局短时写占位，覆盖整个导入过程（无论成功或异常均由 Drop 释放）
+        // 防止活跃 DO 任务排队或执行期间被同名覆盖篡改 Token / 默认标签而引发跨账号误删
+        let lease_key = format!("import-json-{}", Uuid::new_v4().simple());
+        self.do_pool.try_reserve(
+            lease_key.clone(),
+            "import-json",
+            true,
+            None,
+            CancellationToken::new(),
+        )?;
+        let _lease = ScopedDoLease {
+            manager: &self.do_pool,
+            lease_key,
+        };
         let res = self
             .lock_repo()?
             .do_pool_import_json(&self.sealing, input)?;
@@ -2068,6 +2093,23 @@ impl KeeperCore {
         self: &Arc<Self>,
         input: DoPoolDownInput,
     ) -> Result<OperationDto, CoreError> {
+        self.do_pool_start_down_inner(input, None)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn do_pool_start_down_with_base(
+        self: &Arc<Self>,
+        input: DoPoolDownInput,
+        api_base: String,
+    ) -> Result<OperationDto, CoreError> {
+        self.do_pool_start_down_inner(input, Some(api_base))
+    }
+
+    fn do_pool_start_down_inner(
+        self: &Arc<Self>,
+        input: DoPoolDownInput,
+        api_base_override: Option<String>,
+    ) -> Result<OperationDto, CoreError> {
         // [B01] 入口严格校验 mode 与目标，绝不允许空目标退化为整池销毁
         self.validate_do_down_input(&input)?;
         // [B05] 构建母机快照期间拒绝同时清理临时母机
@@ -2089,7 +2131,8 @@ impl KeeperCore {
             account_scope_from_ids(&input.account_ids)
         };
         self.spawn_do_operation("down", true, scope, None, move |core, logger, cancel| async move {
-            core.execute_do_down(input, &logger, &cancel, None).await
+            core.execute_do_down(input, &logger, &cancel, api_base_override.as_deref())
+                .await
         })
     }
 

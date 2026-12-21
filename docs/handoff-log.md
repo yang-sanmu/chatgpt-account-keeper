@@ -2,11 +2,12 @@
 
 ## DO 节点池（DigitalOcean 多账号独立 Profile 管理与节点池原生集成）
 
-- **状态**：待 R2 跨模型封口复审
+- **状态**：待 R2-P0 定向复验封口
 - **开发日期**：2026-12-21
 - **基线提交**：`f0c7d85`（`feat(vps): deploy and manage self-hosted VPN nodes from the Run sidebar`）
 - **初版提交**：`27c1c4d`（`feat(do-pool): integrate DigitalOcean multi-account & node pool page`）
-- **R1 修复提交**：（见本次 R1 修复 commit）
+- **R1 修复提交**：`ed777fb`（`fix(do-pool): resolve R1 review blocking items B01-B15`）
+- **R2 P0 定向修复提交**：（见本次 `B05-R2` 修复 commit）
 
 ### 本阶段落地范围
 
@@ -56,12 +57,20 @@ R1 全量复审（目标 `27c1c4d`）共提出 15 项阻断项（`[B01]`–`[B02
   - `[B15]`（强 P1）：`DoArtifactsDrawer` 接收源数据指纹 `dataVersion`，在源数据或筛选条件变化及渲染失败时立即失效旧结果、同步预览与已解锁完整 JSON 缓存，重新生成完成前禁用复制与导出入口。
 - **不阻断转后续工单（10/10）**：`[F1]`–`[F10]` 均按收敛规则登记如下，不作为本阶段封口阻断项。
 
+### R2 复审定向修复（唯一 P0：`[B05-R2]`）
+
+R2 复审确认 `[B01]`–`[B15]` 中 14 项已关闭，仅 `[B05]` 存在一处 P0 阻断（`[B05-R2]`：`do_pool_import_json` 同名覆盖绕过任务互斥，导致 7 账号并发排队 Down 期间可切换排队账号 Token 引发跨账号误删），并新增 5 项非阻断工单 `[F11]`–`[F15]`。本轮仅针对唯一 P0 完成最小必要修复：
+- **`[B05-R2]`（P0）**：
+  - `crates/keeper-core/src/do_pool/manager.rs`：`KeeperCore::do_pool_import_json` 在进入任何仓库写入前，复用 `DoPoolManager::try_reserve` 申请全局短时写占位（`action = "import-json"`, `is_write = true`, `account_ids = None`），通过 RAII `ScopedDoLease` 确保正常返回或异常返回均自动释放；任意 DO 活跃任务期间直接冲突拒绝，`settings` / `preset` / `accounts` 均不会被提前写入。
+  - `app/src/pages/do-pool/do-pool-page.tsx`：`activeActions.length > 0` 期间禁用页面「导入 JSON」入口（后端互斥仍独立生效）。
+  - `crates/keeper-core/src/do_pool/tests.rs` & `app/src/pages/do-pool/do-pool-page.test.tsx`：新增 7 账号并发排队 Down + 同名 JSON 覆盖阻断真实编排 Mock 回归用例（验证活跃期间覆盖被拒、原始凭据与默认标签保持不变、7 次 DELETE 均未使用替换凭据、任务结束及异常 JSON 失败后均正常释放占位并恢复导入）及前端禁用断言。
+
 ### 自动化验证结果
 
-- `cargo test -p keeper-core --lib -j 2`：149 passed, 0 failed（含 9 个 `do_pool` 单元/编排回归测试与 6 个迁移测试）
+- `cargo test -p keeper-core --lib -j 2`：150 passed, 0 failed（含 10 个 `do_pool` 单元/编排回归测试与 6 个迁移测试）
 - `cargo test -p keeper-app --lib -j 2`：47 passed, 0 failed（含 `exported_typescript_bindings_are_up_to_date`）
 - `npm run typecheck` (`tsc --noEmit`)：0 errors
-- `npm run test` (`vitest run`)：43 test files / 386 tests passed（含 4 个 `do-pool-page.test.tsx` 用例，覆盖 `[B01]`、`[B08]`、`[B15]`）
+- `vitest run src/pages/do-pool/do-pool-page.test.tsx`：5 passed, 0 failed（全量前端 43 files / 386+ tests 见上轮基线，本轮仅改 `do-pool` 页面及测试）
 - `npm run build` (`tsc --noEmit && vite build`)：通过
 
 ### 后续工单登记
@@ -76,3 +85,8 @@ R1 全量复审（目标 `27c1c4d`）共提出 15 项阻断项（`[B01]`–`[B02
 - `[F8]` Clash 异常回滚磁盘错误反馈及 `ips_only` 模式新增 IP 区域显示优化（`artifacts.rs`）
 - `[F9]` 完整迁移 JSON 导出区分未配置 Token 与读取失败并明示导出范围（`store.rs` / `do-artifacts-drawer.tsx`）
 - `[F10]` 持续补齐端到端编排测试、修正迁移模块历史 v21/v22 注释及维护交接文档（`do_pool/tests.rs` / `migrations.rs` / `docs/handoff-log.md`）
+- `[F11]` Down 空目标反馈及复核 GET 期间收到取消时的最终取消状态合并（`manager.rs`）
+- `[F12]` 活动任务表保留真实 `run_id` 并兼容按 `OperationDto.id` 或 `action` 取消（`manager.rs`）
+- `[F13]` 统一拒绝空白 `countMode`，保持 IPC 与页面枚举校验一致（`manager.rs`）
+- `[F14]` 交付物与交付 JSON 先为每台实例解析有效预设再判断是否允许单模板交付（`artifacts.rs` / `store.rs`）
+- `[F15]` 将交付抽屉数据版本过期响应保护扩展至 `clashSyncPreview` 与完整 JSON 导出请求（`do-artifacts-drawer.tsx`）

@@ -416,7 +416,12 @@ export function DoPoolPage() {
         </Button>
         <Button
           variant="ghost"
-          disabled={!state}
+          disabled={!state || activeActions.length > 0}
+          title={
+            activeActions.length > 0
+              ? "当前有 DO 任务正在执行，请等待任务结束后再导入 JSON"
+              : undefined
+          }
           onClick={() => setImportJsonOpen(true)}
         >
           <Upload className="size-4" />
@@ -553,7 +558,11 @@ export function DoPoolPage() {
                       <Plus className="size-4" />
                       新增第一个 DO 账号
                     </Button>
-                    <Button variant="outline" onClick={() => setImportJsonOpen(true)}>
+                    <Button
+                      variant="outline"
+                      disabled={activeActions.length > 0}
+                      onClick={() => setImportJsonOpen(true)}
+                    >
                       <FileJson className="size-4" />
                       导入 do-accounts.json
                     </Button>

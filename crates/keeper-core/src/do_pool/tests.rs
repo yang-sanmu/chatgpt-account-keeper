@@ -1518,9 +1518,21 @@ async fn followups_cloud_init_default_region_override_and_f1_f4_f11_f12_status_m
     })
     .unwrap();
     let all_accs = core.do_pool_state().unwrap().accounts;
-    let acc2 = all_accs.iter().find(|a| a.name == "do-f1-b").unwrap().clone();
-    let acc3 = all_accs.iter().find(|a| a.name == "do-f1-c").unwrap().clone();
-    let acc4 = all_accs.iter().find(|a| a.name == "do-f4-close").unwrap().clone();
+    let acc2 = all_accs
+        .iter()
+        .find(|a| a.name == "do-f1-b")
+        .unwrap()
+        .clone();
+    let acc3 = all_accs
+        .iter()
+        .find(|a| a.name == "do-f1-c")
+        .unwrap()
+        .clone();
+    let acc4 = all_accs
+        .iter()
+        .find(|a| a.name == "do-f4-close")
+        .unwrap()
+        .clone();
     assert_eq!(acc2.snapshot_mode, "cloud_init");
 
     // 2) [F4] 普通编辑设为 closed 禁止传入新 Token 且必须自动清除已有 Token
@@ -1568,11 +1580,7 @@ async fn followups_cloud_init_default_region_override_and_f1_f4_f11_f12_status_m
             note: acc4.note.clone(),
         })
         .unwrap();
-    let closed_view = st_closed
-        .accounts
-        .iter()
-        .find(|a| a.id == acc4.id)
-        .unwrap();
+    let closed_view = st_closed.accounts.iter().find(|a| a.id == acc4.id).unwrap();
     assert_eq!(closed_view.lifecycle_status, "closed");
     assert!(!closed_view.enabled);
     assert!(!closed_view.has_api_token);
@@ -1601,8 +1609,10 @@ async fn followups_cloud_init_default_region_override_and_f1_f4_f11_f12_status_m
     let api_base = format!("http://{addr}/v2");
     let next_id = Arc::new(AtomicUsize::new(8500));
     let seen_regions = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
-    let created_by_token =
-        Arc::new(std::sync::Mutex::new(std::collections::HashMap::<String, Vec<serde_json::Value>>::new()));
+    let created_by_token = Arc::new(std::sync::Mutex::new(std::collections::HashMap::<
+        String,
+        Vec<serde_json::Value>,
+    >::new()));
     let cancel_on_verify = Arc::new(AtomicBool::new(false));
     let verify_cancel_tok: Arc<std::sync::Mutex<Option<CancellationToken>>> =
         Arc::new(std::sync::Mutex::new(None));
@@ -1696,7 +1706,10 @@ async fn followups_cloud_init_default_region_override_and_f1_f4_f11_f12_status_m
                             list.push(d.clone());
                             out.push(d);
                         }
-                        ("202 Accepted", serde_json::json!({"droplets": out}).to_string())
+                        (
+                            "202 Accepted",
+                            serde_json::json!({"droplets": out}).to_string(),
+                        )
                     }
                 } else if method == "GET" && path.starts_with("/v2/droplets/") {
                     // 复核 GET 期间触发取消 [F11]
@@ -1705,7 +1718,10 @@ async fn followups_cloud_init_default_region_override_and_f1_f4_f11_f12_status_m
                             tok.cancel();
                         }
                     }
-                    ("404 Not Found", r#"{"id":"not_found","message":"gone"}"#.to_string())
+                    (
+                        "404 Not Found",
+                        r#"{"id":"not_found","message":"gone"}"#.to_string(),
+                    )
                 } else if method == "GET" && path.starts_with("/v2/droplets") {
                     if hold.load(Ordering::SeqCst) {
                         arr.notify_waiters();
@@ -1723,7 +1739,10 @@ async fn followups_cloud_init_default_region_override_and_f1_f4_f11_f12_status_m
                     ds.lock().unwrap().remove(&auth);
                     ("204 No Content", String::new())
                 } else {
-                    ("404 Not Found", r#"{"id":"not_found","message":"unknown"}"#.to_string())
+                    (
+                        "404 Not Found",
+                        r#"{"id":"not_found","message":"unknown"}"#.to_string(),
+                    )
                 };
 
                 let resp = format!(
@@ -1827,9 +1846,12 @@ async fn followups_cloud_init_default_region_override_and_f1_f4_f11_f12_status_m
             api_base.clone(),
         )
         .unwrap();
-    tokio::time::timeout(std::time::Duration::from_secs(5), down_get_arrived.notified())
-        .await
-        .expect("Down 请求应抵达 Mock");
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        down_get_arrived.notified(),
+    )
+    .await
+    .expect("Down 请求应抵达 Mock");
     core.do_pool_cancel_run(op_dto.id.clone());
     hold_down_get.store(false, Ordering::SeqCst);
     down_get_release.notify_waiters();

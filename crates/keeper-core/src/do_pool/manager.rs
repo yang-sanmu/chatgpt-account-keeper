@@ -810,7 +810,8 @@ impl KeeperCore {
                 })
             },
         )?;
-        self.do_pool.bind_run_id(&lease_key_for_bind, dto.id.clone());
+        self.do_pool
+            .bind_run_id(&lease_key_for_bind, dto.id.clone());
         Ok(dto)
     }
 

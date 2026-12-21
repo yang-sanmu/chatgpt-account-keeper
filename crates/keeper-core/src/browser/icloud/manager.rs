@@ -6247,9 +6247,6 @@ fn build_overview(
 }
 
 fn is_reparse_or_symlink(meta: &std::fs::Metadata) -> bool {
-    if meta.file_type().is_symlink() {
-        return true;
-    }
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
@@ -6258,7 +6255,7 @@ fn is_reparse_or_symlink(meta: &std::fs::Metadata) -> bool {
             return true;
         }
     }
-    false
+    meta.file_type().is_symlink()
 }
 
 fn validate_local_update_patch(

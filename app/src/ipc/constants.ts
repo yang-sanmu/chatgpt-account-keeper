@@ -77,6 +77,8 @@ export const ERROR_MESSAGES: Record<string, string> = {
 export const EVENT_NAMES = [
   "vps.changed",
   "vps.log",
+  "doPool.changed",
+  "doPool.log",
   "account.changed",
   "account.removed",
   "accountStatus.changed",

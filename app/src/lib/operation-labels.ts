@@ -7,7 +7,7 @@
 // kind 取值来自 src/application/services.js 的 enqueue 调用。
 
 /// resourceId 指向的东西。
-export type OperationResource = "vps" | "account" | "profile" | "proxy" | "global" | "temporary-window";
+export type OperationResource = "vps" | "do-pool" | "account" | "profile" | "proxy" | "global" | "temporary-window";
 
 interface OperationMeta {
   action: string;
@@ -20,6 +20,14 @@ const OPERATIONS: Record<string, OperationMeta> = {
   "vps-verify": { action: "复验 VPS", resource: "vps" },
   "vps-import-proxy": { action: "导入 VPS 代理", resource: "vps" },
   "vps-diagnose": { action: "远程体检", resource: "vps" },
+  "do-pool-sync": { action: "同步 DO 账号", resource: "do-pool" },
+  "do-pool-build-snapshots": { action: "构建 DO 母机快照", resource: "do-pool" },
+  "do-pool-up": { action: "批量拉起 DO 实例", resource: "do-pool" },
+  "do-pool-down": { action: "销毁 DO 实例停费", resource: "do-pool" },
+  "do-pool-recreate": { action: "重建 DO 实例换 IP", resource: "do-pool" },
+  "do-pool-import-proxies": { action: "导入 DO 代理节点", resource: "do-pool" },
+  "do-account-open-browser": { action: "打开 DO 控制台", resource: "do-pool" },
+  "do-account-close-browser": { action: "关闭 DO 控制台", resource: "do-pool" },
   "temporary-window": { action: "临时窗口", resource: "temporary-window" },
   "temporary-window-open": { action: "打开临时窗口", resource: "temporary-window" },
   "temporary-window-close": { action: "关闭临时窗口", resource: "temporary-window" },
@@ -79,6 +87,7 @@ export function describeOperation(kind: string, hasResourceId: boolean): Operati
 /// Chrome 运行的用途。browserRuns 用的是另一套枚举，不是 operation kind。
 const BROWSER_PURPOSES: Record<string, string> = {
   icloud: "iCloud 隐私邮箱",
+  "do-console": "DO 控制台",
   "temporary-window": "临时窗口",
   login: "登录",
   "open-page": "打开网页",

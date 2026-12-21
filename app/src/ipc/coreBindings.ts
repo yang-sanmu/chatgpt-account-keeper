@@ -35,6 +35,32 @@ export const commands = {
 	coreVpsClashPoolPreview: (input: VpsRender, folder: string | null, options?: InvokeOptions) => __TAURI_INVOKE<VpsPoolPreview>("core_vps_clash_pool_preview", { input, folder }, options),
 	coreVpsClashPoolApply: (input: VpsRender, folder: string | null, preview: VpsPoolPreview, options?: InvokeOptions) => __TAURI_INVOKE<VpsPoolPreview>("core_vps_clash_pool_apply", { input, folder, preview }, options),
 	coreVpsManual: (config: VpsConfig, options?: InvokeOptions) => __TAURI_INVOKE<string>("core_vps_manual", { config }, options),
+	coreDoPoolState: (options?: InvokeOptions) => __TAURI_INVOKE<DoPoolState>("core_do_pool_state", undefined, options),
+	coreDoPoolSaveSettings: (settings: DoPoolSettings, options?: InvokeOptions) => __TAURI_INVOKE<DoPoolSettings>("core_do_pool_save_settings", { settings }, options),
+	coreDoPoolCreatePresetLocal: (input: DoPoolPresetCreateLocal, options?: InvokeOptions) => __TAURI_INVOKE<DoPoolPreset>("core_do_pool_create_preset_local", { input }, options),
+	coreDoPoolClonePresetFromVps: (input: DoPoolPresetCloneVps, options?: InvokeOptions) => __TAURI_INVOKE<DoPoolPreset>("core_do_pool_clone_preset_from_vps", { input }, options),
+	coreDoPoolImportPresetManual: (input: DoPoolPresetImportManual, options?: InvokeOptions) => __TAURI_INVOKE<DoPoolPreset>("core_do_pool_import_preset_manual", { input }, options),
+	coreDoPoolActivatePreset: (id: string, options?: InvokeOptions) => __TAURI_INVOKE<DoPoolPreset>("core_do_pool_activate_preset", { id }, options),
+	coreDoPoolRemovePreset: (id: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("core_do_pool_remove_preset", { id }, options),
+	coreDoAccountSave: (input: DoAccountSave, options?: InvokeOptions) => __TAURI_INVOKE<DoPoolState>("core_do_account_save", { input }, options),
+	coreDoAccountRemove: (input: DoAccountRemoveInput, options?: InvokeOptions) => __TAURI_INVOKE<null>("core_do_account_remove", { input }, options),
+	coreDoAccountPurgeProfile: (id: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("core_do_account_purge_profile", { id }, options),
+	coreDoAccountOpenBrowser: (input: DoAccountBrowserOpenInput, options?: InvokeOptions) => __TAURI_INVOKE<OperationDto>("core_do_account_open_browser", { input }, options),
+	coreDoAccountCloseBrowser: (accountId: string, options?: InvokeOptions) => __TAURI_INVOKE<OperationDto>("core_do_account_close_browser", { accountId }, options),
+	coreDoSnapshotDelete: (input: DoSnapshotDeleteInput, options?: InvokeOptions) => __TAURI_INVOKE<null>("core_do_snapshot_delete", { input }, options),
+	coreDoPoolImportJson: (input: DoPoolImportJsonInput, options?: InvokeOptions) => __TAURI_INVOKE<DoPoolImportJsonResult>("core_do_pool_import_json", { input }, options),
+	coreDoPoolSync: (input: DoPoolSyncInput, options?: InvokeOptions) => __TAURI_INVOKE<OperationDto>("core_do_pool_sync", { input }, options),
+	coreDoPoolBuildSnapshots: (input: DoPoolBuildSnapshotsInput, options?: InvokeOptions) => __TAURI_INVOKE<OperationDto>("core_do_pool_build_snapshots", { input }, options),
+	coreDoPoolUp: (input: DoPoolUpInput, options?: InvokeOptions) => __TAURI_INVOKE<OperationDto>("core_do_pool_up", { input }, options),
+	coreDoPoolDown: (input: DoPoolDownInput, options?: InvokeOptions) => __TAURI_INVOKE<OperationDto>("core_do_pool_down", { input }, options),
+	coreDoPoolRecreateDroplet: (input: DoPoolRecreateDropletInput, options?: InvokeOptions) => __TAURI_INVOKE<OperationDto>("core_do_pool_recreate_droplet", { input }, options),
+	coreDoPoolImportProxies: (input: DoPoolImportProxiesInput, options?: InvokeOptions) => __TAURI_INVOKE<OperationDto>("core_do_pool_import_proxies", { input }, options),
+	coreDoPoolCancelRun: (id: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("core_do_pool_cancel_run", { id }, options),
+	coreDoPoolRenderArtifacts: (input: DoPoolRenderInput, options?: InvokeOptions) => __TAURI_INVOKE<DoPoolArtifacts>("core_do_pool_render_artifacts", { input }, options),
+	coreDoPoolExportJson: (input: DoPoolJsonExportInput, options?: InvokeOptions) => __TAURI_INVOKE<string>("core_do_pool_export_json", { input }, options),
+	coreDoPoolExportBundle: (input: DoPoolExportBundleInput, options?: InvokeOptions) => __TAURI_INVOKE<string>("core_do_pool_export_bundle", { input }, options),
+	coreDoPoolClashSyncPreview: (input: DoPoolClashSyncInput, options?: InvokeOptions) => __TAURI_INVOKE<DoPoolClashSyncPreview>("core_do_pool_clash_sync_preview", { input }, options),
+	coreDoPoolClashSyncApply: (input: DoPoolClashSyncInput, preview: DoPoolClashSyncPreview, options?: InvokeOptions) => __TAURI_INVOKE<DoPoolClashSyncPreview>("core_do_pool_clash_sync_apply", { input, preview }, options),
 	coreNetworkGetConfig: (options?: InvokeOptions) => __TAURI_INVOKE<NetworkConfigResultDto>("core_network_get_config", undefined, options),
 	coreNetworkUpdateConfig: (config: NetworkConfig, options?: InvokeOptions) => __TAURI_INVOKE<NetworkConfigResultDto>("core_network_update_config", { config }, options),
 	coreProxiesGetState: (options?: InvokeOptions) => __TAURI_INVOKE<CoreProxyStateDto>("core_proxies_get_state", undefined, options),
@@ -535,6 +561,330 @@ export type DesktopSettings = {
 	 *  旧项目根目录要写在这里（配置目录，不随数据目录切换）。
 	 */
 	pendingLegacyImportRoot?: string | null,
+};
+
+export type DoAccountBalance = {
+	accountBalance: string | null,
+	monthToDateBalance: string | null,
+	monthToDateUsage: string | null,
+	generatedAt: string | null,
+};
+
+export type DoAccountBrowserOpenInput = {
+	accountId: string,
+	target: string,
+};
+
+export type DoAccountRemoveInput = {
+	id: string,
+	purgeProfile: boolean,
+};
+
+export type DoAccountSave = {
+	id: string | null,
+	name: string,
+	apiToken: string | null,
+	clearApiToken: boolean,
+	enabled: boolean,
+	lifecycleStatus: string,
+	region: string,
+	size: string,
+	snapshotMode: string,
+	pinnedSnapshotId: string,
+	defaultCount: number | null,
+	browserEngine: string,
+	proxyId: string | null,
+	timezoneMode: string,
+	localeMode: string,
+	timezone: string | null,
+	locale: string | null,
+	note: string,
+};
+
+export type DoAccountView = {
+	id: string,
+	name: string,
+	sortOrder: number,
+	enabled: boolean,
+	lifecycleStatus: string,
+	hasApiToken: boolean,
+	tokenHint: string | null,
+	email: string | null,
+	doAccountStatus: string | null,
+	dropletLimit: number | null,
+	balance: DoAccountBalance | null,
+	region: string,
+	size: string,
+	snapshotMode: string,
+	pinnedSnapshotId: string,
+	defaultCount: number | null,
+	profileRel: string,
+	profileExists: boolean,
+	browserEngine: string,
+	browserState: string,
+	browserOpenedAt: string | null,
+	proxyId: string | null,
+	proxyName: string | null,
+	proxyUnavailable: boolean,
+	timezoneMode: string,
+	localeMode: string,
+	timezone: string | null,
+	locale: string | null,
+	exitIp: string | null,
+	detectedAt: string | null,
+	note: string,
+	lastSyncedAt: string | null,
+	lastError: string | null,
+	snapshotCount: number,
+	activeDropletCount: number,
+	tempMotherCount: number,
+	snapshotStale: boolean,
+	createdAt: string,
+	updatedAt: string,
+};
+
+export type DoDropletRef = {
+	accountId: string,
+	dropletId: string,
+};
+
+export type DoDropletView = {
+	accountId: string,
+	accountName: string,
+	dropletId: string,
+	name: string,
+	region: string,
+	sizeSlug: string,
+	status: string,
+	publicIpv4: string | null,
+	tags: string[],
+	batchTag: string | null,
+	isTempMother: boolean,
+	presetId: string | null,
+	useCloudInit: boolean,
+	importedVlessNodeId: string | null,
+	importedHy2NodeId: string | null,
+	createdAt: string | null,
+	syncedAt: string,
+};
+
+export type DoPoolArtifacts = {
+	ipCount: number,
+	ipsPlain: string,
+	ipsClashArray: string,
+	nodesCsv: string,
+	clashScript: string,
+	shadowrocketLinks: string,
+	maskedAccountsJson: string,
+	deliveryJson: string,
+	files: DoPoolFile[],
+};
+
+export type DoPoolBuildSnapshotsInput = {
+	accountIds: string[],
+	force: boolean,
+	regionOverride: string | null,
+};
+
+export type DoPoolClashSyncInput = {
+	render: DoPoolRenderInput,
+	mode: string,
+	scriptPath: string | null,
+};
+
+export type DoPoolClashSyncPreview = {
+	path: string,
+	mode: string,
+	exists: boolean,
+	sourceSha256: string,
+	contentSha256: string,
+	ipCount: number,
+	matchedArrayName: string | null,
+};
+
+export type DoPoolDownInput = {
+	accountIds: string[],
+	tag: string | null,
+	droplets: DoDropletRef[],
+	includeTempMothers: boolean,
+	removeImportedProxies: boolean,
+};
+
+export type DoPoolExportBundleInput = {
+	render: DoPoolRenderInput,
+	folder: string,
+	includeFullAccountsJson: boolean,
+	confirmed: boolean,
+};
+
+export type DoPoolFile = {
+	name: string,
+	content: string,
+};
+
+export type DoPoolImportJsonInput = {
+	jsonText: string,
+	importPreset: boolean,
+	presetName: string | null,
+	overwriteExisting: boolean,
+};
+
+export type DoPoolImportJsonResult = {
+	addedAccounts: number,
+	updatedAccounts: number,
+	skippedAccounts: number,
+	presetImported: boolean,
+	warnings: string[],
+};
+
+export type DoPoolImportProxiesInput = {
+	droplets: DoDropletRef[],
+	vless: boolean,
+	hy2: boolean,
+};
+
+export type DoPoolJsonExportInput = {
+	mode: string,
+	confirmed: boolean,
+	accountIds: string[],
+	batchTag: string | null,
+};
+
+export type DoPoolPreset = {
+	id: string,
+	name: string,
+	isActive: boolean,
+	baseImage: string,
+	vlessPort: number,
+	hy2Port: number,
+	sniDomain: string,
+	sourceVpsId: string | null,
+	realityPublicKey: string,
+	realityShortId: string,
+	certFingerprint: string,
+	keyFingerprint: string,
+	hasSecrets: boolean,
+	createdAt: string,
+	updatedAt: string,
+};
+
+export type DoPoolPresetCloneVps = {
+	vpsId: string,
+	name: string | null,
+	baseImage: string | null,
+	activate: boolean,
+};
+
+export type DoPoolPresetCreateLocal = {
+	name: string,
+	baseImage: string,
+	vlessPort: number,
+	hy2Port: number,
+	sniDomain: string,
+	activate: boolean,
+};
+
+export type DoPoolPresetImportManual = {
+	name: string,
+	baseImage: string,
+	vlessPort: number,
+	hy2Port: number,
+	sniDomain: string,
+	uuid: string,
+	privateKey: string,
+	publicKey: string | null,
+	shortId: string,
+	hy2Pass: string,
+	certB64: string,
+	keyB64: string,
+	activate: boolean,
+};
+
+export type DoPoolRecreateDropletInput = {
+	accountId: string,
+	dropletId: string,
+	syncImportedProxy: boolean,
+};
+
+export type DoPoolRenderInput = {
+	accountIds: string[],
+	batchTag: string | null,
+	includeHy2: boolean,
+	namePrefix: string | null,
+	createDedicatedGroup: boolean,
+	dedicatedGroupName: string | null,
+};
+
+export type DoPoolRun = {
+	id: string,
+	action: string,
+	status: string,
+	summary: string | null,
+	log: string,
+	error: string | null,
+	startedAt: string,
+	finishedAt: string | null,
+};
+
+export type DoPoolSettings = {
+	defaultTag: string,
+	defaultSize: string,
+	defaultCount: number,
+	clashScriptPath: string,
+	apiNetworkMode: string,
+	scriptNamePrefix: string,
+	includeHy2InScript: boolean,
+	createDedicatedGroup: boolean,
+	dedicatedGroupName: string,
+	updatedAt: string,
+};
+
+export type DoPoolState = {
+	settings: DoPoolSettings,
+	presets: DoPoolPreset[],
+	accounts: DoAccountView[],
+	snapshots: DoSnapshotView[],
+	droplets: DoDropletView[],
+	runs: DoPoolRun[],
+	activeActions: string[],
+	defaultClashScriptPath: string | null,
+};
+
+export type DoPoolSyncInput = {
+	accountIds: string[],
+	tag: string | null,
+};
+
+export type DoPoolUpInput = {
+	accountIds: string[],
+	countPerAccount: number,
+	totalCount: number,
+	tag: string | null,
+	useCloudInitOverride: boolean | null,
+	autoImportProxies: boolean,
+	importHy2: boolean,
+	autoSyncClash: boolean,
+	clashSyncMode: string | null,
+};
+
+export type DoSnapshotDeleteInput = {
+	accountId: string,
+	snapshotId: string,
+};
+
+export type DoSnapshotView = {
+	accountId: string,
+	accountName: string,
+	snapshotId: string,
+	name: string,
+	regions: string[],
+	sizeGb: number | null,
+	minDiskSize: number,
+	presetId: string | null,
+	presetKeyFingerprint: string | null,
+	matchesActivePreset: boolean,
+	createdAt: string | null,
+	syncedAt: string,
 };
 
 export type EnvironmentConfigurationDto = {

@@ -203,6 +203,18 @@ pub fn clear_database_secrets_in_conn(conn: &mut Connection) -> Result<(), CoreE
     if table_exists(&tx, "vps_nodes")? {
         tx.execute("UPDATE vps_nodes SET sealed_deploy_secrets=NULL, sealed_ssh_secret=NULL,save_ssh_secret=0,deploy_status='draft',verify_status='untested',last_verify_json=NULL WHERE sealed_ssh_secret IS NOT NULL OR sealed_deploy_secrets IS NOT NULL",[])?;
     }
+    if table_exists(&tx, "do_accounts")? {
+        tx.execute(
+            "UPDATE do_accounts SET sealed_api_token = NULL, token_hint = NULL WHERE sealed_api_token IS NOT NULL",
+            [],
+        )?;
+    }
+    if table_exists(&tx, "do_pool_presets")? {
+        tx.execute(
+            "UPDATE do_pool_presets SET sealed_secrets = NULL WHERE sealed_secrets IS NOT NULL",
+            [],
+        )?;
+    }
     if table_exists(&tx, "account_plans")? {
         tx.execute(
             "UPDATE account_plans SET sealed_token = NULL WHERE sealed_token IS NOT NULL",
@@ -450,9 +462,11 @@ pub fn unseal_secret(key: &[u8; 32], aad: &str, sealed: &str) -> Option<String> 
 }
 
 pub const VPS_SECRETS_INFO: &[u8] = b"keeper/vps-vpn-secrets/v1";
+pub const DO_POOL_SECRETS_INFO: &[u8] = b"keeper/do-pool-secrets/v1";
 #[derive(Clone)]
 pub struct SealingBox {
     vps_secrets_key: [u8; 32],
+    do_pool_secrets_key: [u8; 32],
     access_token_key: [u8; 32],
     mail_credentials_key: [u8; 32],
 }
@@ -467,9 +481,42 @@ impl SealingBox {
     pub fn from_master_key(master_key: &MasterKey) -> Self {
         Self {
             vps_secrets_key: derive_sealing_key(master_key.as_str(), VPS_SECRETS_INFO),
+            do_pool_secrets_key: derive_sealing_key(master_key.as_str(), DO_POOL_SECRETS_INFO),
             access_token_key: derive_sealing_key(master_key.as_str(), ACCOUNT_ACCESS_TOKEN_INFO),
             mail_credentials_key: derive_sealing_key(master_key.as_str(), MAIL_CREDENTIALS_INFO),
         }
+    }
+
+    pub fn seal_do_account_token(&self, id: &str, value: &str) -> Result<String, CoreError> {
+        seal_secret(
+            &self.do_pool_secrets_key,
+            &format!("do_account:{id}:token"),
+            value,
+        )
+    }
+
+    pub fn unseal_do_account_token(&self, id: &str, value: &str) -> Option<String> {
+        unseal_secret(
+            &self.do_pool_secrets_key,
+            &format!("do_account:{id}:token"),
+            value,
+        )
+    }
+
+    pub fn seal_do_preset_secrets(&self, id: &str, value: &str) -> Result<String, CoreError> {
+        seal_secret(
+            &self.do_pool_secrets_key,
+            &format!("do_preset:{id}:secrets"),
+            value,
+        )
+    }
+
+    pub fn unseal_do_preset_secrets(&self, id: &str, value: &str) -> Option<String> {
+        unseal_secret(
+            &self.do_pool_secrets_key,
+            &format!("do_preset:{id}:secrets"),
+            value,
+        )
     }
 
     pub fn seal_vps_ssh_secret(&self, id: &str, value: &str) -> Result<String, CoreError> {

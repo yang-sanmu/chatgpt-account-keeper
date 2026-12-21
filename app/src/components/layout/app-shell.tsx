@@ -26,6 +26,7 @@ import {
   Wifi,
   WifiOff,
   Server,
+  Cloud,
 } from "lucide-react";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { Button } from "@/components/ui/button";
@@ -50,6 +51,7 @@ const NAV_GROUPS: { label: string; items: NavItem[] }[] = [
       { id: "operations", label: "任务", icon: ListTodo, showOpCount: true },
       { id: "history", label: "历史", icon: History },
       { id: "vpsDeploy", label: "VPS 自建节点", icon: Server },
+      { id: "doPool", label: "DO 节点池", icon: Cloud },
     ],
   },
   {

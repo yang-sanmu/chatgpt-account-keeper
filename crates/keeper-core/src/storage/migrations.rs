@@ -7,7 +7,7 @@ use sha2::{Digest, Sha256};
 
 use crate::error::{codes, CoreError};
 
-pub const SCHEMA_VERSION: u32 = 22;
+pub const SCHEMA_VERSION: u32 = 23;
 
 /// 开发期某版曾将 `link_revision` 列直接写进 v14。仅兼容这一条已知校验和。
 pub const V14_WITH_LINK_REVISION_CHECKSUM: &str =
@@ -145,6 +145,11 @@ pub const MIGRATIONS: &[MigrationDef] = &[
         version: 22,
         name: "vps-vpn-deploy",
         sql: include_str!("../../migrations/v22.sql"),
+    },
+    MigrationDef {
+        version: 23,
+        name: "do-pool",
+        sql: include_str!("../../migrations/v23.sql"),
     },
 ];
 
@@ -355,12 +360,25 @@ mod tests {
         }
         conn.pragma_update(None, "user_version", 21).unwrap();
         apply_migrations(&mut conn, "now", None).unwrap();
-        assert_eq!(get_schema_version(&conn).unwrap(), 22);
+        assert_eq!(get_schema_version(&conn).unwrap(), 23);
         conn.execute("INSERT INTO vps_nodes(id,host,tag,created_at,updated_at) VALUES ('a','example.com','one','now','now')",[]).unwrap();
         let status: String = conn
             .query_row("SELECT verify_status FROM vps_nodes", [], |r| r.get(0))
             .unwrap();
         assert_eq!(status, "untested");
+        conn.execute(
+            "INSERT INTO do_accounts(id,name,profile_rel,created_at,updated_at) VALUES ('doacc_1','do-1','do-profiles/doacc_1','now','now')",
+            [],
+        )
+        .unwrap();
+        let mode: String = conn
+            .query_row(
+                "SELECT snapshot_mode FROM do_accounts WHERE id='doacc_1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(mode, "auto");
     }
 
     #[test]
@@ -629,11 +647,8 @@ mod tests {
         .unwrap();
 
         // 删除分组时 ON DELETE SET NULL 自动将窗口归回未分组（NULL）
-        conn.execute(
-            "DELETE FROM temporary_window_groups WHERE id = 'twg_1'",
-            [],
-        )
-        .unwrap();
+        conn.execute("DELETE FROM temporary_window_groups WHERE id = 'twg_1'", [])
+            .unwrap();
         let after_del: Option<String> = conn
             .query_row(
                 "SELECT group_id FROM temporary_windows WHERE id = 'tmp_legacy'",

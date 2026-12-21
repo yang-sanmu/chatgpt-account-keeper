@@ -2,6 +2,7 @@
 
 pub mod browser;
 pub mod cdp;
+pub mod do_pool;
 pub mod dto;
 pub mod error;
 pub mod events;
@@ -82,6 +83,8 @@ pub struct GroupRemoveOutcome {
 /// 单进程宿主核心入口。
 pub struct KeeperCore {
     vps: vps::VpsManager,
+    do_pool: do_pool::DoPoolManager,
+    do_browsers: Arc<do_pool::DoAccountBrowserManager>,
     instance_id: String,
     revision: AtomicU32,
     paths: AppPaths,
@@ -152,6 +155,7 @@ impl KeeperCore {
             clear_database_secrets_in_conn(repo.connection_mut())?;
             let master_key = staged.publish()?;
             repo.vps_recover()?;
+            repo.do_pool_recover()?;
             repo.cancel_unfinished_operations("应用重启，任务已中断")?;
             Ok(Self::from_parts(paths, resource_root, master_key, repo))
         } else {
@@ -174,6 +178,7 @@ impl KeeperCore {
         };
         let repo = KeeperRepository::open(&options)?;
         repo.vps_recover()?;
+        repo.do_pool_recover()?;
         repo.cancel_unfinished_operations("应用重启，任务已中断")?;
         Ok(Self::from_parts(paths, resource_root, master_key, repo))
     }
@@ -248,6 +253,14 @@ impl KeeperCore {
             max_delete_concurrency: None,
         });
         let temporary_windows = Arc::new(TemporaryWindowManager::new(
+            Arc::clone(&repo),
+            Arc::clone(&proxies),
+            Arc::clone(&browser_runs),
+            Arc::clone(&browser_launcher),
+            events_tx.clone(),
+            paths.data_directory.clone(),
+        ));
+        let do_browsers = Arc::new(do_pool::DoAccountBrowserManager::new(
             Arc::clone(&repo),
             Arc::clone(&proxies),
             Arc::clone(&browser_runs),
@@ -668,6 +681,8 @@ impl KeeperCore {
 
         Self {
             vps: vps::VpsManager::default(),
+            do_pool: do_pool::DoPoolManager::default(),
+            do_browsers,
             instance_id: uuid::Uuid::new_v4().to_string(),
             revision: AtomicU32::new(1),
             paths: paths.clone(),
@@ -2508,6 +2523,7 @@ impl KeeperCore {
         self.scheduler.drain(true);
         self.profile_maintenance.pause();
         self.temporary_windows.set_draining(true);
+        self.do_browsers.set_draining(true);
         self.icloud.set_draining(true);
         self.queue.cancel_all_queued("准备安装更新，排队任务已取消");
 
@@ -2578,6 +2594,7 @@ impl KeeperCore {
             self.draining.store(false, Ordering::SeqCst);
             self.icloud.set_draining(false);
             self.temporary_windows.set_draining(false);
+            self.do_browsers.set_draining(false);
             self.profile_maintenance.resume();
             self.operations.resume_admission();
             self.queue.resume_admission();
@@ -2644,6 +2661,7 @@ impl KeeperCore {
         self.icloud.shutdown().await;
         self.open_pages.close_all().await;
         self.temporary_windows.shutdown().await;
+        self.do_browsers.shutdown().await;
         self.browser_runs.close_all(reason).await;
 
         // 4. 等待后台队列、tracked operations 与 Profile 维护收敛
@@ -2709,6 +2727,7 @@ impl KeeperCore {
         self.profile_maintenance.stop();
         self.browser_runs.cancel_all_rechecks();
         self.icloud.cancel_all_sync();
+        self.do_pool.cancel_all();
         self.login.cancel_all();
         if let Ok(mut guard) = self.account_query_cancel.lock() {
             if let Some(cancel) = guard.take() {

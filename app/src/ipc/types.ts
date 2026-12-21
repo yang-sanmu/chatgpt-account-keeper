@@ -1294,6 +1294,8 @@ export interface AccountIdParams {
 }
 
 export type EventName =
+  | "doPool.changed"
+  | "doPool.log"
   | "icloud.changed"
   | "temporaryWindows.changed"
   | "temporaryWindowGroups.changed"
@@ -1327,6 +1329,8 @@ interface EventEnvelopeBase {
 export type AgentEventEnvelope =
   | (EventEnvelopeBase & { name: "vps.changed"; payload: { id?: string } })
   | (EventEnvelopeBase & { name: "vps.log"; payload: { vpsId: string; runId: string; line: string; stream: string; stage: number | null; progress: number | null; ts: string } })
+  | (EventEnvelopeBase & { name: "doPool.changed"; payload: { accountId?: string } })
+  | (EventEnvelopeBase & { name: "doPool.log"; payload: { runId: string; level: string; line: string; ts: string } })
   | (EventEnvelopeBase & { name: "icloud.changed"; payload: IcloudOverviewState })
   | (EventEnvelopeBase & { name: "temporaryWindows.changed"; payload: TemporaryWindowArray })
   | (EventEnvelopeBase & { name: "temporaryWindowGroups.changed"; payload: TemporaryWindowGroupArray })
@@ -1441,6 +1445,32 @@ export interface IpcMethodContracts {
   "vps.clashPoolPreview": { params: { input: Core.VpsRender; folder: string | null }; result: Core.VpsPoolPreview };
   "vps.clashPoolApply": { params: { input: Core.VpsRender; folder: string | null; preview: Core.VpsPoolPreview }; result: Core.VpsPoolPreview };
   "vps.manual": { params: { config: Core.VpsConfig }; result: string };
+  "doPool.state": { params: Record<string, never>; result: Core.DoPoolState };
+  "doPool.saveSettings": { params: { settings: Core.DoPoolSettings }; result: Core.DoPoolSettings };
+  "doPool.createPresetLocal": { params: { input: Core.DoPoolPresetCreateLocal }; result: Core.DoPoolPreset };
+  "doPool.clonePresetFromVps": { params: { input: Core.DoPoolPresetCloneVps }; result: Core.DoPoolPreset };
+  "doPool.importPresetManual": { params: { input: Core.DoPoolPresetImportManual }; result: Core.DoPoolPreset };
+  "doPool.activatePreset": { params: { id: string }; result: Core.DoPoolPreset };
+  "doPool.removePreset": { params: { id: string }; result: null };
+  "doPool.saveAccount": { params: { input: Core.DoAccountSave }; result: Core.DoPoolState };
+  "doPool.removeAccount": { params: { input: Core.DoAccountRemoveInput }; result: null };
+  "doPool.purgeAccountProfile": { params: { id: string }; result: null };
+  "doPool.openAccountBrowser": { params: { input: Core.DoAccountBrowserOpenInput }; result: Operation };
+  "doPool.closeAccountBrowser": { params: { accountId: string }; result: Operation };
+  "doPool.deleteSnapshot": { params: { input: Core.DoSnapshotDeleteInput }; result: null };
+  "doPool.importJson": { params: { input: Core.DoPoolImportJsonInput }; result: Core.DoPoolImportJsonResult };
+  "doPool.sync": { params: { input: Core.DoPoolSyncInput }; result: Operation };
+  "doPool.buildSnapshots": { params: { input: Core.DoPoolBuildSnapshotsInput }; result: Operation };
+  "doPool.up": { params: { input: Core.DoPoolUpInput }; result: Operation };
+  "doPool.down": { params: { input: Core.DoPoolDownInput }; result: Operation };
+  "doPool.recreateDroplet": { params: { input: Core.DoPoolRecreateDropletInput }; result: Operation };
+  "doPool.importProxies": { params: { input: Core.DoPoolImportProxiesInput }; result: Operation };
+  "doPool.cancelRun": { params: { id: string }; result: null };
+  "doPool.renderArtifacts": { params: { input: Core.DoPoolRenderInput }; result: Core.DoPoolArtifacts };
+  "doPool.exportJson": { params: { input: Core.DoPoolJsonExportInput }; result: string };
+  "doPool.exportBundle": { params: { input: Core.DoPoolExportBundleInput }; result: string };
+  "doPool.clashSyncPreview": { params: { input: Core.DoPoolClashSyncInput }; result: Core.DoPoolClashSyncPreview };
+  "doPool.clashSyncApply": { params: { input: Core.DoPoolClashSyncInput; preview: Core.DoPoolClashSyncPreview }; result: Core.DoPoolClashSyncPreview };
   "network.getConfig": { params: Record<string, never>; result: NetworkConfigResult };
   "network.updateConfig": { params: NetworkConfigParams; result: NetworkConfigResult };
   "system.bootstrap": { params: Record<string, never>; result: BootstrapResult };
@@ -1530,6 +1560,14 @@ export const OPERATION_METHODS = [
   "vps.verify",
   "vps.diagnose",
   "vps.importToProxies",
+  "doPool.openAccountBrowser",
+  "doPool.closeAccountBrowser",
+  "doPool.sync",
+  "doPool.buildSnapshots",
+  "doPool.up",
+  "doPool.down",
+  "doPool.recreateDroplet",
+  "doPool.importProxies",
   "icloud.open",
   "icloud.close",
   "icloud.sync",

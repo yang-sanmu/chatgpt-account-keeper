@@ -122,6 +122,7 @@ export type NavKey =
   | "history"
   | "proxies"
   | "vpsDeploy"
+  | "doPool"
   | "network"
   | "conversations"
   | "profiles"

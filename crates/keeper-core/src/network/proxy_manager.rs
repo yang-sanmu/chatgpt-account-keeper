@@ -7,6 +7,7 @@
 //! - 端口冲突自动向后让路（最多 12 段 × 1000），严禁按进程名强杀用户的 Clash Verge；
 //! - 测速与账号查询使用独立辅助边车，绝不打断承载浏览器流量的主边车。
 
+mod do_pool;
 mod vps;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsString;

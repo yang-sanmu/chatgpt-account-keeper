@@ -8,11 +8,11 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::{Duration, Instant};
 
+use keeper_core::browser::icloud::validate_delete_emails;
 use keeper_core::browser::{
     is_terminal_login_status, IcloudDeleteProgress, LoginOptions, ICLOUD_RESOURCE_ID,
     ICLOUD_RESOURCE_PREFIX,
 };
-use keeper_core::browser::icloud::validate_delete_emails;
 use keeper_core::dto::{
     AccountCredentialsInput, AccountInspectInput, AccountPatch, AccountPlanQueryInput,
     AccountPromoQueryInput, AccountRefreshStatusInput, AccountReloginInput, AccountStatusResultDto,
@@ -47,6 +47,15 @@ use keeper_core::paths::{
 };
 use keeper_core::runtime::{OperationDeclareOptions, OperationUpdate, TrackedOutcome};
 use keeper_core::storage::repository::now_iso;
+use keeper_core::do_pool::{
+    DoAccountBrowserOpenInput, DoAccountRemoveInput, DoAccountSave, DoPoolArtifacts,
+    DoPoolBuildSnapshotsInput, DoPoolClashSyncInput, DoPoolClashSyncPreview, DoPoolDownInput,
+    DoPoolExportBundleInput, DoPoolImportJsonInput, DoPoolImportJsonResult,
+    DoPoolImportProxiesInput, DoPoolJsonExportInput, DoPoolPreset, DoPoolPresetCloneVps,
+    DoPoolPresetCreateLocal, DoPoolPresetImportManual, DoPoolRecreateDropletInput,
+    DoPoolRenderInput, DoPoolSettings, DoPoolState, DoPoolSyncInput, DoPoolUpInput,
+    DoSnapshotDeleteInput,
+};
 use keeper_core::vps::{
     VpsArtifacts, VpsConfig, VpsImport, VpsList, VpsNode, VpsPoolPreview, VpsRender, VpsRun,
     VpsSave, VpsStart,
@@ -1040,6 +1049,321 @@ pub async fn core_vps_manual(
 ) -> Result<String, ApiError> {
     let core = state.require_core()?;
     core.vps_manual(config).map_err(ApiError::from)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn core_do_pool_state(
+    app: AppHandle,
+    state: State<'_, Arc<CoreState>>,
+) -> Result<DoPoolState, ApiError> {
+    let core = state.require_core()?;
+    state.ensure_event_forwarder(&app, &core);
+    core.do_pool_state().map_err(ApiError::from)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn core_do_pool_save_settings(
+    state: State<'_, Arc<CoreState>>,
+    settings: DoPoolSettings,
+) -> Result<DoPoolSettings, ApiError> {
+    let core = state.require_core()?;
+    core.do_pool_save_settings(settings).map_err(ApiError::from)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn core_do_pool_create_preset_local(
+    state: State<'_, Arc<CoreState>>,
+    input: DoPoolPresetCreateLocal,
+) -> Result<DoPoolPreset, ApiError> {
+    let core = state.require_core()?;
+    core.do_pool_create_preset_local(input)
+        .map_err(ApiError::from)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn core_do_pool_clone_preset_from_vps(
+    state: State<'_, Arc<CoreState>>,
+    input: DoPoolPresetCloneVps,
+) -> Result<DoPoolPreset, ApiError> {
+    let core = state.require_core()?;
+    core.do_pool_clone_preset_from_vps(input)
+        .map_err(ApiError::from)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn core_do_pool_import_preset_manual(
+    state: State<'_, Arc<CoreState>>,
+    input: DoPoolPresetImportManual,
+) -> Result<DoPoolPreset, ApiError> {
+    let core = state.require_core()?;
+    core.do_pool_import_preset_manual(input)
+        .map_err(ApiError::from)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn core_do_pool_activate_preset(
+    state: State<'_, Arc<CoreState>>,
+    id: String,
+) -> Result<DoPoolPreset, ApiError> {
+    let core = state.require_core()?;
+    core.do_pool_activate_preset(id).map_err(ApiError::from)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn core_do_pool_remove_preset(
+    state: State<'_, Arc<CoreState>>,
+    id: String,
+) -> Result<(), ApiError> {
+    let core = state.require_core()?;
+    core.do_pool_remove_preset(id).map_err(ApiError::from)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn core_do_account_save(
+    state: State<'_, Arc<CoreState>>,
+    input: DoAccountSave,
+) -> Result<DoPoolState, ApiError> {
+    let core = state.require_core()?;
+    core.do_account_save(input).map_err(ApiError::from)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn core_do_account_remove(
+    state: State<'_, Arc<CoreState>>,
+    input: DoAccountRemoveInput,
+) -> Result<(), ApiError> {
+    let core = state.require_core()?;
+    core.do_account_remove(input).map_err(ApiError::from)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn core_do_account_purge_profile(
+    state: State<'_, Arc<CoreState>>,
+    id: String,
+) -> Result<(), ApiError> {
+    let core = state.require_core()?;
+    core.do_account_purge_profile(id).map_err(ApiError::from)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn core_do_account_open_browser(
+    app: AppHandle,
+    state: State<'_, Arc<CoreState>>,
+    input: DoAccountBrowserOpenInput,
+) -> Result<OperationDto, ApiError> {
+    let core = state.require_core()?;
+    core.ensure_not_draining().map_err(ApiError::from)?;
+    let core_bg = Arc::clone(&core);
+    let aid = input.account_id.clone();
+    Ok(spawn_tracked_json(
+        &app,
+        &state,
+        &core,
+        "do-account-open-browser",
+        Some(aid),
+        false,
+        Some("正在启动 DO 控制台浏览器".into()),
+        move |op_id| async move {
+            let ok = core_bg
+                .do_account_open_browser(input, Some(op_id))
+                .await?;
+            Ok(RemoveAccountResult { ok, profile: None })
+        },
+    ))
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn core_do_account_close_browser(
+    app: AppHandle,
+    state: State<'_, Arc<CoreState>>,
+    account_id: String,
+) -> Result<OperationDto, ApiError> {
+    let core = state.require_core()?;
+    let core_bg = Arc::clone(&core);
+    let aid = account_id.clone();
+    Ok(spawn_tracked_json(
+        &app,
+        &state,
+        &core,
+        "do-account-close-browser",
+        Some(aid),
+        false,
+        Some("正在关闭 DO 控制台浏览器".into()),
+        move |_| async move {
+            let ok = core_bg.do_account_close_browser(account_id).await?;
+            Ok(RemoveAccountResult { ok, profile: None })
+        },
+    ))
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn core_do_snapshot_delete(
+    state: State<'_, Arc<CoreState>>,
+    input: DoSnapshotDeleteInput,
+) -> Result<(), ApiError> {
+    let core = state.require_core()?;
+    core.do_snapshot_delete(input).await.map_err(ApiError::from)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn core_do_pool_import_json(
+    state: State<'_, Arc<CoreState>>,
+    input: DoPoolImportJsonInput,
+) -> Result<DoPoolImportJsonResult, ApiError> {
+    let core = state.require_core()?;
+    core.do_pool_import_json(input).map_err(ApiError::from)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn core_do_pool_sync(
+    app: AppHandle,
+    state: State<'_, Arc<CoreState>>,
+    input: DoPoolSyncInput,
+) -> Result<OperationDto, ApiError> {
+    let core = state.require_core()?;
+    state.ensure_event_forwarder(&app, &core);
+    core.do_pool_start_sync(input).map_err(ApiError::from)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn core_do_pool_build_snapshots(
+    app: AppHandle,
+    state: State<'_, Arc<CoreState>>,
+    input: DoPoolBuildSnapshotsInput,
+) -> Result<OperationDto, ApiError> {
+    let core = state.require_core()?;
+    state.ensure_event_forwarder(&app, &core);
+    core.do_pool_start_build_snapshots(input)
+        .map_err(ApiError::from)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn core_do_pool_up(
+    app: AppHandle,
+    state: State<'_, Arc<CoreState>>,
+    input: DoPoolUpInput,
+) -> Result<OperationDto, ApiError> {
+    let core = state.require_core()?;
+    state.ensure_event_forwarder(&app, &core);
+    core.do_pool_start_up(input).map_err(ApiError::from)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn core_do_pool_down(
+    app: AppHandle,
+    state: State<'_, Arc<CoreState>>,
+    input: DoPoolDownInput,
+) -> Result<OperationDto, ApiError> {
+    let core = state.require_core()?;
+    state.ensure_event_forwarder(&app, &core);
+    core.do_pool_start_down(input).map_err(ApiError::from)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn core_do_pool_recreate_droplet(
+    app: AppHandle,
+    state: State<'_, Arc<CoreState>>,
+    input: DoPoolRecreateDropletInput,
+) -> Result<OperationDto, ApiError> {
+    let core = state.require_core()?;
+    state.ensure_event_forwarder(&app, &core);
+    core.do_pool_start_recreate_droplet(input)
+        .map_err(ApiError::from)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn core_do_pool_import_proxies(
+    app: AppHandle,
+    state: State<'_, Arc<CoreState>>,
+    input: DoPoolImportProxiesInput,
+) -> Result<OperationDto, ApiError> {
+    let core = state.require_core()?;
+    state.ensure_event_forwarder(&app, &core);
+    core.do_pool_start_import_proxies(input)
+        .map_err(ApiError::from)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn core_do_pool_cancel_run(
+    state: State<'_, Arc<CoreState>>,
+    id: String,
+) -> Result<(), ApiError> {
+    let core = state.require_core()?;
+    core.do_pool_cancel_run(id);
+    Ok(())
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn core_do_pool_render_artifacts(
+    state: State<'_, Arc<CoreState>>,
+    input: DoPoolRenderInput,
+) -> Result<DoPoolArtifacts, ApiError> {
+    let core = state.require_core()?;
+    core.do_pool_render_artifacts(input).map_err(ApiError::from)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn core_do_pool_export_json(
+    state: State<'_, Arc<CoreState>>,
+    input: DoPoolJsonExportInput,
+) -> Result<String, ApiError> {
+    let core = state.require_core()?;
+    core.do_pool_export_json(input).map_err(ApiError::from)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn core_do_pool_export_bundle(
+    state: State<'_, Arc<CoreState>>,
+    input: DoPoolExportBundleInput,
+) -> Result<String, ApiError> {
+    let core = state.require_core()?;
+    core.do_pool_export_bundle(input).map_err(ApiError::from)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn core_do_pool_clash_sync_preview(
+    state: State<'_, Arc<CoreState>>,
+    input: DoPoolClashSyncInput,
+) -> Result<DoPoolClashSyncPreview, ApiError> {
+    let core = state.require_core()?;
+    core.do_pool_clash_sync(input, None).map_err(ApiError::from)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn core_do_pool_clash_sync_apply(
+    state: State<'_, Arc<CoreState>>,
+    input: DoPoolClashSyncInput,
+    preview: DoPoolClashSyncPreview,
+) -> Result<DoPoolClashSyncPreview, ApiError> {
+    let core = state.require_core()?;
+    core.do_pool_clash_sync(input, Some(preview))
+        .map_err(ApiError::from)
 }
 
 #[tauri::command]
@@ -2793,12 +3117,10 @@ pub async fn core_icloud_remove_account(
     let core_bg = Arc::clone(&core);
     let account_id = input.account_id;
     let purge_profile = input.purge_profile == Some(true);
-    tokio::task::spawn_blocking(move || {
-        core_bg.icloud().remove_account(&account_id, purge_profile)
-    })
-    .await
-    .map_err(|e| ApiError::internal(format!("移除 iCloud 账号任务异常：{e}")))?
-    .map_err(ApiError::from)
+    tokio::task::spawn_blocking(move || core_bg.icloud().remove_account(&account_id, purge_profile))
+        .await
+        .map_err(|e| ApiError::internal(format!("移除 iCloud 账号任务异常：{e}")))?
+        .map_err(ApiError::from)
 }
 
 #[tauri::command]
@@ -2928,7 +3250,9 @@ pub async fn core_icloud_create(
         "icloud-create",
         Some(account_id),
         true,
-        Some(format!("正在申请 1 个 iCloud 隐藏邮件地址（{display_name}）")),
+        Some(format!(
+            "正在申请 1 个 iCloud 隐藏邮件地址（{display_name}）"
+        )),
         move |op_id| async move { core_bg.icloud().create(&aid_bg, Some(op_id)).await },
     )
 }
@@ -2957,7 +3281,9 @@ pub async fn core_icloud_run_now(
         "icloud-runNow",
         Some(account_id),
         true,
-        Some(format!("正在立即执行一轮 iCloud 自动申请（{display_name}）")),
+        Some(format!(
+            "正在立即执行一轮 iCloud 自动申请（{display_name}）"
+        )),
         move |op_id| async move { core_bg.icloud().run_now(&aid_bg, Some(op_id)).await },
     )
 }
@@ -3074,7 +3400,9 @@ pub fn core_icloud_stop(
 ) -> Result<IcloudOverviewDto, ApiError> {
     let core = state.require_core()?;
     state.ensure_event_forwarder(&app, &core);
-    core.icloud().stop(&input.account_id).map_err(ApiError::from)
+    core.icloud()
+        .stop(&input.account_id)
+        .map_err(ApiError::from)
 }
 
 #[tauri::command]
@@ -3855,6 +4183,32 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
             core_vps_clash_pool_preview,
             core_vps_clash_pool_apply,
             core_vps_manual,
+            core_do_pool_state,
+            core_do_pool_save_settings,
+            core_do_pool_create_preset_local,
+            core_do_pool_clone_preset_from_vps,
+            core_do_pool_import_preset_manual,
+            core_do_pool_activate_preset,
+            core_do_pool_remove_preset,
+            core_do_account_save,
+            core_do_account_remove,
+            core_do_account_purge_profile,
+            core_do_account_open_browser,
+            core_do_account_close_browser,
+            core_do_snapshot_delete,
+            core_do_pool_import_json,
+            core_do_pool_sync,
+            core_do_pool_build_snapshots,
+            core_do_pool_up,
+            core_do_pool_down,
+            core_do_pool_recreate_droplet,
+            core_do_pool_import_proxies,
+            core_do_pool_cancel_run,
+            core_do_pool_render_artifacts,
+            core_do_pool_export_json,
+            core_do_pool_export_bundle,
+            core_do_pool_clash_sync_preview,
+            core_do_pool_clash_sync_apply,
             core_network_get_config,
             core_network_update_config,
             core_proxies_get_state,

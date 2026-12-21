@@ -134,7 +134,7 @@ impl ProxyManager {
 
     // Preserve the listeners used by running browsers. Restarting immediately after
     // shutdown can make the OS report the previous port range as still occupied.
-    async fn apply_vps_routes(
+    pub(super) async fn apply_vps_routes(
         &self,
         store: &ProxyStoreSnapshot,
         refs: &HashSet<String>,

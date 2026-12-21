@@ -1275,7 +1275,8 @@ impl KeeperRepository {
             }
             let ref_count: i64 = tx.query_row(
                 "SELECT (SELECT COUNT(*) FROM groups WHERE proxy_id = ?1)
-                      + (SELECT COUNT(*) FROM temporary_windows WHERE proxy_id = ?1)",
+                      + (SELECT COUNT(*) FROM temporary_windows WHERE proxy_id = ?1)
+                      + (SELECT COUNT(*) FROM do_accounts WHERE proxy_id = ?1 AND lifecycle_status <> 'closed')",
                 [&id],
                 |row| row.get(0),
             )?;
@@ -1314,6 +1315,17 @@ impl KeeperRepository {
             let mut stmt = self
                 .conn
                 .prepare("SELECT proxy_id FROM temporary_windows WHERE proxy_id IS NOT NULL")?;
+            for row in stmt.query_map([], |r| r.get::<_, String>(0))? {
+                let id = row?;
+                if !id.is_empty() {
+                    ids.insert(id);
+                }
+            }
+        }
+        {
+            let mut stmt = self.conn.prepare(
+                "SELECT proxy_id FROM do_accounts WHERE proxy_id IS NOT NULL AND lifecycle_status <> 'closed'",
+            )?;
             for row in stmt.query_map([], |r| r.get::<_, String>(0))? {
                 let id = row?;
                 if !id.is_empty() {
@@ -1362,6 +1374,14 @@ impl KeeperRepository {
                     })
                     .unwrap_or(id);
                 labels.push(format!("临时窗口「{name}」"));
+            }
+        }
+        {
+            let mut stmt = self.conn.prepare(
+                "SELECT name FROM do_accounts WHERE proxy_id = ?1 AND lifecycle_status <> 'closed' ORDER BY sort_order, id",
+            )?;
+            for row in stmt.query_map([proxy_id], |r| r.get::<_, String>(0))? {
+                labels.push(format!("DO 账号「{}」", row?));
             }
         }
         if network.mode == NetworkMode::Relay && network.relay_proxy_id.as_deref() == Some(proxy_id)
@@ -2333,7 +2353,8 @@ impl KeeperRepository {
         let tx = self.conn.transaction()?;
         let mut updated = 0usize;
         {
-            let mut stmt = tx.prepare("UPDATE temporary_windows SET group_id = ?1 WHERE id = ?2")?;
+            let mut stmt =
+                tx.prepare("UPDATE temporary_windows SET group_id = ?1 WHERE id = ?2")?;
             for id in ids {
                 updated += stmt.execute(params![group_id, id])?;
             }
@@ -3164,8 +3185,7 @@ impl KeeperRepository {
     /// - 若 `icloud_accounts` 已有记录，则仅清理旧表残留记录以防止后续删除全部账号时旧数据“复活”，返回 `false`。
     pub fn migrate_legacy_icloud_state_if_needed(&self, now_ms: i64) -> Result<bool, CoreError> {
         let tx = self.conn.unchecked_transaction()?;
-        let count: i64 =
-            tx.query_row("SELECT COUNT(*) FROM icloud_accounts", [], |r| r.get(0))?;
+        let count: i64 = tx.query_row("SELECT COUNT(*) FROM icloud_accounts", [], |r| r.get(0))?;
         let legacy_json: Option<String> = tx
             .query_row("SELECT data_json FROM icloud_state WHERE id = 1", [], |r| {
                 r.get(0)
@@ -4126,9 +4146,13 @@ mod tests {
         // 模拟旧表残留写入后调用显式迁移辅助
         repo.save_icloud_state_json(r#"{"status":"idle","emails":[{"email":"a@icloud.com"}]}"#)
             .unwrap();
-        assert!(repo.migrate_legacy_icloud_state_if_needed(1_700_000_000_000).unwrap());
+        assert!(repo
+            .migrate_legacy_icloud_state_if_needed(1_700_000_000_000)
+            .unwrap());
         // 幂等二次调用返回 false
-        assert!(!repo.migrate_legacy_icloud_state_if_needed(1_700_000_000_100).unwrap());
+        assert!(!repo
+            .migrate_legacy_icloud_state_if_needed(1_700_000_000_100)
+            .unwrap());
 
         let primary = repo.get_icloud_account("icloud_primary").unwrap().unwrap();
         assert_eq!(primary.display_name, "默认 iCloud");
@@ -4169,7 +4193,9 @@ mod tests {
         // 删除全部账号后再调迁移，不会因为旧表残留而“复活”已删主账号
         assert!(repo.delete_icloud_account("icloud_primary").unwrap());
         assert!(repo.list_icloud_accounts().unwrap().is_empty());
-        assert!(!repo.migrate_legacy_icloud_state_if_needed(1_700_000_004_000).unwrap());
+        assert!(!repo
+            .migrate_legacy_icloud_state_if_needed(1_700_000_004_000)
+            .unwrap());
         assert!(repo.list_icloud_accounts().unwrap().is_empty());
 
         // 模拟 v20.sql 已复制但旧表仍有残留的场景：消费残留后删除全部账号同样不复活
@@ -4185,10 +4211,14 @@ mod tests {
             updated_at: 1,
         };
         repo.upsert_icloud_account(&base_row).unwrap();
-        assert!(!repo.migrate_legacy_icloud_state_if_needed(1_700_000_005_000).unwrap());
+        assert!(!repo
+            .migrate_legacy_icloud_state_if_needed(1_700_000_005_000)
+            .unwrap());
         assert!(repo.load_icloud_state_json().unwrap().is_none());
         assert!(repo.delete_icloud_account("icloud_one").unwrap());
-        assert!(!repo.migrate_legacy_icloud_state_if_needed(1_700_000_006_000).unwrap());
+        assert!(!repo
+            .migrate_legacy_icloud_state_if_needed(1_700_000_006_000)
+            .unwrap());
         assert!(repo.list_icloud_accounts().unwrap().is_empty());
 
         // 重新插入以校验非法参数与 profile_rel 冲突均返回 VALIDATION_FAILED

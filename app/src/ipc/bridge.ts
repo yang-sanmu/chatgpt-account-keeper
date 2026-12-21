@@ -234,6 +234,109 @@ export async function agentCall<M extends IpcMethod>(
         const input = params as IpcParams<"vps.manual">;
         return (await coreCommands.coreVpsManual(input.config)) as IpcResult<M>;
       }
+      case "doPool.state": {
+        return (await coreCommands.coreDoPoolState()) as IpcResult<M>;
+      }
+      case "doPool.saveSettings": {
+        const input = params as IpcParams<"doPool.saveSettings">;
+        return (await coreCommands.coreDoPoolSaveSettings(input.settings)) as IpcResult<M>;
+      }
+      case "doPool.createPresetLocal": {
+        const input = params as IpcParams<"doPool.createPresetLocal">;
+        return (await coreCommands.coreDoPoolCreatePresetLocal(input.input)) as IpcResult<M>;
+      }
+      case "doPool.clonePresetFromVps": {
+        const input = params as IpcParams<"doPool.clonePresetFromVps">;
+        return (await coreCommands.coreDoPoolClonePresetFromVps(input.input)) as IpcResult<M>;
+      }
+      case "doPool.importPresetManual": {
+        const input = params as IpcParams<"doPool.importPresetManual">;
+        return (await coreCommands.coreDoPoolImportPresetManual(input.input)) as IpcResult<M>;
+      }
+      case "doPool.activatePreset": {
+        const input = params as IpcParams<"doPool.activatePreset">;
+        return (await coreCommands.coreDoPoolActivatePreset(input.id)) as IpcResult<M>;
+      }
+      case "doPool.removePreset": {
+        const input = params as IpcParams<"doPool.removePreset">;
+        return (await coreCommands.coreDoPoolRemovePreset(input.id)) as IpcResult<M>;
+      }
+      case "doPool.saveAccount": {
+        const input = params as IpcParams<"doPool.saveAccount">;
+        return (await coreCommands.coreDoAccountSave(input.input)) as IpcResult<M>;
+      }
+      case "doPool.removeAccount": {
+        const input = params as IpcParams<"doPool.removeAccount">;
+        return (await coreCommands.coreDoAccountRemove(input.input)) as IpcResult<M>;
+      }
+      case "doPool.purgeAccountProfile": {
+        const input = params as IpcParams<"doPool.purgeAccountProfile">;
+        return (await coreCommands.coreDoAccountPurgeProfile(input.id)) as IpcResult<M>;
+      }
+      case "doPool.openAccountBrowser": {
+        const input = params as IpcParams<"doPool.openAccountBrowser">;
+        return (await coreCommands.coreDoAccountOpenBrowser(input.input)) as IpcResult<M>;
+      }
+      case "doPool.closeAccountBrowser": {
+        const input = params as IpcParams<"doPool.closeAccountBrowser">;
+        return (await coreCommands.coreDoAccountCloseBrowser(input.accountId)) as IpcResult<M>;
+      }
+      case "doPool.deleteSnapshot": {
+        const input = params as IpcParams<"doPool.deleteSnapshot">;
+        return (await coreCommands.coreDoSnapshotDelete(input.input)) as IpcResult<M>;
+      }
+      case "doPool.importJson": {
+        const input = params as IpcParams<"doPool.importJson">;
+        return (await coreCommands.coreDoPoolImportJson(input.input)) as IpcResult<M>;
+      }
+      case "doPool.sync": {
+        const input = params as IpcParams<"doPool.sync">;
+        return (await coreCommands.coreDoPoolSync(input.input)) as IpcResult<M>;
+      }
+      case "doPool.buildSnapshots": {
+        const input = params as IpcParams<"doPool.buildSnapshots">;
+        return (await coreCommands.coreDoPoolBuildSnapshots(input.input)) as IpcResult<M>;
+      }
+      case "doPool.up": {
+        const input = params as IpcParams<"doPool.up">;
+        return (await coreCommands.coreDoPoolUp(input.input)) as IpcResult<M>;
+      }
+      case "doPool.down": {
+        const input = params as IpcParams<"doPool.down">;
+        return (await coreCommands.coreDoPoolDown(input.input)) as IpcResult<M>;
+      }
+      case "doPool.recreateDroplet": {
+        const input = params as IpcParams<"doPool.recreateDroplet">;
+        return (await coreCommands.coreDoPoolRecreateDroplet(input.input)) as IpcResult<M>;
+      }
+      case "doPool.importProxies": {
+        const input = params as IpcParams<"doPool.importProxies">;
+        return (await coreCommands.coreDoPoolImportProxies(input.input)) as IpcResult<M>;
+      }
+      case "doPool.cancelRun": {
+        const input = params as IpcParams<"doPool.cancelRun">;
+        return (await coreCommands.coreDoPoolCancelRun(input.id)) as IpcResult<M>;
+      }
+      case "doPool.renderArtifacts": {
+        const input = params as IpcParams<"doPool.renderArtifacts">;
+        return (await coreCommands.coreDoPoolRenderArtifacts(input.input)) as IpcResult<M>;
+      }
+      case "doPool.exportJson": {
+        const input = params as IpcParams<"doPool.exportJson">;
+        return (await coreCommands.coreDoPoolExportJson(input.input)) as IpcResult<M>;
+      }
+      case "doPool.exportBundle": {
+        const input = params as IpcParams<"doPool.exportBundle">;
+        return (await coreCommands.coreDoPoolExportBundle(input.input)) as IpcResult<M>;
+      }
+      case "doPool.clashSyncPreview": {
+        const input = params as IpcParams<"doPool.clashSyncPreview">;
+        return (await coreCommands.coreDoPoolClashSyncPreview(input.input)) as IpcResult<M>;
+      }
+      case "doPool.clashSyncApply": {
+        const input = params as IpcParams<"doPool.clashSyncApply">;
+        return (await coreCommands.coreDoPoolClashSyncApply(input.input, input.preview)) as IpcResult<M>;
+      }
       case "network.getConfig":
         return (await coreCommands.coreNetworkGetConfig()) as unknown as IpcResult<M>;
       case "network.updateConfig":

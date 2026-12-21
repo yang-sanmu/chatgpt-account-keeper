@@ -43,6 +43,10 @@ export function resolveOperationSubject(
     return { title: resourceId ? "VPS " + shortId(resourceId) : "VPS", action, deletedAccount: false };
   }
 
+  if (resource === "do-pool") {
+    return { title: resourceId ? "DO " + shortId(resourceId) : "DO 节点池", action, deletedAccount: false };
+  }
+
   if (resource === "global") {
     return { title: "全局", action, deletedAccount: false };
   }

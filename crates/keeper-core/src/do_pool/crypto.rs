@@ -46,6 +46,10 @@ pub(crate) fn validate_base_image(image: &str) -> Result<String, CoreError> {
     Ok(trimmed.to_string())
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Keep fingerprint fields in their serialized order"
+)]
 pub(crate) fn compute_preset_key_fingerprint(
     vless_port: u16,
     hy2_port: u16,
@@ -209,6 +213,10 @@ pub(crate) fn generate_local_preset_material(
     })
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Validate individual borrowed fields before constructing the preset"
+)]
 pub(crate) fn validate_and_normalize_manual_material(
     vless_port: u16,
     hy2_port: u16,

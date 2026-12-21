@@ -217,7 +217,7 @@ impl DoAccountBrowserManager {
 
             let mut timezone = acc.timezone.clone();
             let mut locale = acc.locale.clone();
-            let proxy = if let Some(ref pid) = acc.proxy_id.as_deref().filter(|s| !s.is_empty()) {
+            let proxy = if let Some(pid) = acc.proxy_id.as_deref().filter(|s| !s.is_empty()) {
                 let resolved = self
                     .launcher
                     .resolve_proxy_for_node(

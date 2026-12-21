@@ -349,6 +349,10 @@ impl KeeperRepository {
         Ok(DoPresetResolved { preset, secrets })
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Parameters map to individual preset columns"
+    )]
     fn insert_preset_inner(
         &self,
         seal: &SealingBox,
@@ -1015,10 +1019,8 @@ impl KeeperRepository {
         }
 
         // 保留既有实例上的 preset / cloud_init / 关联代理节点 ID
-        let mut prev_droplet_meta: HashMap<
-            i64,
-            (Option<String>, bool, Option<String>, Option<String>),
-        > = HashMap::new();
+        type DropletMetadata = (Option<String>, bool, Option<String>, Option<String>);
+        let mut prev_droplet_meta: HashMap<i64, DropletMetadata> = HashMap::new();
         {
             let mut stmt = tx.prepare(
                 "SELECT droplet_id, preset_id, use_cloud_init, imported_vless_node_id, imported_hy2_node_id

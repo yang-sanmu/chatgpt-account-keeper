@@ -23,6 +23,9 @@ use crate::KeeperCore;
 const TEMP_MOTHER_TAG: &str = "vpn-mother-tmp";
 const DO_API_CONCURRENCY: usize = 6;
 
+type DropletDeletionResult = (Vec<DoApiDroplet>, Vec<DoApiDroplet>, bool, Option<String>);
+type DropletProxyOverrides = HashMap<(String, i64), (Option<String>, Option<String>)>;
+
 #[derive(Clone)]
 struct ActiveDoTask {
     action: String,
@@ -555,7 +558,7 @@ impl KeeperCore {
 
     pub fn do_account_save(&self, input: DoAccountSave) -> Result<DoPoolState, CoreError> {
         self.ensure_not_draining()?;
-        if let Some(ref id) = input.id.as_deref().filter(|s| !s.is_empty()) {
+        if let Some(id) = input.id.as_deref().filter(|s| !s.is_empty()) {
             let prev = self.lock_repo()?.do_account_raw(id)?;
             if self.do_browsers.is_active(id)
                 && (prev.browser_engine != input.browser_engine || prev.proxy_id != input.proxy_id)
@@ -2382,10 +2385,7 @@ impl KeeperCore {
                             Err(CoreError::new(codes::CANCELLED, "任务已取消", false)),
                         );
                     }
-                    let res: Result<
-                        (Vec<DoApiDroplet>, Vec<DoApiDroplet>, bool, Option<String>),
-                        CoreError,
-                    > = self
+                    let res: Result<DropletDeletionResult, CoreError> = self
                         .with_do_client_for_account(
                             &settings,
                             &acc,
@@ -2479,11 +2479,8 @@ impl KeeperCore {
                             );
                         } else {
                             total_delete_sent += cnt;
-                            let sent_ids: Vec<i64> = ds
-                                .into_iter()
-                                .chain(tmps.into_iter())
-                                .map(|d| d.id)
-                                .collect();
+                            let sent_ids: Vec<i64> =
+                                ds.into_iter().chain(tmps).map(|d| d.id).collect();
                             need_verify_accounts.push((acc.clone(), sent_ids));
                             logger.log(
                                 &format!("✓ [{}] 已一键下发销毁 {cnt} 台实例", acc.name),
@@ -2944,7 +2941,7 @@ impl KeeperCore {
     pub(crate) async fn execute_do_import_proxies(
         &self,
         input: DoPoolImportProxiesInput,
-        existing_id_overrides: Option<HashMap<(String, i64), (Option<String>, Option<String>)>>,
+        existing_id_overrides: Option<DropletProxyOverrides>,
         cancel: &CancellationToken,
     ) -> Result<DoPoolImportProxiesResult, CoreError> {
         if !input.vless && !input.hy2 {

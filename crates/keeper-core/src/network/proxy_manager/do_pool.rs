@@ -1,6 +1,15 @@
 use super::*;
 use crate::do_pool::{DoDropletView, DoPoolImportProxiesResult};
 
+type DropletProxyImport = (
+    String,
+    i64,
+    Option<Value>,
+    Option<Value>,
+    Option<String>,
+    Option<String>,
+);
+
 impl ProxyManager {
     /// 批量将 DO 节点池实例原子导入到本程序「分组与代理」（自定义节点，direct_outbound = true）。
     ///
@@ -9,14 +18,7 @@ impl ProxyManager {
     /// - `apply_vps_routes` 后的任意失败（含取消、状态变化或目标实例消失）统一回滚运行态配置。
     pub(crate) async fn import_do_droplets(
         &self,
-        items: Vec<(
-            String,
-            i64,
-            Option<Value>,
-            Option<Value>,
-            Option<String>,
-            Option<String>,
-        )>,
+        items: Vec<DropletProxyImport>,
         cancel: &CancellationToken,
     ) -> Result<DoPoolImportProxiesResult, CoreError> {
         if items.is_empty() {

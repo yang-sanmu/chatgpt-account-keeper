@@ -24,6 +24,7 @@
 //    conversations  conversation.changed
 //    scheduler      scheduler.changed
 //    agentSettings  settings.changed
+//    icloud         icloud.changed 全量替换，icloud.accountChanged 合并后按账号读取
 //
 // B. 事件有缺口，需要进页面时拉一次。缺口各不相同，不能互相照抄：
 //    queue          queue.changed 只在**变化时**推，前端刚连上时没有初值
@@ -402,6 +403,19 @@ const trackedBackgroundDeletes = new Set<string>();
 let awaitingDeleteSubmit = 0;
 let eventUnsubscribers: (() => void)[] = [];
 let bootstrapStarted = false;
+
+// 同一账号的连续变更只留一个待刷新标记，读取期间的新通知留到下一轮。
+// 页面在托盘中被限速时，队列大小仍只与账号数有关。
+const pendingIcloudAccounts = new Set<string>();
+let icloudRefreshTimer: ReturnType<typeof setTimeout> | undefined;
+let icloudRefreshGeneration = 0;
+
+function clearIcloudRefreshes(): void {
+  clearTimeout(icloudRefreshTimer);
+  icloudRefreshTimer = undefined;
+  pendingIcloudAccounts.clear();
+  icloudRefreshGeneration++;
+}
 
 function rememberEarlyTerminal(operation: Operation): void {
   if (earlyTerminalOperations.size >= MAX_EARLY_TERMINAL) {
@@ -833,6 +847,34 @@ export const useKeeperStore = create<KeeperStore>()((set, get) => {
     }
   }
 
+  function scheduleIcloudRefresh(): void {
+    if (icloudRefreshTimer !== undefined || pendingIcloudAccounts.size === 0) return;
+    const generation = icloudRefreshGeneration;
+    icloudRefreshTimer = setTimeout(async () => {
+      for (const accountId of [...pendingIcloudAccounts]) {
+        pendingIcloudAccounts.delete(accountId);
+        const previous = get().icloud?.accounts.find((a) => a.accountId === accountId);
+        if (!previous) continue;
+        try {
+          const updated = await agentCall("icloud.getAccountState", { accountId });
+          if (generation !== icloudRefreshGeneration) return;
+          if (updated?.accountId !== accountId) continue;
+          set((state) => {
+            // 等待期间账号可能已删除或被更新的全量快照替换。
+            const accounts = state.icloud?.accounts;
+            if (!accounts?.includes(previous)) return state;
+            return { icloud: { accounts: accounts.map((a) => a === previous ? updated : a) } };
+          });
+        } catch {
+          if (generation !== icloudRefreshGeneration) return;
+          // 账号在请求途中被移除时，继续处理其他账号。
+        }
+      }
+      icloudRefreshTimer = undefined;
+      scheduleIcloudRefresh();
+    }, 100);
+  }
+
   function handleAgentEvent(envelope: AgentEventEnvelope): void {
     switch (envelope.name) {
       case "account.changed": {
@@ -886,6 +928,14 @@ export const useKeeperStore = create<KeeperStore>()((set, get) => {
       case "icloud.changed": {
         if (isIcloudOverview(envelope.payload)) {
           set({ icloud: envelope.payload });
+        }
+        break;
+      }
+      case "icloud.accountChanged": {
+        const id = accountIdOf(envelope.payload);
+        if (id && get().icloud?.accounts.some((account) => account.accountId === id)) {
+          pendingIcloudAccounts.add(id);
+          scheduleIcloudRefresh();
         }
         break;
       }
@@ -1210,6 +1260,7 @@ export const useKeeperStore = create<KeeperStore>()((set, get) => {
     },
 
     teardown: () => {
+      clearIcloudRefreshes();
       for (const unsubscribe of eventUnsubscribers) unsubscribe();
       eventUnsubscribers = [];
     },
@@ -1855,6 +1906,7 @@ export const useKeeperStore = create<KeeperStore>()((set, get) => {
 ///
 /// 存在的原因是 zustand 的 store 是模块单例，跨测试会残留上一条用例的账号与在途 promise。
 export function __resetKeeperStoreForTests(): void {
+  clearIcloudRefreshes();
   profileRescanRequested = false;
   profileMutationsDuringScan = [];
   operationWaiters.clear();

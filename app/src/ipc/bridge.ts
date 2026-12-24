@@ -592,6 +592,10 @@ export async function agentCall<M extends IpcMethod>(
         return (await coreCommands.coreHistoryListAccounts()) as unknown as IpcResult<M>;
       case "icloud.getState":
         return (await coreCommands.coreIcloudGetState()) as unknown as IpcResult<M>;
+      case "icloud.getAccountState":
+        return (await coreCommands.coreIcloudGetAccountState(
+          raw as unknown as CoreIcloudAccountTargetInput
+        )) as unknown as IpcResult<M>;
       case "icloud.addAccount":
         return (await coreCommands.coreIcloudAddAccount(
           raw as unknown as CoreIcloudAccountCreateInput

@@ -4314,7 +4314,6 @@ pub struct IcloudMultiManager {
     background_semaphore: Arc<Semaphore>,
     delete_concurrency: usize,
     workers: Arc<Mutex<BTreeMap<String, Arc<IcloudAccountWorker>>>>,
-    on_changed: ChangedCallbackFn,
     scheduler_started: Arc<AtomicBool>,
     draining: Arc<AtomicBool>,
     delete_gate: Arc<Mutex<DeleteGate>>,
@@ -4361,17 +4360,6 @@ impl IcloudMultiManager {
 
         let workers: Arc<Mutex<BTreeMap<String, Arc<IcloudAccountWorker>>>> =
             Arc::new(Mutex::new(BTreeMap::new()));
-        let workers_weak = Arc::downgrade(&workers);
-        let events_tx_cb = options.events_tx.clone();
-        let on_changed: ChangedCallbackFn = Arc::new(move || {
-            if let Some(workers_arc) = workers_weak.upgrade() {
-                let overview = build_overview(&workers_arc);
-                if let Ok(payload) = serde_json::to_value(&overview) {
-                    let _ = events_tx_cb.send(CoreEvent::new("icloud.changed", payload));
-                }
-            }
-        });
-
         let mgr = Arc::new(Self {
             repo: options.repo,
             browser_runs: options.browser_runs,
@@ -4384,7 +4372,6 @@ impl IcloudMultiManager {
             background_semaphore,
             delete_concurrency,
             workers,
-            on_changed,
             scheduler_started: Arc::new(AtomicBool::new(false)),
             draining: Arc::new(AtomicBool::new(false)),
             delete_gate: Arc::new(Mutex::new(DeleteGate::Idle)),
@@ -4410,6 +4397,16 @@ impl IcloudMultiManager {
         let worker_factory: BrowserFactoryFn =
             Arc::new(move |hooks| (factory_outer)(&account_id, &profile_rel, hooks));
 
+        // 后台轮次会连续更新同一账号。广播只携带 ID，避免在队列中积压所有账号的邮箱和历史。
+        let events = self.events_tx.clone();
+        let changed_id = row.id.clone();
+        let on_changed = Arc::new(move || {
+            let _ = events.send(CoreEvent::new(
+                "icloud.accountChanged",
+                json!({ "accountId": changed_id }),
+            ));
+        });
+
         IcloudAccountWorker::new(IcloudAccountWorkerOptions {
             account_id: row.id,
             display_name: row.display_name,
@@ -4424,7 +4421,7 @@ impl IcloudMultiManager {
             data_dir: self.data_dir.clone(),
             endpoints: self.endpoints.clone(),
             background_semaphore: Some(Arc::clone(&self.background_semaphore)),
-            on_changed: Some(Arc::clone(&self.on_changed)),
+            on_changed: Some(on_changed),
             clock: Some(Arc::clone(&self.clock)),
             browser_factory: Some(worker_factory),
         })
@@ -4442,7 +4439,12 @@ impl IcloudMultiManager {
     }
 
     fn emit_changed(&self) {
-        (self.on_changed)();
+        // 账号增删、重命名和跨账号操作仍原子发布完整列表。
+        if let Ok(payload) = serde_json::to_value(self.overview()) {
+            let _ = self
+                .events_tx
+                .send(CoreEvent::new("icloud.changed", payload));
+        }
     }
 
     fn sorted_workers(&self) -> Vec<Arc<IcloudAccountWorker>> {
@@ -7758,6 +7760,54 @@ mod tests {
     // -------------------------------------------------------------------------
     // Phase 2 多账号新增核心单测
     // -------------------------------------------------------------------------
+
+    #[test]
+    fn worker_notifications_do_not_queue_mailboxes_or_other_accounts() {
+        let repo = Arc::new(Mutex::new(
+            KeeperRepository::open_in_memory(Some("icloud-events")).unwrap(),
+        ));
+        let h = make_multi_harness(repo, Arc::new(AtomicI64::new(1_798_000_000_000)), None);
+        let first = h.multi.add_account("测试一").unwrap();
+        let second = h.multi.add_account("测试二").unwrap();
+        let worker = h.multi.get_worker(&first.account_id).unwrap();
+        let mut rx = h.events_tx.subscribe();
+        worker.state.lock().unwrap().data.emails = (0..4000)
+            .map(|i| IcloudEmailDto {
+                id: i.to_string(),
+                email: format!("test{i}@example.invalid"),
+                label: "测试".into(),
+                cloud_note: String::new(),
+                local_note: String::new(),
+                usage: "unknown".into(),
+                remote_state: "active".into(),
+                created_at: "2026-08-30T00:00:00Z".into(),
+            })
+            .collect();
+        for _ in 0..100 {
+            worker.emit_changed();
+        }
+        for _ in 0..100 {
+            let event = rx.try_recv().unwrap();
+            assert_eq!(event.name, "icloud.accountChanged");
+            assert_eq!(event.payload, json!({ "accountId": first.account_id }));
+        }
+        assert!(rx.try_recv().is_err());
+        assert_eq!(
+            h.multi
+                .account_state(&first.account_id)
+                .unwrap()
+                .emails
+                .len(),
+            4000
+        );
+        assert!(h
+            .multi
+            .account_state(&second.account_id)
+            .unwrap()
+            .emails
+            .is_empty());
+        let _ = std::fs::remove_dir_all(&h.dir);
+    }
 
     #[tokio::test]
     async fn legacy_migration_coexists_with_new_accounts_and_independent_scheduling_never_blocks() {

@@ -1297,6 +1297,7 @@ export type EventName =
   | "doPool.changed"
   | "doPool.log"
   | "icloud.changed"
+  | "icloud.accountChanged"
   | "temporaryWindows.changed"
   | "temporaryWindowGroups.changed"
   | "temporaryWindowsTrash.changed"
@@ -1332,6 +1333,7 @@ export type AgentEventEnvelope =
   | (EventEnvelopeBase & { name: "doPool.changed"; payload: { accountId?: string } })
   | (EventEnvelopeBase & { name: "doPool.log"; payload: { runId: string; level: string; line: string; ts: string } })
   | (EventEnvelopeBase & { name: "icloud.changed"; payload: IcloudOverviewState })
+  | (EventEnvelopeBase & { name: "icloud.accountChanged"; payload: IcloudAccountTargetParams })
   | (EventEnvelopeBase & { name: "temporaryWindows.changed"; payload: TemporaryWindowArray })
   | (EventEnvelopeBase & { name: "temporaryWindowGroups.changed"; payload: TemporaryWindowGroupArray })
   | (EventEnvelopeBase & { name: "temporaryWindowsTrash.changed"; payload: TemporaryWindowTrashArray })
@@ -1364,6 +1366,7 @@ export type AgentEventEnvelope =
 
 export interface IpcMethodContracts {
   "icloud.getState": { params: Record<string, never>; result: IcloudOverviewState };
+  "icloud.getAccountState": { params: IcloudAccountTargetParams; result: IcloudAccountState };
   "icloud.addAccount": { params: IcloudAccountCreateParams; result: IcloudAccountState };
   "icloud.renameAccount": { params: IcloudAccountRenameParams; result: IcloudOverviewState };
   "icloud.removeAccount": { params: IcloudAccountRemoveParams; result: IcloudOverviewState };

@@ -351,6 +351,10 @@ const CORE_COMMAND_TO_METHOD: Record<
   },
   core_history_list_accounts: { method: "history.listAccounts", toParams: () => ({}) },
   core_icloud_get_state: { method: "icloud.getState", toParams: () => ({}) },
+  core_icloud_get_account_state: {
+    method: "icloud.getAccountState",
+    toParams: (args) => (args?.input ?? {}) as Record<string, unknown>,
+  },
   core_icloud_add_account: {
     method: "icloud.addAccount",
     toParams: (args) => (args?.input ?? {}) as Record<string, unknown>,

@@ -200,14 +200,19 @@ impl CoreState {
                             .then(|| evt.payload.get("accountId").and_then(|v| v.as_str()))
                             .flatten();
                         let is_tmp_run = run_account_id.is_some_and(|id| id.starts_with("tmp_"));
-                        let is_icloud_run = is_icloud_browser_run_id(run_account_id);
                         state.emit_event(&app, &core_ref, evt.name, &evt.payload);
                         if is_tmp_run {
                             core_ref.temporary_windows().emit_changed();
                         }
-                        if is_icloud_run {
-                            let icloud_overview = core_ref.icloud().overview();
-                            state.emit_event(&app, &core_ref, "icloud.changed", &icloud_overview);
+                        if let Some(id) =
+                            run_account_id.filter(|id| is_icloud_browser_run_id(Some(id)))
+                        {
+                            state.emit_event(
+                                &app,
+                                &core_ref,
+                                "icloud.accountChanged",
+                                serde_json::json!({ "accountId": id }),
+                            );
                         }
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
@@ -3074,6 +3079,19 @@ pub fn core_icloud_get_state(
 
 #[tauri::command]
 #[specta::specta]
+pub fn core_icloud_get_account_state(
+    state: State<'_, Arc<CoreState>>,
+    input: IcloudAccountTargetInput,
+) -> Result<IcloudAccountStateDto, ApiError> {
+    state
+        .require_core()?
+        .icloud()
+        .account_state(&input.account_id)
+        .map_err(ApiError::from)
+}
+
+#[tauri::command]
+#[specta::specta]
 pub fn core_icloud_add_account(
     app: AppHandle,
     state: State<'_, Arc<CoreState>>,
@@ -4280,6 +4298,7 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
             core_history_query,
             core_history_list_accounts,
             core_icloud_get_state,
+            core_icloud_get_account_state,
             core_icloud_add_account,
             core_icloud_rename_account,
             core_icloud_remove_account,

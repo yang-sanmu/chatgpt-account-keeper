@@ -134,6 +134,7 @@ export const commands = {
 	coreHistoryQuery: (input: HistoryQueryInput, options?: InvokeOptions) => __TAURI_INVOKE<HistoryEntryDto[]>("core_history_query", { input }, options),
 	coreHistoryListAccounts: (options?: InvokeOptions) => __TAURI_INVOKE<HistoryAccountDto[]>("core_history_list_accounts", undefined, options),
 	coreIcloudGetState: (options?: InvokeOptions) => __TAURI_INVOKE<IcloudOverviewDto>("core_icloud_get_state", undefined, options),
+	coreIcloudGetAccountState: (input: IcloudAccountTargetInput, options?: InvokeOptions) => __TAURI_INVOKE<IcloudAccountStateDto>("core_icloud_get_account_state", { input }, options),
 	coreIcloudAddAccount: (input: IcloudAccountCreateInput, options?: InvokeOptions) => __TAURI_INVOKE<IcloudAccountStateDto>("core_icloud_add_account", { input }, options),
 	coreIcloudRenameAccount: (input: IcloudAccountRenameInput, options?: InvokeOptions) => __TAURI_INVOKE<IcloudOverviewDto>("core_icloud_rename_account", { input }, options),
 	coreIcloudRemoveAccount: (input: IcloudAccountRemoveInput, options?: InvokeOptions) => __TAURI_INVOKE<IcloudOverviewDto>("core_icloud_remove_account", { input }, options),

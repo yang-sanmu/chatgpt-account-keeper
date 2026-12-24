@@ -988,6 +988,85 @@ describe("iCloud 多账号 IPC 与状态管理", () => {
     ...overrides,
   });
 
+  it("合并连续通知，同一时间只读一个账号，读取中到达的终态仍会补取", async () => {
+    vi.useFakeTimers();
+    try {
+      const primary = makeIcloudAccount();
+      const other = makeIcloudAccount({ accountId: "icloud_other", sortOrder: 1 });
+      tauri.emitBootstrap(makeBootstrap({ icloud: { accounts: [primary, other] } }));
+      const calls: unknown[] = [];
+      let finish!: (value: IcloudAccountState) => void;
+      tauri.onMethod("icloud.getAccountState", ({ accountId }) => {
+        calls.push(accountId);
+        if (calls.length === 1) return new Promise<IcloudAccountState>((resolve) => { finish = resolve; });
+        return { ...primary, busy: false, lastMessage: "完成" };
+      });
+      const signal = () => tauri.emitAgentEvent("icloud.accountChanged", { accountId: primary.accountId });
+      for (let i = 0; i < 100; i++) signal();
+      await vi.advanceTimersByTimeAsync(100);
+      expect(calls).toEqual([primary.accountId]);
+      for (let i = 0; i < 100; i++) signal();
+      await vi.advanceTimersByTimeAsync(500);
+      expect(calls).toHaveLength(1);
+      finish({ ...primary, busy: true });
+      await vi.advanceTimersByTimeAsync(101);
+      expect(calls).toEqual([primary.accountId, primary.accountId]);
+      expect(store().icloud?.accounts[0]).toMatchObject({ busy: false, lastMessage: "完成" });
+      expect(store().icloud?.accounts[1]).toBe(other);
+      expect(tauri.calls.some((call) => call.command === "core_icloud_get_state")).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("全量事件删除账号后，迟到的单账号结果不会复活它或覆盖其他账号", async () => {
+    vi.useFakeTimers();
+    try {
+      const primary = makeIcloudAccount();
+      const other = makeIcloudAccount({ accountId: "icloud_other", sortOrder: 1 });
+      tauri.emitBootstrap(makeBootstrap({ icloud: { accounts: [primary, other] } }));
+      let finish!: (value: IcloudAccountState) => void;
+      tauri.onMethod("icloud.getAccountState", () => new Promise<IcloudAccountState>((resolve) => { finish = resolve; }));
+      tauri.emitAgentEvent("icloud.accountChanged", { accountId: primary.accountId });
+      await vi.advanceTimersByTimeAsync(100);
+      tauri.emitAgentEvent("icloud.changed", { accounts: [other] });
+      finish({ ...primary, busy: true });
+      await vi.advanceTimersByTimeAsync(200);
+      expect(store().icloud?.accounts).toEqual([other]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("一个账号读取失败不阻塞另一个，销毁后不再接收迟到结果", async () => {
+    vi.useFakeTimers();
+    try {
+      const first = makeIcloudAccount();
+      const second = makeIcloudAccount({ accountId: "icloud_second", sortOrder: 1 });
+      tauri.emitBootstrap(makeBootstrap({ icloud: { accounts: [first, second] } }));
+      const calls: unknown[] = [];
+      let finish!: (value: IcloudAccountState) => void;
+      tauri.onMethod("icloud.getAccountState", ({ accountId }) => {
+        calls.push(accountId);
+        if (accountId === first.accountId) throw new Error("账号已移除");
+        return new Promise<IcloudAccountState>((resolve) => { finish = resolve; });
+      });
+      for (const accountId of [first.accountId, second.accountId, "unknown"]) {
+        tauri.emitAgentEvent("icloud.accountChanged", { accountId });
+      }
+      await vi.advanceTimersByTimeAsync(100);
+      expect(calls).toEqual([first.accountId, second.accountId]);
+      tauri.emitAgentEvent("icloud.accountChanged", { accountId: second.accountId });
+      store().teardown();
+      finish({ ...second, busy: true });
+      await vi.advanceTimersByTimeAsync(200);
+      expect(store().icloud?.accounts[1]).toBe(second);
+      expect(calls).toHaveLength(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("支持增删改账号、单账号配置/停止/核对与跨账号更新本地属性", async () => {
     const primary = makeIcloudAccount();
     const secondary = makeIcloudAccount({

@@ -260,7 +260,7 @@ for (const status of ["not_logged_in", "needs_login"] as const) {
     await user.click(screen.getByRole("button", { name: "申请设置" }));
     expect(screen.getByLabelText("申请模式")).toHaveValue("until_limit");
     expect(screen.getByLabelText("限额后等待（分钟）")).toHaveValue(61);
-    expect(screen.getByLabelText("网络模式")).toHaveValue("direct");
+    expect(screen.getByLabelText("出口节点")).toHaveTextContent("直连(不走代理)");
     expect(screen.getByRole("switch", { name: "自动申请 · 持续申请" })).toBeChecked();
     await user.click(screen.getByRole("button", { name: "取消" }));
     const nextRunAt = "2026-10-23T12:01:00Z";
@@ -1517,6 +1517,74 @@ it("supports adding an international icloud.com account while defaulting to iclo
   expect(within(usCard).getByText(/直连 · icloud\.com/)).toBeInTheDocument();
 });
 
+it("binds a searchable node on creation, shows the account route and explicitly clears it", async () => {
+  const user = userEvent.setup();
+  const node = {
+    id: "custom_hk", name: "香港 01", enabled: true, missing: false, type: "http",
+    server: "hk.example.org", port: 8080, localPort: null, latencyMs: null,
+    latencyOk: null, latencyMessage: null, latencyTestedAt: null,
+  };
+  useKeeperStore.setState(state => ({
+    proxies: { ...state.proxies, nodes: [node, { ...node, id: "off", name: "停用", enabled: false }] },
+  }));
+  const added = vi.fn(params => makeSecondAccount({
+    displayName: params.displayName,
+    config: { ...initial.config, proxyId: params.proxyId },
+  }));
+  tauri.onMethod("icloud.addAccount", added);
+  const saved = vi.fn(params => wrap(initial, makeSecondAccount({ config: params.config })));
+  tauri.onMethod("icloud.saveConfig", saved);
+  render(<IcloudPage />);
+  await user.click(screen.getByRole("button", { name: "添加账号" }));
+  await user.type(screen.getByLabelText("账号名称 *"), "香港账号");
+  expect(screen.getByText("直连跟随系统网络配置。")).toBeVisible();
+  await user.click(screen.getByLabelText("出口节点"));
+  expect(screen.queryByRole("option", { name: /停用/ })).not.toBeInTheDocument();
+  await user.type(screen.getByLabelText("搜索选择出口节点"), "hk.example");
+  await user.click(screen.getByRole("option", { name: /香港 01/ }));
+  const proxies = useKeeperStore.getState().proxies;
+  act(() => useKeeperStore.setState({ proxies: { ...proxies, nodes: [] } }));
+  expect(screen.getByRole("button", { name: "确认添加" })).toBeDisabled();
+  act(() => useKeeperStore.setState({ proxies }));
+  await user.click(screen.getByRole("button", { name: "确认添加" }));
+  await waitFor(() => expect(added.mock.calls[0]?.[0]).toEqual({
+    displayName: "香港账号", proxyId: node.id,
+  }));
+  expect(screen.getByText(/自定义 · 香港 01/)).toBeInTheDocument();
+
+  await user.click(screen.getByRole("button", { name: "申请设置" }));
+  expect(screen.getByLabelText("出口节点")).toHaveTextContent("自定义 · 香港 01");
+  await user.click(screen.getByLabelText("出口节点"));
+  await user.click(screen.getByRole("option", { name: "直连(不走代理)" }));
+  await user.click(screen.getByRole("button", { name: "保存设置" }));
+  await waitFor(() => expect(saved.mock.calls[0]?.[0]).toMatchObject({
+    accountId: "icloud_second", config: { proxyId: null, networkMode: "direct" },
+  }));
+  await user.click(screen.getByRole("button", { name: "申请设置" }));
+  await user.click(screen.getByLabelText("出口节点"));
+  await user.click(screen.getByRole("option", { name: /香港 01/ }));
+  await user.click(screen.getByRole("button", { name: "保存设置" }));
+  await waitFor(() => expect(saved.mock.calls[1]?.[0]).toMatchObject({
+    accountId: "icloud_second", config: { proxyId: node.id },
+  }));
+  expect(primary().config.proxyId).toBeUndefined();
+});
+
+it("keeps a missing binding visible until a new route is selected", async () => {
+  const user = userEvent.setup();
+  useKeeperStore.setState({ icloud: wrap({
+    ...initial, config: { ...initial.config, proxyId: "missing" },
+  }) });
+  render(<IcloudPage />);
+  expect(screen.getByText(/原节点已丢失/)).toBeInTheDocument();
+  await user.click(screen.getByRole("button", { name: "设置" }));
+  expect(screen.getByLabelText("出口节点")).toHaveTextContent("原节点已丢失");
+  expect(screen.getByText(/不会自动改为直连/)).toBeInTheDocument();
+  await user.click(screen.getByLabelText("出口节点"));
+  await user.click(screen.getByRole("option", { name: "跟随网络配置" }));
+  expect(screen.queryByText(/不会自动改为直连/)).not.toBeInTheDocument();
+});
+
 it("allows switching account site in settings and disables site selector when browser is open", async () => {
   const user = userEvent.setup();
   const savedCalls: unknown[] = [];
@@ -1562,24 +1630,25 @@ it("allows switching account site in settings and disables site selector when br
     ])
   );
 
-  // 浏览器打开的账号在设置弹窗中禁用访问站点与网络模式切换并给出可见提示
+  // 浏览器打开的账号在设置弹窗中禁用访问站点与出口节点切换并给出可见提示
   const secondCard = screen.getByRole("region", { name: "备用 iCloud" });
   await user.click(within(secondCard).getByRole("button", { name: "设置" }));
   const openDialog = screen.getByRole("dialog");
   expect(within(openDialog).getByLabelText("访问站点")).toBeDisabled();
-  expect(within(openDialog).getByLabelText("网络模式")).toBeDisabled();
+  expect(within(openDialog).getByLabelText("出口节点")).toBeDisabled();
+  expect(within(openDialog).getByLabelText("出口节点")).toHaveTextContent("系统代理");
   expect(
-    within(openDialog).getByText(/专用浏览器当前已打开，如需修改「网络模式」或「访问站点」/)
+    within(openDialog).getByText(/专用浏览器当前已打开，如需修改「出口节点」或「访问站点」/)
   ).toBeInTheDocument();
 });
 
-it("does not overwrite auto-detected site when saving other settings fields while browser is open", async () => {
+it("omits the unchanged proxy and auto-detected site when editing a label with the browser open", async () => {
   const user = userEvent.setup();
   const savedCalls: unknown[] = [];
   const acc: IcloudAccountState = {
     ...structuredClone(initial),
     browserOpen: true,
-    config: { ...structuredClone(initial.config), site: "cn" },
+    config: { ...structuredClone(initial.config), site: "cn", proxyId: "node-a" },
   };
   useKeeperStore.setState({ icloud: wrap(acc) });
 
@@ -1590,7 +1659,7 @@ it("does not overwrite auto-detected site when saving other settings fields whil
     return {
       accounts: current.map(item =>
         item.accountId === p.accountId
-          ? { ...item, config: { ...p.config, site: p.config.site ?? item.config.site } }
+          ? { ...item, config: { ...item.config, ...p.config } }
           : item
       ),
     };
@@ -1622,7 +1691,7 @@ it("does not overwrite auto-detected site when saving other settings fields whil
   expect(siteSelect.value).toBe("global");
   expect(labelInput.value).toBe("美区标签");
 
-  // 保存时未改动站点，提交载荷不携带旧 site，避免误覆盖或触发浏览器开启冲突
+  // 仅修改标签时不提交 site 或 proxyId，避免覆盖自动识别的站点或触发代理刷新。
   await user.click(within(dialog).getByRole("button", { name: "保存设置" }));
   await waitFor(() =>
     expect(savedCalls).toEqual([
@@ -1638,7 +1707,7 @@ it("does not overwrite auto-detected site when saving other settings fields whil
       },
     ])
   );
-  expect(useKeeperStore.getState().icloud?.accounts[0]?.config.site).toBe("global");
+  expect(primary().config).toMatchObject({ site: "global", proxyId: "node-a" });
 });
 
 it("allows delete confirmation in modal with auto-reconcile notice when target account has pending state", async () => {

@@ -190,8 +190,8 @@ it("expands subscription groups independently, supports search, and runs per-gro
     enabled: true, missing: false, localPort: null, latencyMs: null, latencyOk: null,
     latencyMessage: null, latencyTestedAt: null, ...extra,
   });
-  const sourceA = { id: "a", name: "FSCloud", configured: true, host: "a.example.test", updatedAt: null, attemptedAt: null, error: null, count: 1, missingCount: 0 };
-  const sourceB = { id: "b", name: "苏菲家宽", configured: true, host: "b.example.test", updatedAt: null, attemptedAt: null, error: null, count: 1, missingCount: 0 };
+  const sourceA = { id: "a", name: "示例订阅 A", configured: true, host: "a.example.test", updatedAt: null, attemptedAt: null, error: null, count: 1, missingCount: 0 };
+  const sourceB = { id: "b", name: "示例订阅 B", configured: true, host: "b.example.test", updatedAt: null, attemptedAt: null, error: null, count: 1, missingCount: 0 };
   useKeeperStore.setState({
     runOperation,
     proxies: {
@@ -205,16 +205,16 @@ it("expands subscription groups independently, supports search, and runs per-gro
   });
 
   render(<ProxiesSection />);
-  expect(screen.queryByRole("table", { name: "FSCloud 节点" })).toBeNull();
-  expect(screen.queryByRole("table", { name: "苏菲家宽 节点" })).toBeNull();
+  expect(screen.queryByRole("table", { name: "示例订阅 A 节点" })).toBeNull();
+  expect(screen.queryByRole("table", { name: "示例订阅 B 节点" })).toBeNull();
 
-  // 展开 FSCloud 仅显示其下属节点，不影响苏菲家宽。
-  fireEvent.click(screen.getByRole("button", { name: /FSCloud/ }));
-  const tableA = within(screen.getByRole("table", { name: "FSCloud 节点" }));
+  // 展开 示例订阅 A 仅显示其下属节点，不影响示例订阅 B。
+  fireEvent.click(screen.getByRole("button", { name: /示例订阅 A/ }));
+  const tableA = within(screen.getByRole("table", { name: "示例订阅 A 节点" }));
   expect(tableA.getByText("美国主力")).toBeInTheDocument();
   expect(tableA.getByText("原名：美国-VLESS-8")).toBeInTheDocument();
   expect(tableA.queryByText("台湾专线")).toBeNull();
-  expect(screen.queryByRole("table", { name: "苏菲家宽 节点" })).toBeNull();
+  expect(screen.queryByRole("table", { name: "示例订阅 B 节点" })).toBeNull();
 
   // 按组测速只测目标订阅源。
   fireEvent.click(screen.getAllByRole("button", { name: "测速本组" })[0]!);
@@ -222,8 +222,8 @@ it("expands subscription groups independently, supports search, and runs per-gro
 
   // 搜索原名或另一分组节点时自动展开命中分组。
   fireEvent.change(screen.getByLabelText("搜索代理节点"), { target: { value: "台湾" } });
-  expect(screen.getByRole("table", { name: "苏菲家宽 节点" })).toBeInTheDocument();
-  expect(screen.queryByRole("table", { name: "FSCloud 节点" })).toBeNull();
+  expect(screen.getByRole("table", { name: "示例订阅 B 节点" })).toBeInTheDocument();
+  expect(screen.queryByRole("table", { name: "示例订阅 A 节点" })).toBeNull();
 });
 
 it("supports naming a subscription during import and renaming or restoring a subscription node", async () => {
@@ -237,7 +237,7 @@ it("supports naming a subscription during import and renaming or restoring a sub
     runOperation,
     proxies: {
       ...useKeeperStore.getState().proxies,
-      subscriptions: [{ id: "src1", name: "FSCloud", configured: true, host: "f.example.test", updatedAt: null, attemptedAt: null, error: null, count: 1, missingCount: 0 }],
+      subscriptions: [{ id: "src1", name: "示例订阅 A", configured: true, host: "f.example.test", updatedAt: null, attemptedAt: null, error: null, count: 1, missingCount: 0 }],
       nodes: [subNode],
     },
   });
@@ -251,8 +251,8 @@ it("supports naming a subscription during import and renaming or restoring a sub
     names: ["自用机场"],
   }));
 
-  fireEvent.click(screen.getByRole("button", { name: /FSCloud/ }));
-  const table = within(screen.getByRole("table", { name: "FSCloud 节点" }));
+  fireEvent.click(screen.getByRole("button", { name: /示例订阅 A/ }));
+  const table = within(screen.getByRole("table", { name: "示例订阅 A 节点" }));
   fireEvent.click(table.getByRole("button", { name: "重命名" }));
   fireEvent.change(screen.getByLabelText("节点名称"), { target: { value: "北美一号" } });
   fireEvent.click(screen.getByRole("button", { name: "保存名称" }));

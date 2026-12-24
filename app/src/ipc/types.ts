@@ -671,6 +671,7 @@ export interface IcloudConfig {
   label: string;
   note: string;
   networkMode: "direct" | "inherit" | "system";
+  proxyId?: string | null;
   site?: IcloudSite;
 }
 
@@ -731,6 +732,7 @@ export interface IcloudOverviewState {
 export interface IcloudAccountCreateParams {
   displayName: string;
   site?: IcloudSite;
+  proxyId?: string;
 }
 
 export interface IcloudAccountRenameParams {

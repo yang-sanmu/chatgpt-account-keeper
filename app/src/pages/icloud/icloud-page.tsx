@@ -24,6 +24,7 @@ import { Page, PageHeader, PageBody } from "@/components/layout/page";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { SearchableSelect } from "@/components/ui/searchable-select";
 import { Textarea } from "@/components/ui/textarea";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Switch } from "@/components/ui/switch";
@@ -60,6 +61,7 @@ import type {
 } from "@/ipc/types";
 import { useKeeperStore } from "@/store/keeperStore";
 import { notify } from "@/lib/notify";
+import { proxyNodeLabels, proxyNodeOptions } from "@/lib/proxy-node-labels";
 import { cn } from "@/lib/utils";
 
 const USAGE = { unknown: "待确认", unused: "未使用", used: "已使用" } as const;
@@ -75,6 +77,70 @@ const STATUS = {
   uncertain: "结果待核对",
 } as const;
 const NETWORK = { direct: "直连", inherit: "跟随网络配置", system: "系统代理" } as const;
+const MISSING_NODE = "原节点已丢失（不可用）";
+
+function IcloudProxySelect({
+  id,
+  proxyId,
+  networkMode,
+  disabled,
+  onChange,
+}: {
+  id: string;
+  proxyId?: string | null;
+  networkMode?: IcloudConfig["networkMode"];
+  disabled: boolean;
+  onChange: (proxyId: string | null, mode: IcloudConfig["networkMode"]) => void;
+}) {
+  const proxies = useKeeperStore(s => s.proxies);
+  const value = proxyId != null ? `node:${proxyId}` : networkMode ?? "direct";
+  const options = useMemo(() => {
+    const nodes = proxyNodeOptions(proxies, proxyId ?? undefined);
+    return [
+      { value: "direct", label: "直连(不走代理)" },
+      ...(networkMode ? [
+        { value: "inherit", label: NETWORK.inherit },
+        { value: "system", label: NETWORK.system },
+      ] : []),
+      ...nodes.map(node => ({ ...node, value: `node:${node.value}` })),
+      ...(proxyId != null && !nodes.some(node => node.value === proxyId)
+        ? [{ value: `node:${proxyId}`, label: MISSING_NODE, disabled: true }]
+        : []),
+    ];
+  }, [proxies, proxyId, networkMode]);
+  const unavailable = options.find(option => option.value === value)?.disabled;
+  return (
+    <div className="min-w-0 space-y-1.5">
+      <Label htmlFor={id}>出口节点</Label>
+      <SearchableSelect
+        id={id}
+        label="选择出口节点"
+        disabled={disabled}
+        value={value}
+        onValueChange={next => {
+          if (next === "direct" || next === "inherit" || next === "system") {
+            onChange(null, next);
+          } else {
+            onChange(next.slice("node:".length), "direct");
+          }
+        }}
+        options={options}
+      />
+      {unavailable ? (
+        <p className="text-xs text-danger">原节点不可用，请重新选择。不会自动改为直连。</p>
+      ) : (
+        <p className="text-2xs text-muted">
+          {proxyId != null
+            ? "登录、同步、自动申请和删除均使用此节点。"
+            : value === "direct"
+              ? "直连跟随系统网络配置。"
+              : "登录、同步、申请和删除均使用此网络模式。"}
+        </p>
+      )}
+    </div>
+  );
+}
+
 const SITE_DOMAIN: Record<IcloudSite, string> = {
   cn: "icloud.com.cn",
   global: "icloud.com",
@@ -748,6 +814,14 @@ function IcloudDeleteDialog({
 
 export function IcloudPage() {
   const overview = useKeeperStore(s => s.icloud);
+  const proxies = useKeeperStore(s => s.proxies);
+  const nodeLabels = useMemo(() => proxyNodeLabels(proxies), [proxies]);
+  const networkLabel = (config: IcloudConfig) =>
+    config.proxyId != null
+      ? nodeLabels.get(config.proxyId) ?? MISSING_NODE
+      : NETWORK[config.networkMode];
+  const nodeUnavailable = (id?: string | null) =>
+    id != null && !proxies.nodes.some(node => node.id === id && node.enabled && !node.missing);
   const connection = useKeeperStore(s => s.connection);
   const draining = useKeeperStore(s => s.draining);
   const operations = useKeeperStore(s => s.operations);
@@ -798,6 +872,7 @@ export function IcloudPage() {
   const [addOpen, setAddOpen] = useState(false);
   const [addName, setAddName] = useState("");
   const [addSite, setAddSite] = useState<IcloudSite>("cn");
+  const [addProxyId, setAddProxyId] = useState<string | null>(null);
   const [renameTarget, setRenameTarget] = useState<{
     accountId: string;
     draftName: string;
@@ -830,6 +905,8 @@ export function IcloudPage() {
   const isOverviewMode = activeTab === "all" || !selectedAccount;
 
   const configAccount = configAccountId ? accountById.get(configAccountId) ?? null : null;
+  const proxyChanged = (draft?.proxyId ?? null) !== (configAccount?.config.proxyId ?? null);
+  const invalidNewBinding = proxyChanged && nodeUnavailable(draft?.proxyId);
   const renameAccount = renameTarget ? accountById.get(renameTarget.accountId) ?? null : null;
   const removeAccount = removeTarget ? accountById.get(removeTarget.accountId) ?? null : null;
   const acknowledgeAccount = acknowledgeAccountId
@@ -1230,15 +1307,13 @@ export function IcloudPage() {
 
   const saveConfig = async (event: React.FormEvent) => {
     event.preventDefault();
-    if (!draft || !configAccount || mutating || disabled) return;
+    if (!draft || !configAccount || mutating || disabled || invalidNewBinding) return;
     setMutating(true);
     try {
-      const payload: IcloudConfig = siteTouched
-        ? draft
-        : (() => {
-            const { site: _ignored, ...rest } = draft;
-            return rest;
-          })();
+      const payload = { ...draft };
+      if (!siteTouched) delete payload.site;
+      // 省略 proxyId 只保留原绑定，显式 null 才解绑。
+      if (!proxyChanged) delete payload.proxyId;
       await saveIcloudConfig(configAccount.accountId, payload);
       setDirty(false);
       setSiteTouched(false);
@@ -1267,16 +1342,25 @@ export function IcloudPage() {
     }
   };
 
+  const openAddAccount = () => {
+    setAddName("");
+    setAddSite("cn");
+    setAddProxyId(null);
+    setAddOpen(true);
+  };
+
   const handleAddAccount = async (event: React.FormEvent) => {
     event.preventDefault();
     const trimmed = addName.trim();
-    if (!trimmed || mutating || disabled) return;
+    if (!trimmed || mutating || disabled || nodeUnavailable(addProxyId)) return;
     setMutating(true);
     try {
-      const created = await addIcloudAccount(trimmed, addSite === "cn" ? undefined : addSite);
+      const created = await addIcloudAccount(
+        trimmed,
+        addSite === "cn" ? undefined : addSite,
+        addProxyId ?? undefined
+      );
       setAddOpen(false);
-      setAddName("");
-      setAddSite("cn");
       if (created?.accountId) {
         setActiveTab(created.accountId);
       }
@@ -1749,11 +1833,7 @@ export function IcloudPage() {
               variant="outline"
               className="h-8 px-2.5 text-xs"
               disabled={disabled || mutating}
-              onClick={() => {
-                setAddName("");
-                setAddSite("cn");
-                setAddOpen(true);
-              }}
+              onClick={openAddAccount}
             >
               <Plus className="size-3.5" />
               添加账号
@@ -2000,11 +2080,7 @@ export function IcloudPage() {
             <Button
               size="sm"
               disabled={disabled || mutating}
-              onClick={() => {
-                setAddName("");
-                setAddSite("cn");
-                setAddOpen(true);
-              }}
+              onClick={openAddAccount}
             >
               <Plus className="size-3.5" />
               添加第一个 iCloud 账号
@@ -2100,8 +2176,8 @@ export function IcloudPage() {
                     </div>
 
                     <div className="flex flex-wrap items-center gap-x-4 gap-y-1 rounded-control border border-subtle bg-sunken/60 px-2.5 py-2 text-xs text-secondary tabular">
-                      <span>
-                        {strategySummary(acc.config)} · {NETWORK[acc.config.networkMode]} ·{" "}
+                      <span className="min-w-0 break-all">
+                        {strategySummary(acc.config)} · {networkLabel(acc.config)} ·{" "}
                         {SITE_DOMAIN[resolveSite(acc.config.site)]}
                       </span>
                       <span>{scheduleSummaryText(acc)}</span>
@@ -2485,8 +2561,8 @@ export function IcloudPage() {
                     </div>
                     <p className="font-medium text-primary">
                       {strategySummary(selectedAccount.config)} ·{" "}
-                      <span className="font-normal text-secondary">
-                        {NETWORK[selectedAccount.config.networkMode]} ·{" "}
+                      <span className="break-all font-normal text-secondary">
+                        {networkLabel(selectedAccount.config)} ·{" "}
                         {SITE_DOMAIN[resolveSite(selectedAccount.config.site)]}
                       </span>
                     </p>
@@ -3117,12 +3193,12 @@ export function IcloudPage() {
           else setConfigOpen(true);
         }}
       >
-        <DialogContent className="max-w-xl">
+        <DialogContent className="max-h-[90vh] max-w-xl overflow-y-auto scroll-slim">
           <DialogHeader>
             <DialogTitle>申请设置</DialogTitle>
             <DialogDescription>
               {configAccount ? `账号：${configAccount.displayName} · ` : ""}
-              配置隐藏邮件地址的申请策略、固定标签与自动申请开关。
+              配置账号出口节点、申请策略、固定标签与自动申请开关。
             </DialogDescription>
           </DialogHeader>
           {draft && configAccount && (
@@ -3194,29 +3270,15 @@ export function IcloudPage() {
                     }
                   />
                 </div>
-                <div className="space-y-1.5">
-                  <Label htmlFor="icloud-network">网络模式</Label>
-                  <select
-                    id="icloud-network"
-                    className={`${controlSelectClass} w-full`}
-                    value={draft.networkMode}
-                    disabled={configAccount.browserOpen}
-                    title={
-                      configAccount.browserOpen
-                        ? "请先关闭 iCloud 浏览器，再修改网络模式"
-                        : undefined
-                    }
-                    onChange={event =>
-                      changeDraft({
-                        networkMode: event.target.value as IcloudConfig["networkMode"],
-                      })
-                    }
-                  >
-                    <option value="direct">直连（默认）</option>
-                    <option value="inherit">跟随网络配置</option>
-                    <option value="system">系统代理</option>
-                  </select>
-                </div>
+                <IcloudProxySelect
+                  id="icloud-network"
+                  proxyId={draft.proxyId}
+                  networkMode={draft.networkMode}
+                  disabled={
+                    disabled || isAccountBusy(configAccount) || loadError || mutating || configAccount.browserOpen
+                  }
+                  onChange={(proxyId, networkMode) => changeDraft({ proxyId, networkMode })}
+                />
                 <div className="space-y-1.5">
                   <Label htmlFor="icloud-site">访问站点</Label>
                   <select
@@ -3242,7 +3304,7 @@ export function IcloudPage() {
                 </div>
                 {configAccount.browserOpen && (
                   <p className="rounded-control border border-warn/40 bg-warn-soft px-3 py-2 text-xs text-warn sm:col-span-2">
-                    专用浏览器当前已打开，如需修改「网络模式」或「访问站点」，请先关闭浏览器。
+                    专用浏览器当前已打开，如需修改「出口节点」或「访问站点」，请先关闭浏览器。
                   </p>
                 )}
                 <div className="space-y-1.5">
@@ -3301,6 +3363,7 @@ export function IcloudPage() {
                     loadError ||
                     mutating ||
                     !dirty ||
+                    invalidNewBinding ||
                     !draft.label.trim()
                   }
                 >
@@ -3318,14 +3381,12 @@ export function IcloudPage() {
         onOpenChange={open => {
           if (!open && !mutating) {
             setAddOpen(false);
-            setAddName("");
-            setAddSite("cn");
           } else if (open) {
-            setAddOpen(true);
+            openAddAccount();
           }
         }}
       >
-        <DialogContent className="max-w-md">
+        <DialogContent className="max-h-[90vh] max-w-md overflow-y-auto scroll-slim">
           <DialogHeader>
             <DialogTitle>添加 iCloud 账号</DialogTitle>
             <DialogDescription>
@@ -3361,20 +3422,25 @@ export function IcloudPage() {
                 默认访问中国大陆站点 icloud.com.cn；非国区账号可选择 icloud.com，登录/同步时若域名重定向也会自动校准。
               </p>
             </div>
+            <IcloudProxySelect
+              id="icloud-add-account-proxy"
+              proxyId={addProxyId}
+              disabled={mutating || disabled}
+              onChange={setAddProxyId}
+            />
             <DialogFooter>
               <Button
                 type="button"
                 variant="outline"
                 disabled={mutating}
-                onClick={() => {
-                  setAddOpen(false);
-                  setAddName("");
-                  setAddSite("cn");
-                }}
+                onClick={() => setAddOpen(false)}
               >
                 取消
               </Button>
-              <Button type="submit" disabled={mutating || disabled || !addName.trim()}>
+              <Button
+                type="submit"
+                disabled={mutating || disabled || !addName.trim() || nodeUnavailable(addProxyId)}
+              >
                 {mutating && <Loader2 className="size-3.5 animate-spin" />}
                 确认添加
               </Button>

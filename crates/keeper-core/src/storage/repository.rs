@@ -1264,23 +1264,12 @@ impl KeeperRepository {
                 .collect::<Result<Vec<_>, _>>()?;
             rows
         };
-        let relay_id = if data.network.mode == NetworkMode::Relay {
-            data.network.relay_proxy_id.as_deref()
-        } else {
-            None
-        };
+        let referenced = Self::referenced_proxy_ids(&tx, &data.network)?;
         for id in existing_nodes {
             if seen_ids.contains(id.as_str()) {
                 continue;
             }
-            let ref_count: i64 = tx.query_row(
-                "SELECT (SELECT COUNT(*) FROM groups WHERE proxy_id = ?1)
-                      + (SELECT COUNT(*) FROM temporary_windows WHERE proxy_id = ?1)
-                      + (SELECT COUNT(*) FROM do_accounts WHERE proxy_id = ?1 AND lifecycle_status <> 'closed')",
-                [&id],
-                |row| row.get(0),
-            )?;
-            if ref_count > 0 || relay_id == Some(id.as_str()) {
+            if referenced.contains(&id) {
                 tx.execute(
                     "UPDATE proxy_nodes SET enabled = 0, missing = 1, raw_json = '{}' WHERE id = ?1",
                     [&id],
@@ -1299,38 +1288,24 @@ impl KeeperRepository {
         &self,
         network: &NetworkConfig,
     ) -> Result<HashSet<String>, CoreError> {
+        Self::referenced_proxy_ids(&self.conn, network)
+    }
+
+    fn referenced_proxy_ids(
+        conn: &Connection,
+        network: &NetworkConfig,
+    ) -> Result<HashSet<String>, CoreError> {
         let mut ids = HashSet::new();
-        {
-            let mut stmt = self
-                .conn
-                .prepare("SELECT proxy_id FROM groups WHERE proxy_id IS NOT NULL")?;
-            for row in stmt.query_map([], |r| r.get::<_, String>(0))? {
-                let id = row?;
-                if !id.is_empty() {
-                    ids.insert(id);
-                }
-            }
-        }
-        {
-            let mut stmt = self
-                .conn
-                .prepare("SELECT proxy_id FROM temporary_windows WHERE proxy_id IS NOT NULL")?;
-            for row in stmt.query_map([], |r| r.get::<_, String>(0))? {
-                let id = row?;
-                if !id.is_empty() {
-                    ids.insert(id);
-                }
-            }
-        }
-        {
-            let mut stmt = self.conn.prepare(
-                "SELECT proxy_id FROM do_accounts WHERE proxy_id IS NOT NULL AND lifecycle_status <> 'closed'",
-            )?;
-            for row in stmt.query_map([], |r| r.get::<_, String>(0))? {
-                let id = row?;
-                if !id.is_empty() {
-                    ids.insert(id);
-                }
+        let mut stmt = conn.prepare(
+            "SELECT proxy_id FROM groups
+             UNION ALL SELECT proxy_id FROM temporary_windows
+             UNION ALL SELECT proxy_id FROM do_accounts WHERE lifecycle_status <> 'closed'
+             UNION ALL SELECT json_extract(data_json, '$.config.proxyId')
+                       FROM icloud_accounts WHERE json_valid(data_json)",
+        )?;
+        for row in stmt.query_map([], |r| r.get::<_, Option<String>>(0))? {
+            if let Some(id) = row?.filter(|s| !s.is_empty()) {
+                ids.insert(id);
             }
         }
         if network.mode == NetworkMode::Relay {
@@ -1374,6 +1349,16 @@ impl KeeperRepository {
                     })
                     .unwrap_or(id);
                 labels.push(format!("临时窗口「{name}」"));
+            }
+        }
+        {
+            let mut stmt = self.conn.prepare(
+                "SELECT display_name FROM icloud_accounts
+                 WHERE json_valid(data_json) AND json_extract(data_json, '$.config.proxyId') = ?1
+                 ORDER BY sort_order, id",
+            )?;
+            for row in stmt.query_map([proxy_id], |r| r.get::<_, String>(0))? {
+                labels.push(format!("iCloud 账号「{}」", row?));
             }
         }
         {
@@ -3238,7 +3223,7 @@ impl KeeperRepository {
         Ok(exists)
     }
 
-    fn validate_proxy_node_available(&self, proxy_id: &str) -> Result<(), CoreError> {
+    pub(crate) fn validate_proxy_node_available(&self, proxy_id: &str) -> Result<(), CoreError> {
         let row: Option<(i64, i64)> = self
             .conn
             .query_row(

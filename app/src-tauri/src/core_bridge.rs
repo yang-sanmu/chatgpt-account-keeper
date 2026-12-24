@@ -3100,9 +3100,18 @@ pub fn core_icloud_add_account(
     let core = state.require_core()?;
     core.ensure_not_draining().map_err(ApiError::from)?;
     state.ensure_event_forwarder(&app, &core);
-    core.icloud()
-        .add_account_with_site(&input.display_name, input.site.as_deref())
-        .map_err(ApiError::from)
+    let created = core
+        .icloud()
+        .add_account_with_options(
+            &input.display_name,
+            input.site.as_deref(),
+            input.proxy_id.as_deref(),
+        )
+        .map_err(ApiError::from)?;
+    if created.config.proxy_id.is_some() {
+        spawn_proxy_reconcile(app, Arc::clone(&state), core, None);
+    }
+    Ok(created)
 }
 
 #[tauri::command]
@@ -3133,10 +3142,14 @@ pub async fn core_icloud_remove_account(
     let core_bg = Arc::clone(&core);
     let account_id = input.account_id;
     let purge_profile = input.purge_profile == Some(true);
-    tokio::task::spawn_blocking(move || core_bg.icloud().remove_account(&account_id, purge_profile))
-        .await
-        .map_err(|e| ApiError::internal(format!("移除 iCloud 账号任务异常：{e}")))?
-        .map_err(ApiError::from)
+    let overview = tokio::task::spawn_blocking(move || {
+        core_bg.icloud().remove_account(&account_id, purge_profile)
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("移除 iCloud 账号任务异常：{e}")))?
+    .map_err(ApiError::from)?;
+    spawn_proxy_reconcile(app, Arc::clone(&state), core, None);
+    Ok(overview)
 }
 
 #[tauri::command]
@@ -3151,9 +3164,14 @@ pub async fn core_icloud_save_config(
     state.ensure_event_forwarder(&app, &core);
     let val = serde_json::to_value(&input.config)
         .map_err(|e| ApiError::validation(format!("iCloud 配置格式无效：{e}")))?;
-    core.icloud()
+    let overview = core
+        .icloud()
         .save_config(&input.account_id, &val)
-        .map_err(ApiError::from)
+        .map_err(ApiError::from)?;
+    if val.get("proxyId").is_some() {
+        spawn_proxy_reconcile(app, Arc::clone(&state), core, None);
+    }
+    Ok(overview)
 }
 
 #[tauri::command]

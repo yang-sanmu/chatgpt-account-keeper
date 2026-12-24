@@ -121,6 +121,9 @@ pub struct IcloudStoredConfig {
     pub label: String,
     pub note: String,
     pub network_mode: String,
+    /// 绑定时优先使用此节点。未绑定时才使用 network_mode。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy_id: Option<String>,
     #[serde(default = "default_icloud_site")]
     pub site: String,
 }
@@ -135,6 +138,7 @@ impl Default for IcloudStoredConfig {
             label: "G".into(),
             note: String::new(),
             network_mode: "direct".into(),
+            proxy_id: None,
             site: default_icloud_site(),
         }
     }
@@ -150,6 +154,7 @@ impl IcloudStoredConfig {
             label: self.label.clone(),
             note: self.note.clone(),
             network_mode: self.network_mode.clone(),
+            proxy_id: self.proxy_id.clone(),
             site: Some(self.site.clone()),
         }
     }
@@ -264,7 +269,14 @@ impl IcloudStoredData {
             obj.insert("site".into(), Value::String(default_icloud_site()));
         }
         let val = Value::Object(obj);
-        validate_icloud_config(&val, None).unwrap_or_default()
+        validate_icloud_config(&val, None).unwrap_or_else(|_| {
+            // 其他策略字段损坏也不能让绑定账号静默切换到直连。
+            let mut cfg = IcloudStoredConfig::default();
+            if let Some(id) = val.get("proxyId").filter(|v| !v.is_null()) {
+                cfg.proxy_id = Some(id.as_str().unwrap_or_default().trim().to_owned());
+            }
+            cfg
+        })
     }
 
     pub fn set_config(&mut self, cfg: &IcloudStoredConfig) {
@@ -374,7 +386,15 @@ fn parse_bounded_u32(v: &Value, min: u32, max: u32) -> Option<u32> {
     Some(f as u32)
 }
 
-/// 校验并归一化 iCloud 配置；若调用方省略 `mode` 或 `batchSize`，沿用 `previous` 的既有策略。
+pub(super) fn validate_icloud_proxy_id(raw: &str) -> Result<String, IcloudError> {
+    let id = raw.trim();
+    if id.is_empty() {
+        return Err(IcloudError::new("validation", "请选择有效的出口节点"));
+    }
+    Ok(id.to_owned())
+}
+
+/// 省略 proxyId 保留原绑定，显式 null 才解除绑定。
 pub fn validate_icloud_config(
     raw: &Value,
     previous: Option<&IcloudStoredConfig>,
@@ -442,6 +462,13 @@ pub fn validate_icloud_config(
         .ok_or_else(|| {
             IcloudError::new("validation", "networkMode 必须是 direct、inherit 或 system")
         })?;
+    let proxy_id = match obj.get("proxyId") {
+        None => previous.and_then(|p| p.proxy_id.clone()),
+        Some(Value::Null) => None,
+        Some(v) => Some(validate_icloud_proxy_id(v.as_str().ok_or_else(|| {
+            IcloudError::new("validation", "proxyId 必须是节点 ID 或 null")
+        })?)?),
+    };
     let site = match obj.get("site") {
         None | Some(Value::Null) => previous
             .map(|p| p.site.clone())
@@ -460,6 +487,7 @@ pub fn validate_icloud_config(
         label,
         note,
         network_mode,
+        proxy_id,
         site,
     })
 }

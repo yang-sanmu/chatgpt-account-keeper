@@ -324,7 +324,7 @@ interface KeeperActions {
     params: IpcParams<M>
   ) => Promise<Operation>;
   refreshIcloud: () => Promise<IcloudOverviewState>;
-  addIcloudAccount: (displayName: string, site?: IcloudSite) => Promise<IcloudAccountState>;
+  addIcloudAccount: (displayName: string, site?: IcloudSite, proxyId?: string) => Promise<IcloudAccountState>;
   renameIcloudAccount: (accountId: string, displayName: string) => Promise<IcloudOverviewState>;
   removeIcloudAccount: (accountId: string, purgeProfile?: boolean) => Promise<IcloudOverviewState>;
   saveIcloudConfig: (accountId: string, config: IcloudConfig) => Promise<IcloudOverviewState>;
@@ -1743,12 +1743,13 @@ export const useKeeperStore = create<KeeperStore>()((set, get) => {
       return value;
     },
 
-    addIcloudAccount: async (displayName, site) => {
+    addIcloudAccount: async (displayName, site, proxyId) => {
       const created = await agentCall(
         "icloud.addAccount",
         {
           displayName,
           ...(site !== undefined ? { site } : {}),
+          ...(proxyId !== undefined ? { proxyId } : {}),
         },
         await newCommandId()
       );

@@ -1370,7 +1370,7 @@ impl IcloudBrowserDriver for CdpIcloudBrowser {
                         &self.profile_rel,
                         self.endpoints.profile_dir_override.clone(),
                     ),
-                    &config.network_mode,
+                    &config,
                     !headed,
                     operation_id,
                     &cancel,

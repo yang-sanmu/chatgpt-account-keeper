@@ -369,12 +369,12 @@ impl BrowserLauncher {
         Ok((account, spec))
     }
 
-    /// 为 iCloud 隐私邮箱解析启动规格（支持 `direct` / `system` / `inherit` 三种网络模式与 `zh-CN` 语言环境）。
+    /// iCloud 登录与后台任务共用账号绑定的出口节点和独立 Profile。
     pub async fn prepare_icloud_spec(
         &self,
         resource_id: &str,
         profile: (&str, Option<PathBuf>),
-        network_mode: &str,
+        config: &crate::browser::icloud::IcloudStoredConfig,
         headless: bool,
         operation_id: Option<String>,
         cancel: &CancellationToken,
@@ -403,27 +403,24 @@ impl BrowserLauncher {
         std::fs::create_dir_all(&user_data_dir)
             .map_err(|e| CoreError::internal(format!("创建 iCloud Profile 目录失败：{e}")))?;
 
-        let proxy = match network_mode {
-            "direct" => {
-                if let Some((bypass_server, _)) = self
-                    .proxies
-                    .ensure_direct_bypass_proxy(Some(cancel))
-                    .await?
-                {
-                    LaunchProxyOptions {
-                        server: Some(bypass_server),
-                        bypass: Vec::new(),
-                        no_proxy_server: false,
-                    }
-                } else {
-                    LaunchProxyOptions {
-                        server: None,
-                        bypass: Vec::new(),
-                        no_proxy_server: true,
-                    }
+        let proxy = match (config.proxy_id.as_deref(), config.network_mode.as_str()) {
+            (Some(id), _) => {
+                if id.trim().is_empty() {
+                    return Err(CoreError::proxy_unavailable(
+                        "iCloud 绑定的出口节点无效，请重新选择",
+                    ));
                 }
+                self.resolve_proxy_for_node(
+                    Some(id),
+                    Vec::new(),
+                    "iCloud 绑定的出口节点不可用，请启用节点或重新选择",
+                    cancel,
+                )
+                .await?
             }
-            "system" => {
+            // 不向 Chrome 指定代理或强制绕过代理，让系统网络配置（包括 PAC）生效。
+            (None, "direct") => LaunchProxyOptions::default(),
+            (None, "system") => {
                 let net_cfg = {
                     let repo = self
                         .repo
@@ -495,7 +492,7 @@ impl BrowserLauncher {
         })
     }
 
-    /// 通用代理节点解析（账号与临时窗口共用）：节点不可用时 fail-closed，绝不静默直连。
+    /// 通用代理节点解析（账号、iCloud 与临时窗口共用）：节点不可用时绝不静默直连。
     pub async fn resolve_proxy_for_node(
         &self,
         selected_proxy_id: Option<&str>,
@@ -514,6 +511,13 @@ impl BrowserLauncher {
 
         if has_selected || store.network.mode == NetworkMode::Relay {
             if let Some(pid) = selected_proxy_id.filter(|s| !s.trim().is_empty()) {
+                if !store
+                    .nodes
+                    .iter()
+                    .any(|n| n.id == pid && n.enabled && !n.missing)
+                {
+                    return Err(CoreError::proxy_unavailable(unavailable_message));
+                }
                 if let Some(conflict) = self.proxies.get_node_udp_conflict(pid, &store) {
                     return Err(CoreError::proxy_unavailable(conflict.message));
                 }

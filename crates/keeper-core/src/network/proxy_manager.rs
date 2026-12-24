@@ -2181,7 +2181,7 @@ impl ProxyManager {
         require_custom_node(&store.nodes, id)?;
         if self.referenced_proxy_ids(&store.network)?.contains(id) {
             return Err(CoreError::validation(
-                "该节点正被分组使用、被临时窗口引用或已选为网络中转，请先修改对应配置再删除",
+                "该节点已被分组、临时窗口、iCloud 账号、DO 账号或网络中转引用，请先修改对应配置再删除",
             ));
         }
         store.nodes.retain(|n| n.id != id);

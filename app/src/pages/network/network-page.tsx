@@ -164,6 +164,7 @@ export function NetworkPage() {
   const proxies = useKeeperStore((state) => state.proxies);
   const groups = useKeeperStore((state) => state.groups);
   const temporaryWindows = useKeeperStore((state) => state.temporaryWindows);
+  const icloudAccounts = useKeeperStore((state) => state.icloud?.accounts);
   const runOperation = useKeeperStore((state) => state.runOperation);
 
   const [current, setCurrent] = useState<NetworkConfigResult | null>(
@@ -280,6 +281,7 @@ export function NetworkPage() {
   const referencedNodeIds = new Set<string>([
     ...groups.map((group) => group.proxyId).filter((id): id is string => Boolean(id)),
     ...temporaryWindows.map((win) => win.proxyId).filter((id): id is string => Boolean(id)),
+    ...(icloudAccounts ?? []).flatMap(({ config }) => config.proxyId ? [config.proxyId] : []),
   ]);
   const conflictingBoundUdpNodes = conflictingUdpNodes.filter((node) => referencedNodeIds.has(node.id));
 
@@ -601,7 +603,7 @@ export function NetworkPage() {
                 <p className="font-medium">
                   发现 {conflictingUdpNodes.length} 个 UDP 协议节点（Hysteria2 / TUIC / WireGuard 等）与当前前置代理不兼容
                   {conflictingBoundUdpNodes.length > 0
-                    ? `，其中 ${conflictingBoundUdpNodes.length} 个已被分组或临时窗口绑定`
+                    ? `，其中 ${conflictingBoundUdpNodes.length} 个已被分组、临时窗口或 iCloud 账号绑定`
                     : ""}
                 </p>
                 <p className="text-2xs opacity-90 leading-relaxed">
@@ -963,7 +965,7 @@ export function NetworkPage() {
                         </CardTitle>
                         <CardDescription>
                           {draft.mode === "system"
-                            ? "用于开启「直连出站」的节点及 iCloud 直连窗口绕过本机 TUN。"
+                            ? "用于开启「直连出站」的节点绕过本机 TUN。"
                             : "指定底层连接专用节点、中转首跳及直连窗口时绑定的真实物理网卡（已自动排除 Mihomo / Wintun 等虚拟网卡）。"}
                         </CardDescription>
                       </div>

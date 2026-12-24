@@ -11,12 +11,13 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use futures_util::future::join_all;
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use serde_json::{json, Value};
+use tokio::runtime::Handle;
 use tokio::sync::{broadcast, Notify, Semaphore};
 use tokio_util::sync::CancellationToken;
 
@@ -28,8 +29,8 @@ use crate::browser::icloud::browser::{
 use crate::browser::icloud::model::{
     iso_to_ms, merge_icloud_emails_with_created, ms_to_iso, next_allowed_create, now_ms,
     validate_delete_emails, validate_icloud_config, validate_icloud_display_name,
-    validate_icloud_site, IcloudError, IcloudStoredConfig, IcloudStoredData, PendingCreateIntent,
-    PendingDeleteIntent, HOUR_MS,
+    validate_icloud_proxy_id, validate_icloud_site, IcloudError, IcloudStoredConfig,
+    IcloudStoredData, PendingCreateIntent, PendingDeleteIntent, HOUR_MS,
 };
 use crate::browser::launcher::BrowserLauncher;
 use crate::browser::runs::BrowserRunRegistry;
@@ -447,12 +448,15 @@ impl IcloudAccountWorker {
 
     /// 启动当前账号独立的后台自动排期与待核对重试协程（在 Tokio runtime 中调用）。
     pub fn start_scheduler(self: &Arc<Self>) {
+        if let Ok(handle) = Handle::try_current() {
+            self.start_scheduler_on(&handle);
+        }
+    }
+
+    fn start_scheduler_on(self: &Arc<Self>, handle: &Handle) {
         if self.cancel.is_cancelled() {
             return;
         }
-        let Ok(handle) = tokio::runtime::Handle::try_current() else {
-            return;
-        };
         if self
             .scheduler_running
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
@@ -527,10 +531,10 @@ impl IcloudAccountWorker {
 
     /// 更新排空期暂停/恢复 iCloud 写入与后台自动排期（不改写配置中的 `enabled`，且不粗暴中止在途浏览器任务）。
     pub fn set_draining(self: &Arc<Self>, draining: bool) {
-        self.set_draining_with_restart(draining, true);
+        self.set_draining_with_restart(draining, Handle::try_current().ok().as_ref());
     }
 
-    fn set_draining_with_restart(self: &Arc<Self>, draining: bool, restart_scheduler: bool) {
+    fn set_draining_with_restart(self: &Arc<Self>, draining: bool, restart_on: Option<&Handle>) {
         self.stopping.store(draining, Ordering::SeqCst);
         if draining {
             if let Ok(guard) = self.state.lock() {
@@ -538,8 +542,8 @@ impl IcloudAccountWorker {
                     del.cancel_notify.notify_waiters();
                 }
             }
-        } else if restart_scheduler {
-            self.start_scheduler();
+        } else if let Some(handle) = restart_on {
+            self.start_scheduler_on(handle);
         }
         self.schedule_notify.notify_waiters();
     }
@@ -697,15 +701,28 @@ impl IcloudAccountWorker {
             let prev_snapshot = guard.data.clone();
             let prev_cfg = guard.data.parsed_config();
             let next_cfg = validate_icloud_config(raw_input, Some(&prev_cfg))?;
-            if next_cfg.network_mode != prev_cfg.network_mode && self.is_browser_open() {
+            let proxy_changed = next_cfg.proxy_id != prev_cfg.proxy_id;
+            if (proxy_changed || next_cfg.network_mode != prev_cfg.network_mode)
+                && self.is_browser_open()
+            {
                 return Err(CoreError::validation(
-                    "请先关闭 iCloud 浏览器，再修改网络模式",
+                    "请先关闭 iCloud 浏览器，再修改网络模式或出口节点",
                 ));
             }
             if next_cfg.site != prev_cfg.site && self.is_browser_open() {
                 return Err(CoreError::validation(
                     "请先关闭 iCloud 浏览器，再修改访问站点",
                 ));
+            }
+            // 新绑定的可用性校验与写入共用仓库锁，防止并发删除节点。
+            let repo = self
+                .repo
+                .lock()
+                .map_err(|_| CoreError::internal("存储锁已损坏，无法保存 iCloud 配置"))?;
+            if proxy_changed {
+                if let Some(id) = next_cfg.proxy_id.as_deref() {
+                    repo.validate_proxy_node_available(id)?;
+                }
             }
             let was_enabled = prev_cfg.enabled;
             clear_expired_cooldown(&mut guard.data, now);
@@ -751,7 +768,7 @@ impl IcloudAccountWorker {
                 );
             }
             if let Err(err) =
-                save_account_stored_data(&self.repo, &self.account_id, &guard.data, now)
+                save_account_stored_data_locked(&repo, &self.account_id, &guard.data, now)
             {
                 guard.data = prev_snapshot;
                 return Err(err.into());
@@ -4314,7 +4331,8 @@ pub struct IcloudMultiManager {
     background_semaphore: Arc<Semaphore>,
     delete_concurrency: usize,
     workers: Arc<Mutex<BTreeMap<String, Arc<IcloudAccountWorker>>>>,
-    scheduler_started: Arc<AtomicBool>,
+    // 桌面端可能在没有 Tokio 上下文的同步线程新增账号，调度统一使用后台服务的运行时。
+    scheduler_handle: OnceLock<Handle>,
     draining: Arc<AtomicBool>,
     delete_gate: Arc<Mutex<DeleteGate>>,
 }
@@ -4372,7 +4390,7 @@ impl IcloudMultiManager {
             background_semaphore,
             delete_concurrency,
             workers,
-            scheduler_started: Arc::new(AtomicBool::new(false)),
+            scheduler_handle: OnceLock::new(),
             draining: Arc::new(AtomicBool::new(false)),
             delete_gate: Arc::new(Mutex::new(DeleteGate::Idle)),
         });
@@ -4485,12 +4503,15 @@ impl IcloudMultiManager {
     }
 
     pub fn start_scheduler(&self) {
-        self.scheduler_started.store(true, Ordering::SeqCst);
+        let Ok(handle) = Handle::try_current() else {
+            return;
+        };
+        let handle = self.scheduler_handle.get_or_init(|| handle);
         if self.draining.load(Ordering::SeqCst) {
             return;
         }
         for worker in self.sorted_workers() {
-            worker.start_scheduler();
+            worker.start_scheduler_on(handle);
         }
     }
 
@@ -4503,9 +4524,8 @@ impl IcloudMultiManager {
                 }
             }
         }
-        let restart = !draining && self.scheduler_started.load(Ordering::SeqCst);
         for worker in self.sorted_workers() {
-            worker.set_draining_with_restart(draining, restart);
+            worker.set_draining_with_restart(draining, self.scheduler_handle.get());
         }
     }
 
@@ -4554,6 +4574,15 @@ impl IcloudMultiManager {
         display_name: &str,
         site: Option<&str>,
     ) -> Result<IcloudAccountStateDto, CoreError> {
+        self.add_account_with_options(display_name, site, None)
+    }
+
+    pub fn add_account_with_options(
+        &self,
+        display_name: &str,
+        site: Option<&str>,
+        proxy_id: Option<&str>,
+    ) -> Result<IcloudAccountStateDto, CoreError> {
         self.ensure_not_draining()?;
         let display_name = validate_icloud_display_name(display_name)?;
         let resolved_site = match site {
@@ -4565,6 +4594,7 @@ impl IcloudMultiManager {
         let mut data = IcloudStoredData::default();
         let mut cfg = data.parsed_config();
         cfg.site = resolved_site;
+        cfg.proxy_id = proxy_id.map(validate_icloud_proxy_id).transpose()?;
         data.set_config(&cfg);
         let data_json = serde_json::to_string(&data)
             .map_err(|e| CoreError::internal(format!("序列化新 iCloud 账号状态失败：{e}")))?;
@@ -4575,6 +4605,9 @@ impl IcloudMultiManager {
                 .repo
                 .lock()
                 .map_err(|_| CoreError::internal("存储锁已损坏，无法添加 iCloud 账号"))?;
+            if let Some(id) = cfg.proxy_id.as_deref() {
+                repo.validate_proxy_node_available(id)?;
+            }
             let existing = repo.list_icloud_accounts()?;
             let next_sort = existing
                 .iter()
@@ -4615,9 +4648,9 @@ impl IcloudMultiManager {
             map.insert(account_id, Arc::clone(&worker));
         }
         if self.draining.load(Ordering::SeqCst) {
-            worker.set_draining_with_restart(true, false);
-        } else if self.scheduler_started.load(Ordering::SeqCst) {
-            worker.start_scheduler();
+            worker.set_draining_with_restart(true, None);
+        } else if let Some(handle) = self.scheduler_handle.get() {
+            worker.start_scheduler_on(handle);
         }
 
         let state = worker.state();
@@ -6533,12 +6566,21 @@ fn save_account_stored_data(
     data: &IcloudStoredData,
     updated_at: i64,
 ) -> Result<(), IcloudError> {
-    let json_str = serde_json::to_string(data)
-        .map_err(|e| IcloudError::new("storage", format!("序列化 iCloud 状态失败：{e}")))?;
     let r = repo
         .lock()
         .map_err(|_| IcloudError::new("storage", "存储锁已损坏，未提交操作"))?;
-    let updated = r
+    save_account_stored_data_locked(&r, account_id, data, updated_at)
+}
+
+fn save_account_stored_data_locked(
+    repo: &KeeperRepository,
+    account_id: &str,
+    data: &IcloudStoredData,
+    updated_at: i64,
+) -> Result<(), IcloudError> {
+    let json_str = serde_json::to_string(data)
+        .map_err(|e| IcloudError::new("storage", format!("序列化 iCloud 状态失败：{e}")))?;
+    let updated = repo
         .update_icloud_account_data_json(account_id, &json_str, updated_at)
         .map_err(|e| IcloudError::new("storage", format!("写入 iCloud 持久化意图失败：{e}")))?;
     if !updated {
@@ -6571,6 +6613,7 @@ mod tests {
         detected_site: Option<String>,
         emails: Vec<IcloudEmailDto>,
         launches: usize,
+        launch_routes: Vec<(bool, Option<String>)>,
         closes: usize,
         creates: usize,
         syncs: usize,
@@ -6599,6 +6642,7 @@ mod tests {
                 detected_site: None,
                 emails,
                 launches: 0,
+                launch_routes: Vec::new(),
                 closes: 0,
                 creates: 0,
                 syncs: 0,
@@ -6631,13 +6675,15 @@ mod tests {
     impl IcloudBrowserDriver for MockDriver {
         fn launch<'a>(
             &'a self,
-            _config: IcloudStoredConfig,
-            _headed: bool,
+            config: IcloudStoredConfig,
+            headed: bool,
             _operation_id: Option<String>,
             _cancel: CancellationToken,
         ) -> BoxFuture<'a, Result<(), IcloudError>> {
             Box::pin(async move {
-                self.remote.lock().unwrap().launches += 1;
+                let mut remote = self.remote.lock().unwrap();
+                remote.launches += 1;
+                remote.launch_routes.push((headed, config.proxy_id));
                 Ok(())
             })
         }
@@ -7806,6 +7852,85 @@ mod tests {
             .unwrap()
             .emails
             .is_empty());
+        let _ = std::fs::remove_dir_all(&h.dir);
+    }
+
+    #[tokio::test]
+    async fn accounts_added_outside_tokio_run_automatically_after_manual_round() {
+        let start = 1_798_000_000_000;
+        let now = Arc::new(AtomicI64::new(start));
+        let repo = KeeperRepository::open_in_memory(Some("icloud-sync-add")).unwrap();
+        let h = make_multi_harness(Arc::new(Mutex::new(repo)), Arc::clone(&now), None);
+        h.multi.start_scheduler();
+
+        // 模拟桌面端同步新增账号的线程。spawn_blocking 会继承运行时，无法复现故障。
+        let multi = Arc::clone(&h.multi);
+        let ids = std::thread::spawn(move || {
+            assert!(Handle::try_current().is_err());
+            ["1", "2", "3"].map(|name| multi.add_account(name).unwrap().account_id)
+        })
+        .join()
+        .unwrap();
+
+        let interval = 61 * 60_000;
+        for id in &ids {
+            h.multi.sync(id, None).await.unwrap();
+            h.multi
+                .save_config(
+                    id,
+                    &json!({
+                        "enabled": true, "mode": "single", "batchSize": 1,
+                        "intervalMinutes": 61, "label": "G", "networkMode": "direct"
+                    }),
+                )
+                .unwrap();
+            h.multi.run_now(id, None).await.unwrap();
+            let state = h.multi.account_state(id).unwrap();
+            assert_eq!(state.emails.len(), 1);
+            assert_eq!(state.next_run_at, ms_to_iso(Some(start + interval)));
+        }
+
+        // 推进模拟时钟，唤醒调度器重算等待时间，由定时任务自行触发下一轮。
+        let mut events = h.events_tx.subscribe();
+        now.fetch_add(interval, Ordering::SeqCst);
+        for id in &ids {
+            let worker = h.multi.get_worker(id).unwrap();
+            assert!(worker.scheduler_running.load(Ordering::SeqCst));
+            worker.schedule_notify.notify_one();
+        }
+        tokio::time::timeout(Duration::from_secs(5), async {
+            for id in &ids {
+                while h.multi.account_state(id).unwrap().next_run_at
+                    != ms_to_iso(Some(start + 2 * interval))
+                {
+                    events.recv().await.unwrap();
+                }
+                assert_eq!(h.multi.account_state(id).unwrap().emails.len(), 2);
+            }
+        })
+        .await
+        .expect("新增账号应在到期后自动执行一轮并重新排期");
+        h.multi.shutdown().await;
+        let _ = std::fs::remove_dir_all(&h.dir);
+    }
+
+    #[tokio::test]
+    async fn scheduler_started_while_draining_can_resume_outside_tokio() {
+        let repo = KeeperRepository::open_in_memory(Some("icloud-sync-resume")).unwrap();
+        let now = Arc::new(AtomicI64::new(1_798_000_000_000));
+        let h = make_multi_harness(Arc::new(Mutex::new(repo)), now, None);
+        let account = h.multi.add_account("恢复排期").unwrap();
+        let worker = h.multi.get_worker(&account.account_id).unwrap();
+        h.multi.set_draining(true);
+        h.multi.start_scheduler();
+        assert!(!worker.scheduler_running.load(Ordering::SeqCst));
+
+        let multi = Arc::clone(&h.multi);
+        std::thread::spawn(move || multi.set_draining(false))
+            .join()
+            .unwrap();
+        assert!(worker.scheduler_running.load(Ordering::SeqCst));
+        h.multi.shutdown().await;
         let _ = std::fs::remove_dir_all(&h.dir);
     }
 
@@ -9297,6 +9422,160 @@ mod tests {
         );
 
         h.multi.shutdown().await;
+        let _ = std::fs::remove_dir_all(&h.dir);
+    }
+
+    #[tokio::test]
+    async fn icloud_proxy_binding_is_per_account_for_login_automatic_create_and_bulk_delete() {
+        let now = Arc::new(AtomicI64::new(1_798_300_000_000));
+        let repo = Arc::new(Mutex::new(
+            KeeperRepository::open_in_memory(Some("icloud-proxy")).unwrap(),
+        ));
+        let h = make_multi_harness(Arc::clone(&repo), Arc::clone(&now), None);
+        let mut store = repo.lock().unwrap().read_proxy_store().unwrap();
+        for (index, id) in ["node-a", "node-b", "disabled"].into_iter().enumerate() {
+            store.nodes.push(crate::network::StoredProxyNode {
+                id: id.into(),
+                sort_order: index as i32,
+                name: id.into(),
+                custom_name: None,
+                source_id: None,
+                port_slot: Some(index as u32),
+                raw: json!({"type":"http", "server":"127.0.0.1", "port":8080}),
+                enabled: id != "disabled",
+                missing: false,
+                direct_outbound: false,
+            });
+        }
+        repo.lock().unwrap().write_proxy_store(&store).unwrap();
+        let manager = &h.multi;
+        for invalid in ["disabled", "deleted", "  "] {
+            assert!(manager
+                .add_account_with_options("无效", None, Some(invalid))
+                .is_err());
+        }
+        let a = manager
+            .add_account_with_options("账号 A", Some("global"), Some("node-a"))
+            .unwrap();
+        let b = manager.add_account("账号 B").unwrap();
+        let mut cfg = json!({
+            "enabled": true, "mode": "single", "intervalMinutes": 1, "label": "G",
+            "networkMode": "direct"
+        });
+        // 旧客户端只更新申请策略时保留绑定。
+        manager.save_config(&a.account_id, &cfg).unwrap();
+        assert_eq!(
+            load_account_stored_data(&repo, &a.account_id)
+                .parsed_config()
+                .proxy_id
+                .as_deref(),
+            Some("node-a")
+        );
+        cfg["proxyId"] = json!("disabled");
+        assert!(manager.save_config(&b.account_id, &cfg).is_err());
+        cfg["proxyId"] = json!("node-b");
+        manager.save_config(&b.account_id, &cfg).unwrap();
+        {
+            let db = repo.lock().unwrap();
+            assert_eq!(
+                db.list_referenced_proxy_ids(&store.network).unwrap(),
+                HashSet::from(["node-a".into(), "node-b".into()])
+            );
+            assert_eq!(
+                db.binding_labels_for_proxy("node-a", &store.network)
+                    .unwrap(),
+                ["iCloud 账号「账号 A」"]
+            );
+        }
+
+        manager.open(&a.account_id, None).await.unwrap();
+        let err = manager.save_config(&a.account_id, &cfg).unwrap_err();
+        assert!(err.message.contains("出口节点"));
+        manager.sync(&a.account_id, None).await.unwrap();
+        manager.close(&a.account_id).await.unwrap();
+        manager.sync(&b.account_id, None).await.unwrap();
+        let remote_a = Arc::clone(&h.remotes.lock().unwrap()[&a.account_id]);
+        let remote_b = Arc::clone(&h.remotes.lock().unwrap()[&b.account_id]);
+        // 让两个模拟账号分别申请 new-1 和 new-2，随后一次跨账号删除。
+        remote_b.lock().unwrap().creates = 1;
+        now.fetch_add(61_000, Ordering::SeqCst);
+        manager.tick_account(&a.account_id).await.unwrap();
+        manager.create(&b.account_id, None).await.unwrap();
+        manager
+            .delete(
+                &["new-1@icloud.com".into(), "new-2@icloud.com".into()],
+                Some(false),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        for (remote, node, headed) in [(&remote_a, "node-a", true), (&remote_b, "node-b", false)] {
+            let r = remote.lock().unwrap();
+            assert_eq!(r.deletes.len(), 1);
+            assert_eq!(
+                r.launch_routes,
+                [
+                    (headed, Some(node.into())),
+                    (false, Some(node.into())),
+                    (false, Some(node.into()))
+                ]
+            );
+        }
+
+        // 订阅不再包含节点时，保留失效记录，启动失败且不能落回直连。
+        store.nodes.retain(|n| n.id != "node-a");
+        repo.lock().unwrap().write_proxy_store(&store).unwrap();
+        assert!(repo
+            .lock()
+            .unwrap()
+            .read_proxy_store()
+            .unwrap()
+            .nodes
+            .iter()
+            .any(|n| n.id == "node-a" && n.missing && !n.enabled));
+        let binding = load_account_stored_data(&repo, &a.account_id).parsed_config();
+        let cancel = CancellationToken::new();
+        let failed = manager
+            .launcher
+            .prepare_icloud_spec(
+                &a.account_id,
+                (&a.profile_rel, None),
+                &binding,
+                true,
+                None,
+                &cancel,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(failed.code, codes::PROXY_UNAVAILABLE);
+
+        cfg["proxyId"] = Value::Null;
+        manager.save_config(&a.account_id, &cfg).unwrap();
+        let direct = load_account_stored_data(&repo, &a.account_id).parsed_config();
+        assert!(direct.proxy_id.is_none());
+        let spec = manager
+            .launcher
+            .prepare_icloud_spec(
+                &a.account_id,
+                (&a.profile_rel, None),
+                &direct,
+                false,
+                None,
+                &cancel,
+            )
+            .await
+            .unwrap();
+        let args = crate::browser::launcher::build_interactive_args(&spec, 9222);
+        assert!(!args.iter().any(|arg| arg.contains("proxy")));
+        assert_eq!(
+            repo.lock()
+                .unwrap()
+                .list_referenced_proxy_ids(&store.network)
+                .unwrap(),
+            HashSet::from(["node-b".into()])
+        );
+        manager.shutdown().await;
         let _ = std::fs::remove_dir_all(&h.dir);
     }
 

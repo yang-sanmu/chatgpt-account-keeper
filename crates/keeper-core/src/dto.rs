@@ -1358,6 +1358,9 @@ pub struct IcloudConfigDto {
     pub network_mode: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "specta", specta(optional))]
+    pub proxy_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "specta", specta(optional))]
     pub site: Option<String>,
 }
 
@@ -1440,6 +1443,9 @@ pub struct IcloudAccountCreateInput {
     #[serde(default)]
     #[cfg_attr(feature = "specta", specta(optional))]
     pub site: Option<String>,
+    #[serde(default)]
+    #[cfg_attr(feature = "specta", specta(optional))]
+    pub proxy_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

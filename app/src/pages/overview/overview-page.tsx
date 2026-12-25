@@ -145,7 +145,7 @@ export function OverviewPage() {
           <div className="flex items-center gap-3">
             <div className="flex items-center gap-2 text-xs">
               <Clock className="size-4 text-muted" />
-              <span className="text-secondary">调度器:</span>
+              <span className="text-secondary">ChatGPT 调度:</span>
               <StatusDot
                 status={running ? "ok" : "disabled"}
                 label={running ? "运行中" : "已停止"}

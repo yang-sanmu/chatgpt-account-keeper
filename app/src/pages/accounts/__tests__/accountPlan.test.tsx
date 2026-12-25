@@ -6,7 +6,7 @@ import { __advanceTickForTests } from "@/lib/useTick";
 import { makeAccount, makeBootstrap, makeOperation, tauri } from "@/test/harness";
 import { __resetKeeperStoreForTests, useKeeperStore } from "@/store/keeperStore";
 import { AccountCard } from "../account-card";
-import { AccountsPage } from "../accounts-page";
+import { AccountsContent } from "../accounts-page";
 import { BulkActionBar } from "../bulk-action-bar";
 
 beforeEach(async () => {
@@ -40,7 +40,7 @@ it("一键和批量查优惠调用优惠接口，显示资格并只重试优惠�
     id: "interrupted-promo", kind: "account-promo-check", state: "cancelled", message: "Agent 正在退出",
   }));
   useKeeperStore.getState().selectAccounts(["two"]);
-  render(<TooltipProvider><AccountsPage /></TooltipProvider>);
+  render(<TooltipProvider><AccountsContent /></TooltipProvider>);
   fireEvent.click(screen.getByRole("button", { name: "一键查优惠" }));
   const oneClick = within(screen.getByRole("dialog", { name: "一键查优惠" }));
   expect(oneClick.getByText("上次任务已中断，可重新开始。")).toBeVisible();
@@ -98,7 +98,7 @@ it("巡检支持筛选范围、指定节点、实时进度及关闭后重试上�
   }));
   useKeeperStore.getState().selectAccounts(["two"]);
   useKeeperStore.getState().setAccountFilter({ keyword: "可见账号" });
-  render(<TooltipProvider><AccountsPage /></TooltipProvider>);
+  render(<TooltipProvider><AccountsContent /></TooltipProvider>);
 
   fireEvent.click(screen.getByRole("button", { name: "一键巡检" }));
   const oneClick = within(screen.getByRole("dialog", { name: "一键巡检" }));
@@ -212,7 +212,7 @@ it("Token 状态下拉支持同时勾选多项，到期后刷新筛选结果", a
       makeAccount({ id: "unknown", gptName: "到期未知账号", hasAccessToken: true, accessTokenExpiresAt: null }),
     ] }));
     const user = userEvent.setup();
-    render(<TooltipProvider><AccountsPage /></TooltipProvider>);
+    render(<TooltipProvider><AccountsContent /></TooltipProvider>);
 
     await user.click(screen.getByRole("button", { name: "Token 状态" }));
     const missing = screen.getByRole("menuitemcheckbox", { name: "无 Token" });

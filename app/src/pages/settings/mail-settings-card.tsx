@@ -293,7 +293,7 @@ export function MailSettingsCard() {
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
-              <SelectItem value="follow">跟随全局 Headless</SelectItem>
+              <SelectItem value="follow">跟随上方无头模式</SelectItem>
               <SelectItem value="headless">后台静默（无头）</SelectItem>
               <SelectItem value="headed">弹出可见窗口</SelectItem>
             </SelectContent>

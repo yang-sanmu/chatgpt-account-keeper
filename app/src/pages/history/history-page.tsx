@@ -1,5 +1,4 @@
 import * as React from "react";
-import { Page, PageHeader } from "@/components/layout/page";
 import { useKeeperStore } from "@/store/keeperStore";
 import { useAccountLabeler } from "@/store/selectors";
 import { useAccountHistory } from "@/store/useAccountHistory";
@@ -19,7 +18,7 @@ import { RelativeTime } from "@/components/ui/relative-time";
 import { notify } from "@/lib/notify";
 import { cn } from "@/lib/utils";
 
-export function HistoryPage() {
+export function HistoryContent() {
   const historyAccounts = useKeeperStore((s) => s.historyAccounts);
   const historyFocusAccountId = useKeeperStore((s) => s.historyFocusAccountId);
   const refreshHistoryAccounts = useKeeperStore((s) => s.refreshHistoryAccounts);
@@ -91,23 +90,22 @@ export function HistoryPage() {
   const newestEntry = entries.length > 0 ? entries[0] : null;
 
   return (
-    <Page>
-      <PageHeader
-        title="对话历史"
-        description="查看各个账号与 ChatGPT 的对话记录与巡检细节"
-        actions={
-          <Button
-            variant="outline"
-            size="sm"
-            onClick={handleRefresh}
-            disabled={refreshing || loading}
-          >
-            <RefreshCw className={cn("mr-1.5 size-3.5", (refreshing || loading) && "animate-spin")} />
-            刷新
-          </Button>
-        }
-      />
-      <div className="flex gap-6 h-full min-h-0">
+    <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+      <div className="mb-4 flex shrink-0 flex-wrap items-center justify-between gap-3">
+        <p className="text-xs text-secondary">
+          查看各个账号与 ChatGPT 的对话记录与巡检细节
+        </p>
+        <Button
+          variant="outline"
+          size="sm"
+          onClick={handleRefresh}
+          disabled={refreshing || loading}
+        >
+          <RefreshCw className={cn("mr-1.5 size-3.5", (refreshing || loading) && "animate-spin")} />
+          刷新
+        </Button>
+      </div>
+      <div className="flex flex-1 min-h-0 gap-6">
         {/* Left pane: Accounts */}
         <div className="w-80 shrink-0 flex flex-col border border-subtle rounded-panel bg-panel overflow-hidden">
           {/* Header & Filter Controls */}
@@ -254,6 +252,6 @@ export function HistoryPage() {
           </ScrollArea>
         </div>
       </div>
-    </Page>
+    </div>
   );
 }

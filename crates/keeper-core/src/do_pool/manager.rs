@@ -2219,7 +2219,7 @@ impl KeeperCore {
         }
 
         if input.auto_import_proxies && !ready_refs.is_empty() {
-            logger.progress("导入代理", "正在将就绪实例导入本程序「分组与代理」", 0.9);
+            logger.progress("导入代理", "正在将就绪实例导入本程序「代理节点」", 0.9);
             match self
                 .execute_do_import_proxies(
                     DoPoolImportProxiesInput {
@@ -2234,7 +2234,7 @@ impl KeeperCore {
             {
                 Ok(r) => logger.log(
                     &format!(
-                        "✓ 已导入本程序「分组与代理」：新增 {}，更新 {}，跳过 {}",
+                        "✓ 已导入本程序「代理节点」：新增 {}，更新 {}，跳过 {}",
                         r.added, r.updated, r.skipped
                     ),
                     "info",
@@ -3063,7 +3063,7 @@ impl KeeperCore {
             )
             .await?;
             logger.log(
-                "✓ 已同步更新本程序「分组与代理」并保留原分组/窗口绑定",
+                "✓ 已同步更新本程序「代理节点」并保留原分组/窗口绑定",
                 "info",
             );
         }
@@ -3094,7 +3094,7 @@ impl KeeperCore {
             move |core, logger, cancel| async move {
                 let res = core.execute_do_import_proxies(input, None, &cancel).await?;
                 let summary = format!(
-                    "已导入本程序「分组与代理」：新增 {}，更新 {}，跳过 {}",
+                    "已导入本程序「代理节点」：新增 {}，更新 {}，跳过 {}",
                     res.added, res.updated, res.skipped
                 );
                 logger.log(&format!("✓ {summary}"), "info");

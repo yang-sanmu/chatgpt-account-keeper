@@ -2,7 +2,7 @@
 
 Effective date: 2026-12-21
 
-ChatGPT Account Keeper is a local desktop application. The project maintainer does not operate a telemetry, analytics, account, or synchronization service for the application and does not receive your application data.
+Doppel (formerly ChatGPT Account Keeper) is a local desktop application. The project maintainer does not operate a telemetry, analytics, account, or synchronization service for the application and does not receive your application data.
 
 ## Data stored locally
 

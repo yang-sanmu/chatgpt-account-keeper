@@ -1,7 +1,7 @@
 [package]
 name = "keeper-core"
 version = "0.3.3"
-description = "ChatGPT Account Keeper 核心业务与存储库"
+description = "Doppel 核心业务与存储库"
 authors = ["yang-sanmu"]
 license = "AGPL-3.0-only"
 edition = "2021"

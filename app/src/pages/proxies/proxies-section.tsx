@@ -578,7 +578,7 @@ export function ProxiesSection() {
             <DialogTitle>删除自定义节点</DialogTitle>
             <DialogDescription>
               {referencedGroups.length
-                ? "该节点正被分组使用，请先修改这些分组的代理出口：" + referencedGroups.map((g) => g.name).join("、")
+                ? "该节点正被账号分组使用，请先在「ChatGPT → 账号分组」修改这些分组的代理出口：" + referencedGroups.map((g) => g.name).join("、")
                 : "确认删除节点“" + (editing?.node.name ?? "") + "”？"}
             </DialogDescription>
           </DialogHeader>

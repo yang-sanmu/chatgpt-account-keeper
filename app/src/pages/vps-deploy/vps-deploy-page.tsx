@@ -192,7 +192,7 @@ const VpsCard = memo(function VpsCard({
         </Button>
         {(n.vlessId || n.hy2Id) && (
           <Button variant="ghost" size="sm" onClick={() => setNav("proxies")}>
-            分组与代理
+            代理节点
           </Button>
         )}
       </div>
@@ -206,7 +206,7 @@ function ImportDialog({ node, close }: { node: VpsNode; close: () => void }) {
   const [hy2, setHy2] = useState(true);
   return (
     <Confirm
-      title={"导入 " + node.config.tag + " 到分组与代理"}
+      title={"导入 " + node.config.tag + " 到代理节点"}
       label={replaceSource ? "确认接管原分组" : "确认导入"}
       onCancel={close}
       onConfirm={async () => {

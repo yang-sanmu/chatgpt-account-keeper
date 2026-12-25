@@ -223,6 +223,8 @@ export function useNav() {
     useShallow((state) => ({
       nav: state.nav,
       setNav: state.setNav,
+      gptTab: state.gptTab,
+      setGptTab: state.setGptTab,
       collapsed: state.sidebarCollapsed,
       toggleSidebar: state.toggleSidebar,
     }))

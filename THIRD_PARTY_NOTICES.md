@@ -1,6 +1,6 @@
 # Third-Party Notices
 
-ChatGPT Account Keeper is licensed under GNU AGPL-3.0-only. The AGPL does not replace the licenses of the independent components listed below.
+Doppel (formerly ChatGPT Account Keeper) is licensed under GNU AGPL-3.0-only. The AGPL does not replace the licenses of the independent components listed below.
 
 Exact dependency versions are recorded in the workspace `Cargo.lock` (Rust core and Tauri shell), `app/package-lock.json` (bundled frontend assets), and `build/runtime-versions.json` (pinned `mihomo` binary).
 

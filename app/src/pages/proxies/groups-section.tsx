@@ -22,8 +22,13 @@ export function GroupsSection() {
 
   return (
     <div className="space-y-4">
-      <div className="flex items-center justify-between">
-        <h2 className="text-lg font-semibold tracking-tight text-primary">账号分组</h2>
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="space-y-0.5">
+          <h2 className="text-lg font-semibold tracking-tight text-primary">账号分组</h2>
+          <p className="text-xs text-secondary">
+            将 ChatGPT 账号绑定到指定代理节点，并统一时区与语言环境
+          </p>
+        </div>
         <Button onClick={() => setDialogState({ mode: "create" })} variant="default" size="sm">
           <Plus className="size-4 mr-2" />
           新建分组

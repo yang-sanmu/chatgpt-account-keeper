@@ -3,7 +3,7 @@ import { beforeEach, expect, it, vi } from "vitest";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { makeAccount, makeBootstrap, makeOperation, tauri } from "@/test/harness";
 import { __resetKeeperStoreForTests, useKeeperStore } from "@/store/keeperStore";
-import { AccountsPage } from "../accounts-page";
+import { AccountsContent } from "../accounts-page";
 import { MailSettingsCard } from "../../settings/mail-settings-card";
 
 const DEFAULT_MAIL_SETTINGS = {
@@ -39,7 +39,7 @@ it("一键巡检弹窗支持勾选遇到 401/失效自动重登并透传 autoRel
   );
   tauri.onMethod("accounts.inspect", call);
 
-  render(<TooltipProvider><AccountsPage /></TooltipProvider>);
+  render(<TooltipProvider><AccountsContent /></TooltipProvider>);
   fireEvent.click(screen.getByRole("button", { name: "一键巡检" }));
 
   const dialog = within(screen.getByRole("dialog", { name: "一键巡检" }));
@@ -65,7 +65,7 @@ it("工具栏一键自动重登优先筛选 401/失效账号并支持窗口模�
   );
   tauri.onMethod("accounts.relogin", reloginCall);
 
-  render(<TooltipProvider><AccountsPage /></TooltipProvider>);
+  render(<TooltipProvider><AccountsContent /></TooltipProvider>);
   const reloginBtn = screen.getByRole("button", { name: /自动重登 \(1\)/ });
   fireEvent.click(reloginBtn);
 
@@ -93,7 +93,7 @@ it("卡片凭据弹窗保存邮箱/密码/TOTP 后调用 accounts.setCredentials
   }));
   tauri.onMethod("accounts.setCredentials", setCreds);
 
-  render(<TooltipProvider><AccountsPage /></TooltipProvider>);
+  render(<TooltipProvider><AccountsContent /></TooltipProvider>);
   const [firstCredBtn] = screen.getAllByRole("button", { name: "登录凭据" });
   expect(firstCredBtn).toBeDefined();
   if (!firstCredBtn) throw new Error("missing credential button");
@@ -161,7 +161,7 @@ it("延迟返回的 mail.getSettings 不会覆盖用户在巡检弹窗中手动�
   );
   tauri.onMethod("accounts.inspect", inspectCall);
 
-  render(<TooltipProvider><AccountsPage /></TooltipProvider>);
+  render(<TooltipProvider><AccountsContent /></TooltipProvider>);
   fireEvent.click(screen.getByRole("button", { name: "一键巡检" }));
 
   const dialog = within(screen.getByRole("dialog", { name: "一键巡检" }));

@@ -6,12 +6,10 @@ import { TooltipProvider } from "@/components/ui/tooltip";
 import { GlobalOverlays } from "@/components/overlays";
 import { AppShell } from "@/components/layout/app-shell";
 import { PagePlaceholder } from "@/pages/placeholder";
-import { AccountsPage } from "@/pages/accounts/accounts-page";
+import { ChatGptPage } from "@/pages/chatgpt/chatgpt-page";
 import { OverviewPage } from "@/pages/overview/overview-page";
 import { OperationsPage } from "@/pages/operations/operations-page";
-import { HistoryPage } from "@/pages/history/history-page";
 import { ProxiesPage } from "@/pages/proxies/proxies-page";
-import { ConversationsPage } from "@/pages/conversations/conversations-page";
 import { ProfilesPage } from "@/pages/profiles/profiles-page";
 import { SettingsPage } from "@/pages/settings/settings-page";
 import { VpsDeployPage } from "@/pages/vps-deploy/vps-deploy-page";
@@ -175,26 +173,22 @@ function AppContent() {
     <AppShell>
       {nav === "overview" ? (
         <OverviewPage />
-      ) : nav === "accounts" ? (
-        <AccountsPage />
+      ) : nav === "operations" ? (
+        <OperationsPage />
+      ) : nav === "chatgpt" ? (
+        <ChatGptPage />
       ) : nav === "temporaryWindows" ? (
         <TemporaryWindowsPage />
       ) : nav === "icloud" ? (
         <IcloudPage />
-      ) : nav === "operations" ? (
-        <OperationsPage />
-      ) : nav === "history" ? (
-        <HistoryPage />
-      ) : nav === "proxies" ? (
-        <ProxiesPage />
       ) : nav === "vpsDeploy" ? (
         <VpsDeployPage />
       ) : nav === "doPool" ? (
         <DoPoolPage />
+      ) : nav === "proxies" ? (
+        <ProxiesPage />
       ) : nav === "network" ? (
         <NetworkPage />
-      ) : nav === "conversations" ? (
-        <ConversationsPage />
       ) : nav === "profiles" ? (
         <ProfilesPage />
       ) : nav === "settings" ? (

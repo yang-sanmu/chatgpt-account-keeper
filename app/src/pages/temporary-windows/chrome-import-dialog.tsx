@@ -707,7 +707,7 @@ export function ChromeImportDialog({
 
                   {usableNodes.length === 0 && (
                     <div className="rounded-control border border-warn/50 bg-warn-soft/40 px-3 py-2 text-xs text-warn">
-                      暂无可用出口节点，请先在「分组与代理」页面导入并启用节点。
+                      暂无可用出口节点，请先在「代理节点」页面导入并启用节点。
                     </div>
                   )}
 

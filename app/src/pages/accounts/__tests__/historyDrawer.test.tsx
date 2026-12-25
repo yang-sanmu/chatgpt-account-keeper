@@ -19,25 +19,28 @@ beforeEach(async () => {
   tauri.emitBootstrap(
     makeBootstrap({ accounts: [makeAccount({ id: "acc-1" }), makeAccount({ id: "acc-2" })] })
   );
-  store().setNav("accounts");
+  store().setNav("chatgpt");
+  store().setGptTab("accounts");
 });
 
 describe("历史抽屉", () => {
-  it("打开抽屉不改变当前页面", () => {
+  it("打开抽屉不改变当前页面与子标签", () => {
     store().openHistoryDrawer("acc-1");
 
     expect(store().historyDrawerAccountId).toBe("acc-1");
-    expect(store().nav).toBe("accounts");
+    expect(store().nav).toBe("chatgpt");
+    expect(store().gptTab).toBe("accounts");
   });
 
   it("抽屉与历史页的选中项互不影响", () => {
     // 两个字段刻意分开：合成一个会让「在账号页看一眼」把历史页的选中项也换掉，
     // 用户下次进历史页时看到的不是他上次留下的那个账号。
     store().openHistoryFor("acc-2");
-    expect(store().nav).toBe("history");
+    expect(store().nav).toBe("chatgpt");
+    expect(store().gptTab).toBe("history");
     expect(store().historyFocusAccountId).toBe("acc-2");
 
-    store().setNav("accounts");
+    store().setGptTab("accounts");
     store().openHistoryDrawer("acc-1");
 
     expect(store().historyDrawerAccountId).toBe("acc-1");
@@ -49,7 +52,8 @@ describe("历史抽屉", () => {
     store().closeHistoryDrawer();
 
     expect(store().historyDrawerAccountId).toBeNull();
-    expect(store().nav).toBe("accounts");
+    expect(store().nav).toBe("chatgpt");
+    expect(store().gptTab).toBe("accounts");
   });
 
   it("卡片拿到的 openHistory 开的是抽屉，不是跳转", () => {
@@ -60,6 +64,7 @@ describe("历史抽屉", () => {
     result.current.openHistory("acc-2");
 
     expect(store().historyDrawerAccountId).toBe("acc-2");
-    expect(store().nav, "点历史按钮不该把用户从账号页赶走").toBe("accounts");
+    expect(store().nav, "点历史按钮不该把用户从 ChatGPT 页面赶走").toBe("chatgpt");
+    expect(store().gptTab, "点历史按钮不该把用户从账号子标签切走").toBe("accounts");
   });
 });

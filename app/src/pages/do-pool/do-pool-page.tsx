@@ -845,7 +845,7 @@ export function DoPoolPage() {
                     variant="ghost"
                     onClick={() => setNav("proxies")}
                   >
-                    前往分组与代理
+                    前往代理节点
                   </Button>
                 </div>
               </div>
@@ -1242,7 +1242,7 @@ export function DoPoolPage() {
             />
           )}
           <Check
-            label="自动清理本程序「分组与代理」中对应且未被引用的导入节点"
+            label="自动清理本程序「代理节点」中对应且未被引用的导入节点"
             checked={downConfirm.removeImportedProxies}
             set={(removeImportedProxies) =>
               setDownConfirm((p) => (p ? { ...p, removeImportedProxies } : null))
@@ -1255,8 +1255,8 @@ export function DoPoolPage() {
         <Confirm
           title={
             selectedDropletRefs.length > 0
-              ? `导入选中的 ${selectedDropletRefs.length} 台 DO 节点到「分组与代理」`
-              : `导入全部 ${poolDroplets.length} 台运行中 DO 节点到「分组与代理」`
+              ? `导入选中的 ${selectedDropletRefs.length} 台 DO 节点到「代理节点」`
+              : `导入全部 ${poolDroplets.length} 台运行中 DO 节点到「代理节点」`
           }
           label="确认导入"
           onCancel={() => setImportProxyConfirm(null)}
@@ -1274,7 +1274,7 @@ export function DoPoolPage() {
           }}
         >
           <p>
-            客户端 VLESS（及可选 Hy2）连接配置将以自定义节点方式导入本程序「分组与代理」，供账号/临时窗口直接使用；后续一键停费销毁时会自动清理未被引用的关联节点。
+            客户端 VLESS（及可选 Hy2）连接配置将以自定义节点方式导入本程序「代理节点」，供账号/临时窗口直接使用；后续一键停费销毁时会自动清理未被引用的关联节点。
           </p>
           <Check
             label="同时导入 Hysteria2 节点（默认仅导入 VLESS-Reality）"

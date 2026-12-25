@@ -20,9 +20,20 @@ pub const TRAY_ACTION_EVENT: &str = "keeper://tray-action";
 
 pub fn build(app: &AppHandle) -> tauri::Result<Arc<TrayHandles>> {
     let show = MenuItem::with_id(app, "show", "打开管理界面", true, None::<&str>)?;
-    let start_scheduler =
-        MenuItem::with_id(app, "scheduler-start", "启动调度", true, None::<&str>)?;
-    let stop_scheduler = MenuItem::with_id(app, "scheduler-stop", "停止调度", false, None::<&str>)?;
+    let start_scheduler = MenuItem::with_id(
+        app,
+        "scheduler-start",
+        "启动 ChatGPT 调度",
+        true,
+        None::<&str>,
+    )?;
+    let stop_scheduler = MenuItem::with_id(
+        app,
+        "scheduler-stop",
+        "停止 ChatGPT 调度",
+        false,
+        None::<&str>,
+    )?;
     let check_update = MenuItem::with_id(app, "check-update", "检查更新", true, None::<&str>)?;
     let exit_all = MenuItem::with_id(app, "exit-all", "退出全部", true, None::<&str>)?;
 
@@ -51,7 +62,7 @@ pub fn build(app: &AppHandle) -> tauri::Result<Arc<TrayHandles>> {
                 .cloned()
                 .ok_or_else(|| tauri::Error::AssetNotFound("托盘图标缺失".into()))?,
         )
-        .tooltip("ChatGPT Account Keeper · 调度已停止")
+        .tooltip("Doppel · ChatGPT 调度已停止")
         .menu(&menu)
         // 左键直接激活窗口，不弹菜单。菜单走右键。
         .show_menu_on_left_click(false)
@@ -108,9 +119,9 @@ pub fn apply_scheduler_state(
     handles.stop_scheduler.set_enabled(running)?;
     if let Some(tray) = app.tray_by_id("keeper-tray") {
         tray.set_tooltip(Some(if running {
-            "ChatGPT Account Keeper · 调度运行中"
+            "Doppel · ChatGPT 调度运行中"
         } else {
-            "ChatGPT Account Keeper · 调度已停止"
+            "Doppel · ChatGPT 调度已停止"
         }))?;
     }
     Ok(())

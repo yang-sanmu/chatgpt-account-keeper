@@ -1,5 +1,5 @@
 import * as React from "react";
-import { Page, PageHeader, PageBody } from "@/components/layout/page";
+import { PageBody } from "@/components/layout/page";
 import { useKeeperStore } from "@/store/keeperStore";
 import { useVisibleAccounts, useAccountFilter } from "@/store/selectors";
 import { EmptyState } from "@/components/ui/empty-state";
@@ -15,7 +15,7 @@ import { AccountCredentialsDialog } from "./account-credentials-dialog";
 import { Users, SearchX } from "lucide-react";
 import { shortId } from "@/lib/format";
 
-export function AccountsPage() {
+export function AccountsContent() {
   const visibleAccounts = useVisibleAccounts();
   const accountIds = useKeeperStore((s) => s.accountIds);
   const { reset: resetFilters } = useAccountFilter();
@@ -68,12 +68,7 @@ export function AccountsPage() {
     .map((a) => a.effective.id);
 
   return (
-    <Page>
-      <PageHeader 
-        title="账号" 
-        description="管理并监控所有 ChatGPT 账号的轮换与登录状态"
-      />
-      
+    <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
       <AccountsToolbar onCreateClick={() => setCreateOpen(true)}
         canInspect={accountIds.length > 0}
         onInspect={() => setCheckTarget({ title: "一键巡检", kind: "inspection", ids: visibleIds, scope: "filtered" })}
@@ -162,6 +157,6 @@ export function AccountsPage() {
       />
 
       <AccountHistoryDrawer />
-    </Page>
+    </div>
   );
 }

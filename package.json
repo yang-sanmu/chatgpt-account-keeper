@@ -1,7 +1,7 @@
 {
-  "name": "chatgpt-account-keeper",
+  "name": "doppel",
   "private": true,
-  "description": "多 ChatGPT 网页账号会话管理与定时对话工具（单进程 Rust + Tauri）",
+  "description": "Doppel 本地多工具桌面工作台（单进程 Rust + Tauri）",
   "license": "AGPL-3.0-only",
   "type": "module"
 }

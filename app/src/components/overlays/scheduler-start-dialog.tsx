@@ -26,7 +26,7 @@ export function SchedulerStartDialog() {
           <AlertDialogTitle>启动调度，并在以后自动启动吗？</AlertDialogTitle>
           <AlertDialogDescription>
             仅本次启动不会修改设置。选择“以后自动启动”后，应用启动并完成核心初始化时会自动开始调度；
-            可在“设置 → 桌面偏好”中关闭“启动后自动开始调度”。
+            可在“ChatGPT → 配置”中关闭“启动后自动开始调度”。
           </AlertDialogDescription>
         </AlertDialogHeader>
         <AlertDialogFooter className="gap-2 sm:gap-0">

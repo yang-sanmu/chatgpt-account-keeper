@@ -114,18 +114,23 @@ import {
 import { normalizeProfileScan, normalizeScheduler } from "./normalize";
 import { applyAccountProfileRemoval, applyProfileOperation } from "./profileUpdates";
 
-export type NavKey =
-  | "icloud"
-  | "temporaryWindows"
-  | "overview"
+export type GptSubTab =
   | "accounts"
-  | "operations"
+  | "groups"
+  | "conversations"
   | "history"
-  | "proxies"
+  | "settings";
+
+export type NavKey =
+  | "overview"
+  | "operations"
+  | "chatgpt"
+  | "temporaryWindows"
+  | "icloud"
   | "vpsDeploy"
   | "doPool"
+  | "proxies"
   | "network"
-  | "conversations"
   | "profiles"
   | "settings";
 
@@ -239,6 +244,7 @@ interface KeeperState {
 
   // --- 界面外壳 ---
   nav: NavKey;
+  gptTab: GptSubTab;
   sidebarCollapsed: boolean;
   login: LoginSession | null;
   updateDialog: UpdateDialogState;
@@ -261,6 +267,7 @@ interface KeeperActions {
   teardown: () => void;
 
   setNav: (nav: NavKey) => void;
+  setGptTab: (tab: GptSubTab) => void;
   setTemporaryWindowActiveGroup: (groupKey: string) => void;
   toggleSidebar: () => void;
   openHistoryFor: (accountId: string) => void;
@@ -380,6 +387,7 @@ const INITIAL_STATE: KeeperState = {
   profileScanFailed: false,
 
   nav: "overview",
+  gptTab: "accounts",
   sidebarCollapsed: false,
   login: null,
   updateDialog: { open: false, status: null, installing: false },
@@ -1266,9 +1274,24 @@ export const useKeeperStore = create<KeeperStore>()((set, get) => {
     },
 
     // ------------------------------------------------------------ 界面外壳
-    setNav: (nav) => set({ nav }),
+    setNav: (nav) =>
+      set((state) => ({
+        nav,
+        historyDrawerAccountId: nav === "chatgpt" ? state.historyDrawerAccountId : null,
+      })),
+    setGptTab: (gptTab) =>
+      set((state) => ({
+        gptTab,
+        historyDrawerAccountId: gptTab === "accounts" ? state.historyDrawerAccountId : null,
+      })),
     toggleSidebar: () => set((state) => ({ sidebarCollapsed: !state.sidebarCollapsed })),
-    openHistoryFor: (accountId) => set({ nav: "history", historyFocusAccountId: accountId }),
+    openHistoryFor: (accountId) =>
+      set({
+        nav: "chatgpt",
+        gptTab: "history",
+        historyFocusAccountId: accountId,
+        historyDrawerAccountId: null,
+      }),
     openHistoryDrawer: (accountId) => set({ historyDrawerAccountId: accountId }),
     closeHistoryDrawer: () => set({ historyDrawerAccountId: null }),
 

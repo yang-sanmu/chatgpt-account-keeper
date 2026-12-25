@@ -211,7 +211,7 @@ pub(crate) fn render_clash_override_script(
     };
 
     let script = format!(
-        r#"// 由 ChatGPT Account Keeper · DO 节点池自动生成（仅含客户端凭据，不含服务端私钥）
+        r#"// 由 Doppel · DO 节点池自动生成（仅含客户端凭据，不含服务端私钥）
 function main(config) {{
   // ====== DO 节点池公网 IP 列表（可直接手动增删或通过客户端一键同步） ======
   const poolIPs = [

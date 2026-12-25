@@ -158,7 +158,7 @@ export function AccountCheckDialog({ title, kind, ids, scope, onClose }: Account
             <div className="space-y-1.5">
               <Label htmlFor="account-check-node">{inspection ? "本次巡检使用的节点" : relogin ? "本次重登使用的节点" : "查询节点"}</Label>
               <SearchableSelect id="account-check-node" label="选择节点" options={options} value={proxyId} onValueChange={setProxyId} />
-              {options.length === 0 && <p className="text-sm text-muted">请先在代理管理中启用可用节点。</p>}
+              {options.length === 0 && <p className="text-sm text-muted">请先在「代理节点」中启用可用节点。</p>}
             </div>
           )}
           {inspection && (
@@ -198,7 +198,7 @@ export function AccountCheckDialog({ title, kind, ids, scope, onClose }: Account
                   value={reloginWindow}
                   onChange={(event) => setReloginWindow(event.target.value as "default" | "headless" | "headed")}
                 >
-                  <option value="default">跟随设置页默认模式</option>
+                  <option value="default">跟随「ChatGPT → 配置」默认模式</option>
                   <option value="headless">后台静默（无头）</option>
                   <option value="headed">弹出可见窗口（降风控）</option>
                 </select>
@@ -214,7 +214,7 @@ export function AccountCheckDialog({ title, kind, ids, scope, onClose }: Account
             return (
               <div className="rounded-md border border-warn/40 bg-warn/10 px-3 py-2 text-xs text-warn space-y-1">
                 {!imapReady && (
-                  <p>尚未在「设置 → 接码邮箱（IMAP）」完成配置：需要邮箱验证码的账号将会提示缺失接码配置。</p>
+                  <p>尚未在「ChatGPT → 配置 → 接码邮箱（IMAP）」完成配置：需要邮箱验证码的账号将会提示缺失接码配置。</p>
                 )}
                 {missingEmailCount > 0 && (
                   <p>待处理账号中有 {missingEmailCount} 个缺少邮箱，这些账号需先在卡片凭据中补充邮箱或手动登录。</p>

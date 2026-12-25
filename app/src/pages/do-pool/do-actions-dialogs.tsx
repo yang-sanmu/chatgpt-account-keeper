@@ -264,7 +264,7 @@ export function DoUpDialog({
           <div className="space-y-2 rounded-control border border-subtle bg-sunken/50 p-3">
             <div className="text-xs font-medium text-primary">拉起就绪后自动联动</div>
             <Check
-              label="自动将就绪节点导入本程序「分组与代理」（供账号/窗口直接使用）"
+              label="自动将就绪节点导入本程序「代理节点」（供账号/窗口直接使用）"
               checked={autoImport}
               set={setAutoImport}
             />

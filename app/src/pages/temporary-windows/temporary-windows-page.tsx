@@ -1938,7 +1938,7 @@ export function TemporaryWindowsPage() {
                   />
                   {usableNodes.length === 0 && (
                     <p className="text-xs text-warn">
-                      暂无可用节点，请先在“分组与代理”页面导入并启用节点。
+                      暂无可用节点，请先在“代理节点”页面导入并启用节点。
                     </p>
                   )}
                   {!draft.liveEditOnly &&
@@ -2280,7 +2280,7 @@ export function TemporaryWindowsPage() {
               />
               {usableNodes.length === 0 && (
                 <p className="text-xs text-warn">
-                  暂无可用节点，请先在“分组与代理”页面导入并启用节点。
+                  暂无可用节点，请先在“代理节点”页面导入并启用节点。
                 </p>
               )}
             </div>

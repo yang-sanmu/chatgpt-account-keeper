@@ -1,5 +1,5 @@
 import * as React from "react";
-import { Page, PageHeader, PageBody } from "@/components/layout/page";
+import { PageBody } from "@/components/layout/page";
 import { useKeeperStore } from "@/store/keeperStore";
 import { EmptyState } from "@/components/ui/empty-state";
 import { Button } from "@/components/ui/button";
@@ -10,7 +10,7 @@ import { ConversationDialog } from "./conversation-dialog";
 import { ConversationDeleteDialog } from "./conversation-delete-dialog";
 import type { ConversationSet } from "@/ipc/types";
 
-export function ConversationsPage() {
+export function ConversationsContent() {
   const conversations = useKeeperStore((s) => s.conversations);
   const entries = Object.entries(conversations);
 
@@ -23,16 +23,16 @@ export function ConversationsPage() {
   const [deleteTarget, setDeleteTarget] = React.useState<string | null>(null);
 
   return (
-    <Page>
-      <PageHeader
-        title="会话策略"
-        description="管理对话的主题与轮数规则，分配给账号以实现不同的对话行为"
-      >
-        <Button onClick={() => setDialogState({ mode: "create" })}>
-          <Plus className="size-4 mr-2" />
+    <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+      <div className="mb-4 flex shrink-0 flex-wrap items-center justify-between gap-3">
+        <p className="text-xs text-secondary">
+          管理对话的主题与轮数规则，分配给账号以实现不同的对话行为
+        </p>
+        <Button size="sm" onClick={() => setDialogState({ mode: "create" })}>
+          <Plus className="mr-1.5 size-4" />
           新建策略
         </Button>
-      </PageHeader>
+      </div>
 
       <PageBody className="pb-20">
         {entries.length === 0 ? (
@@ -111,6 +111,6 @@ export function ConversationsPage() {
         target={deleteTarget}
         onClose={() => setDeleteTarget(null)}
       />
-    </Page>
+    </div>
   );
 }

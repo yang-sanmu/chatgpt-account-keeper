@@ -1,12 +1,12 @@
-# ChatGPT Account Keeper
+# Doppel
 
-ChatGPT 多账号的桌面管理与后台自动对话工具。每个账号使用独立的 Google Chrome Profile；应用采用单进程 Rust + Tauri 2 架构，不监听任何管理端口，也不加载任何远端页面内容。
+原名 ChatGPT Account Keeper。本地多工具桌面工作台，集成 ChatGPT 多账号管理与后台自动对话、隔离临时窗口、iCloud 隐私邮箱、VPS 自建节点与 DO 节点池编排。每个账号或隔离窗口使用独立的 Google Chrome Profile；应用采用单进程 Rust + Tauri 2 架构，不监听任何管理端口，也不加载任何远端页面内容。
 
 > Windows、Linux x64、macOS Apple Silicon/Intel 均有独立发布门禁。正式安装包仅包含单进程 Tauri 桌面程序、内置 Rust 核心（`keeper-core`）、固定版本的 `mihomo` 代理内核与选择器配置。
 
 ## 自建节点使用说明
 
-从「运行 → VPS 自建节点」进入。仅支持使用 systemd 的 Debian 11/12/13 和 Ubuntu 20.04/22.04/24.04，部署需要 root 或 sudo 权限，按向导在云安全组放行 SSH、VLESS 的 TCP 端口和 Hysteria2 的 UDP 端口。首次连接前从云控制台核对 SSH 主机公钥指纹。验机显示的是到 SSH 标识返回的总时间。启用 TUN 时需要可用的物理网卡和内置 mihomo，证书指纹只确认对端身份。
+从「工具 → VPS 自建节点」进入。仅支持使用 systemd 的 Debian 11/12/13 和 Ubuntu 20.04/22.04/24.04，部署需要 root 或 sudo 权限，按向导在云安全组放行 SSH、VLESS 的 TCP 端口和 Hysteria2 的 UDP 端口。首次连接前从云控制台核对 SSH 主机公钥指纹。验机显示的是到 SSH 标识返回的总时间。启用 TUN 时需要可用的物理网卡和内置 mihomo，证书指纹只确认对端身份。
 
 SSH 登录可选择「私钥文件（含 .pem）」，加密私钥需填写口令。已配置 `~/.ssh/config` 的用户可用「本机 SSH 配置」选择主机，或输入别名、IP。向导识别普通 `Host` 条目中的 `HostName`、`User`、`Port` 和 `IdentityFile`，支持 `~/.ssh/` 路径。未指定私钥时依次查找 `id_ed25519`、`id_ecdsa`、`id_rsa`，使用首个存在的文件。此模式不执行外部 SSH 命令，不处理跳板机、`Include`、`Match` 或 ssh-agent。部署前请核对向导显示的目标地址与用户名。
 
@@ -17,7 +17,7 @@ SSH 登录可选择「私钥文件（含 .pem）」，加密私钥需填写口�
 ## 架构
 
 ```text
-ChatGPT Account Keeper（单进程）
+Doppel（单进程）
   ├─ 桌面界面：app/          Tauri 2 · React · TypeScript（tauri-specta 强类型进程内命令与事件）
   ├─ 业务核心：crates/keeper-core  Rust · SQLite · 调度/队列/槽位 · 薄 CDP 引擎 · 进程树纳管 · IMAP/TOTP · 代理编排
   └─ 外部进程（受进程树纳管）：
@@ -40,7 +40,7 @@ ChatGPT Account Keeper（单进程）
 - 新增账号默认在登录成功后保留 Chrome 窗口，可勾选“登录成功后自动关闭浏览器”。首次登录成功会复用当前页面检查一次优惠资格，不受自动巡检优惠开关影响；勾选自动关闭时会等检查结束后再关闭。
 - 自动调度启停、持久化与重启恢复；错过任务每账号最多补跑一次并增加抖动。
 - 独立 Profile、账号锁、交互抢占后台 Headless、Chrome 并发槽与错峰启动、WAF/unknown 状态保护、Headless Chrome 身份覆盖与定时缓存清理维护。
-- 侧栏对应独立页面：总览、账号、临时窗口、iCloud 隐私邮箱、任务、分组与代理、网络配置、会话策略、Profile、历史和设置。
+- 侧栏按三层组织：工作台（总览、任务）、工具（ChatGPT、临时窗口、iCloud 隐私邮箱、VPS 自建节点、DO 节点池）、底座与系统（代理节点、网络配置、Profile、设置）。ChatGPT 模块内部集成「账号」「账号分组」「会话策略」「运行历史」「配置」五个子标签，并在顶栏集中提供调度启停控制。
 - 账号搜索/筛选/编辑/删除（支持保留、归档或永久删除对应 Profile）、分组与代理管理、会话集编辑、Profile 扫描/清理/归档/恢复/永久删除、已删除账号历史、接码邮箱自动重登与核心设置均已直连 `keeper-core`。
 - 极早期旧版 JSON 目录（v0.0）用户请先经 `v0.2.21` 导入生成 `keeper.db`，再在首次引导页选择该数据目录无缝沿用。
 
@@ -68,7 +68,7 @@ ChatGPT Account Keeper（单进程）
 
 ## 导入自定义代理
 
-“分组与代理”页面分别显示订阅节点和自定义节点。支持多订阅管理、节点重命名与批量测速；“新增代理”弹窗支持 `IP:PORT:USER:PWD`、`hostname:port@username:password`（及 `\@`）、`http(s)/socks5` URL、`curl` 命令与 Clash YAML 批量识别导入（每次最多 100 条）。认证信息保存在本机代理配置中，不在节点列表或导入错误中回显；代理流量统一经应用托管的 `mihomo` 内核转发。
+“代理节点”页面分别显示订阅节点和自定义节点。支持多订阅管理、节点重命名与批量测速；“新增代理”弹窗支持 `IP:PORT:USER:PWD`、`hostname:port@username:password`（及 `\@`）、`http(s)/socks5` URL、`curl` 命令与 Clash YAML 批量识别导入（每次最多 100 条）。认证信息保存在本机代理配置中，不在节点列表或导入错误中回显；代理流量统一经应用托管的 `mihomo` 内核转发。
 
 ## 连接与网络排查
 
@@ -134,10 +134,12 @@ npm run tauri dev
 4. 在四个原生 runner 上执行 `tauri build`，生成 Windows NSIS、两种 macOS DMG/app.tar.gz、Linux AppImage/deb/rpm 以及各自的 updater `.sig`。
 5. 生成只含四个目标的 `latest.json`，汇总项目与 `mihomo` 对应源码包及 `SHA256SUMS.release.txt`。
 
-固定发行标识：
+界面品牌名为 `Doppel`。以下底层标识沿用改名前的值，**不要随品牌一起改**，否则老版本原位更新会装到新目录、丢失数据目录或与旧实例并存：
 
-- 显示名：`ChatGPT Account Keeper`
+- 安装包 `productName`：`ChatGPT Account Keeper`（决定 NSIS 安装目录与卸载项）
 - Bundle ID：`io.github.yang-sanmu.gptaccountkeeper`
+- 默认数据目录 `GptAccountKeeper`、环境变量前缀 `GPTACCOUNTKEEPER_*`、`keeper.db`、`ipc.key`
+- 单实例互斥量 `Local\GptAccountKeeper.Desktop.*`（改了会让新旧版本同时打开同一个数据库）
 
 更新源是公开的 [GitHub Releases](https://github.com/yang-sanmu/chatgpt-account-keeper/releases)，客户端不含 GitHub Token。详细发布步骤见 [远端发布流程](docs/RELEASE_REMOTE.md)、[本地 Windows 检查流程](docs/RELEASE_LOCAL.md) 与 [N-1 → N 验收](docs/RELEASE_VERIFY.md)。
 

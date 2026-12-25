@@ -82,7 +82,7 @@ export function VpsManualGuidePanel() {
     ],
     [
       "4 · 提取节点链接",
-      "在服务器读取链接，复制到「分组与代理」导入。请勿公开输出。",
+      "在服务器读取链接，复制到「代理节点」导入。请勿公开输出。",
       "sudo cat /root/vpn-client-configs/shadowrocket-links.txt",
     ],
   ];

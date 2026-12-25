@@ -165,6 +165,12 @@ import { displayEmail, maskEmail, formatRelative, formatDateTime, formatDate,
 
 ## 八个页面
 
+> **现状（已调整，以此为准）**：侧栏改为三组。工作台（总览、任务）；工具（ChatGPT、临时窗口、
+> iCloud 隐私邮箱、VPS 自建节点、DO 节点池）；底座与系统（代理节点、网络配置、Profile、设置）。
+> 下文的账号、历史、会话策略、账号分组与 ChatGPT 专属配置已并入「ChatGPT」页的五个子标签
+> （`nav = "chatgpt"`，子标签见 `gptTab`）；调度启停从侧栏底部移到 ChatGPT 页顶栏。
+> 「分组与代理」页改名「代理节点」，只保留节点部分。下文保留为原始任务书。
+
 左侧栏 + 右侧内容区。侧栏分两组，带分组标签：
 
 ```

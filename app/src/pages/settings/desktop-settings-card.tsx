@@ -84,17 +84,6 @@ export function DesktopSettingsCard() {
               onCheckedChange={(checked) => update({ startAtLogin: checked })}
             />
           </div>
-
-          <div className="flex items-center justify-between">
-            <div className="space-y-0.5">
-              <Label>启动后自动开始调度</Label>
-              <p className="text-xs text-secondary">应用启动时自动开启任务调度器。</p>
-            </div>
-            <Switch
-              checked={settings.autoStartScheduler}
-              onCheckedChange={(checked) => update({ autoStartScheduler: checked })}
-            />
-          </div>
         </div>
       </CardContent>
     </Card>

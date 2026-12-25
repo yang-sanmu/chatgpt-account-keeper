@@ -14,7 +14,7 @@
     "windows": [
       {
         "label": "main",
-        "title": "ChatGPT Account Keeper",
+        "title": "Doppel",
         "width": 1260,
         "height": 820,
         "minWidth": 1120,
@@ -41,8 +41,8 @@
     ],
     "copyright": "Copyright © 2026 yang-sanmu",
     "category": "Utility",
-    "shortDescription": "ChatGPT 多账号会话管理",
-    "longDescription": "ChatGPT 多账号的原生桌面管理与后台自动对话工具。每个账号使用独立的 Google Chrome Profile。",
+    "shortDescription": "Doppel 本地多工具桌面工作台",
+    "longDescription": "Doppel 本地多工具桌面工作台，集成 ChatGPT 多账号管理、隔离临时窗口、iCloud 隐私邮箱、VPS/DO 节点部署与内置 mihomo 代理底座。",
     "licenseFile": "../../LICENSE",
     "resources": {
       "../../LICENSE": "licenses/LICENSE",

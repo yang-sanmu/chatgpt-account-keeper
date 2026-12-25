@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useAgentSettings } from "@/store/selectors";
 import { Card, CardContent, CardDescription, CardFooter, CardHeader, CardTitle } from "@/components/ui/card";
 import { Label } from "@/components/ui/label";
@@ -8,27 +8,72 @@ import { Button } from "@/components/ui/button";
 import { AgentSettings } from "@/ipc/types";
 import { Loader2 } from "lucide-react";
 
+type GptAgentDraft = Pick<
+  AgentSettings,
+  | "intervalMinutes"
+  | "jitterMinutes"
+  | "statusCheckMinutes"
+  | "openPageTimeoutMinutes"
+  | "statusCheckEnabled"
+  | "promoCheckEnabled"
+  | "scheduledPromoCheckEnabled"
+  | "headless"
+  | "statusCheckOnStartup"
+>;
+
+function pickGptSettings(settings: AgentSettings): GptAgentDraft {
+  return {
+    intervalMinutes: settings.intervalMinutes,
+    jitterMinutes: settings.jitterMinutes,
+    statusCheckMinutes: settings.statusCheckMinutes,
+    openPageTimeoutMinutes: settings.openPageTimeoutMinutes,
+    statusCheckEnabled: settings.statusCheckEnabled,
+    promoCheckEnabled: settings.promoCheckEnabled,
+    scheduledPromoCheckEnabled: settings.scheduledPromoCheckEnabled,
+    headless: settings.headless,
+    statusCheckOnStartup: settings.statusCheckOnStartup,
+  };
+}
+
 export function AgentSettingsCard() {
   const { settings, update } = useAgentSettings();
-  const [draft, setDraft] = useState<AgentSettings | null>(null);
+  const [draft, setDraft] = useState<GptAgentDraft | null>(null);
+  const draftRef = useRef<GptAgentDraft | null>(null);
+  const lastSyncedJsonRef = useRef<string | null>(null);
   const [saving, setSaving] = useState(false);
 
-  // 只在还没有草稿时从服务端灌一次。
-  //
-  // 不能在 settings 每次变化时都覆盖草稿：settings.changed 事件会在别处改配置时到达，
-  // 那时用户可能正在这个表单里输入，覆盖等于把他刚敲的内容清掉。
+  // 必须声明在下面的同步 effect 之前：同一次提交里它先跑，同步 effect 读到的才是本次渲染的草稿。
   useEffect(() => {
-    if (settings && draft === null) {
-      setDraft(settings);
+    draftRef.current = draft;
+  });
+
+  // 只在还没有草稿，或草稿尚未被用户改动时，同步服务端最新值。
+  //
+  // 不能在用户已修改草稿时覆盖：settings.changed 事件会在别处改配置时到达，
+  // 覆盖等于把刚输入的内容清掉；而在用户未改动时同步，可避免外部刷新制造假脏态。
+  //
+  // 判断放在 effect 里而不是 setDraft 的 updater 里：updater 必须是纯函数，StrictMode
+  // 会调用两次，在里面改 ref 会让第二次调用误判为「已被用户修改」，吞掉这次同步。
+  useEffect(() => {
+    if (!settings) return;
+    const incoming = pickGptSettings(settings);
+    const incomingJson = JSON.stringify(incoming);
+    const synced = lastSyncedJsonRef.current;
+    if (incomingJson === synced) return;
+    const current = draftRef.current;
+    if (current === null || JSON.stringify(current) === synced) {
+      lastSyncedJsonRef.current = incomingJson;
+      draftRef.current = incoming;
+      setDraft(incoming);
     }
-  }, [settings, draft]);
+  }, [settings]);
 
   if (!draft) {
     return (
       <Card>
         <CardHeader>
-          <CardTitle>Agent 后台配置</CardTitle>
-          <CardDescription>配置自动任务调度器与浏览器运行时行为。</CardDescription>
+          <CardTitle>调度与巡检配置</CardTitle>
+          <CardDescription>配置 ChatGPT 自动任务调度器、巡检优惠与浏览器运行时行为。</CardDescription>
         </CardHeader>
         <CardContent className="flex items-center justify-center py-8 text-muted">
           <Loader2 className="size-6 animate-spin" />
@@ -37,7 +82,8 @@ export function AgentSettingsCard() {
     );
   }
 
-  const isDirty = settings !== null && JSON.stringify(draft) !== JSON.stringify(settings);
+  const baseline = settings ? pickGptSettings(settings) : null;
+  const isDirty = baseline !== null && JSON.stringify(draft) !== JSON.stringify(baseline);
 
   const errors = {
     intervalMinutes: draft.intervalMinutes < 1 ? "最小值为 1 分钟" : null,
@@ -51,7 +97,7 @@ export function AgentSettingsCard() {
   ///
   /// 空串必须原样保留而不是折成 0：Number("") === 0，而「调度间隔 0 分钟」是个会让调度器
   /// 不停拉起 Chrome 的值。这里在清空时不动草稿，等用户敲进数字再更新。
-  const setNumber = (field: keyof AgentSettings, raw: string) => {
+  const setNumber = (field: keyof GptAgentDraft, raw: string) => {
     if (raw.trim() === "") return;
     const value = Number(raw);
     if (!Number.isFinite(value)) return;
@@ -63,6 +109,7 @@ export function AgentSettingsCard() {
     setSaving(true);
     try {
       await update(draft);
+      lastSyncedJsonRef.current = JSON.stringify(draft);
     } catch {
       // 失败提示已由 store 发出（带稳定错误码）。草稿保持不动，用户可以直接改一改重试。
     } finally {
@@ -72,15 +119,17 @@ export function AgentSettingsCard() {
 
   const handleDiscard = () => {
     if (settings) {
-      setDraft(settings);
+      const reset = pickGptSettings(settings);
+      lastSyncedJsonRef.current = JSON.stringify(reset);
+      setDraft(reset);
     }
   };
 
   return (
     <Card>
       <CardHeader>
-        <CardTitle>Agent 后台配置</CardTitle>
-        <CardDescription>配置自动任务调度器与浏览器运行时行为。修改后需保存。</CardDescription>
+        <CardTitle>调度与巡检配置</CardTitle>
+        <CardDescription>配置 ChatGPT 自动任务调度器、巡检优惠与浏览器运行时行为。修改后需保存。</CardDescription>
       </CardHeader>
       <CardContent className="space-y-6">
         <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
@@ -147,7 +196,7 @@ export function AgentSettingsCard() {
             )}
           </div>
         </div>
-        
+
         <div className="flex flex-col gap-4 pt-2">
           {([
             ["statusCheckEnabled", "自动巡检状态", "按状态检查间隔自动检查账号，默认关闭。"],
@@ -183,17 +232,6 @@ export function AgentSettingsCard() {
               id="agent-status-on-startup"
               checked={draft.statusCheckOnStartup}
               onCheckedChange={(checked) => setDraft({ ...draft, statusCheckOnStartup: checked })}
-            />
-          </div>
-          <div className="flex items-center justify-between">
-            <div className="space-y-0.5">
-              <Label htmlFor="agent-auto-clean">自动清理 Profile 缓存</Label>
-              <p className="text-xs text-secondary">后台自动检查并清理超出预算的浏览器缓存，默认关闭。</p>
-            </div>
-            <Switch
-              id="agent-auto-clean"
-              checked={draft.profileAutoCleanEnabled}
-              onCheckedChange={(checked) => setDraft({ ...draft, profileAutoCleanEnabled: checked })}
             />
           </div>
         </div>

@@ -144,10 +144,17 @@ impl ProfileManager {
     }
 
     /// 目录当前是否被占用（只用于展示；真正的删除前检查在 `assert_available_except`）。
+    ///
+    /// 探测 Chrome 文件锁会短暂打开 `lockfile` 与 LevelDB 的 `LOCK`。若恰逢 Chrome 正在启动，
+    /// 这一下可能让它拿不到锁，所以必须先占住租约；拿不到租约说明正在启动或清理，直接算占用。
     pub(super) fn path_in_use(&self, target: &Path) -> bool {
-        has_browser_lock(target)
-            || self.has_active_run(target)
-            || self.leases.is_under_maintenance(target)
+        if self.has_active_run(target) {
+            return true;
+        }
+        match self.leases.try_begin_probe(target) {
+            Some(_probe) => has_browser_lock(target),
+            None => true,
+        }
     }
 
     fn is_account_busy(&self, account_id: &str) -> bool {
@@ -254,7 +261,8 @@ impl ProfileManager {
                 true,
             ));
         }
-        if has_browser_lock(target) || self.has_active_run(target) {
+        // 先查运行登记：已登记的运行可能正处于 Chrome 抢文件锁的阶段，此时不能去打开它的锁文件。
+        if self.has_active_run(target) || has_browser_lock(target) {
             return Err(CoreError::new(
                 codes::PROFILE_IN_USE,
                 "浏览器仍在占用该 Profile，请先关闭相关窗口",

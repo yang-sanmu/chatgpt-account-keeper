@@ -454,10 +454,24 @@ impl ProfileManager {
             return Ok(out);
         }
 
-        let mut out = if kind.is_none() || kind == Some(ProfileKind::Chatgpt) {
+        let mut out = if kind == Some(ProfileKind::Chatgpt) {
             let mut base = self.clean_caches(accounts, scope, None)?;
             base.kind = kind_tag.clone();
             base
+        } else if kind.is_none() {
+            // 清理全部时，ChatGPT 这一类出错只记为跳过，不能连带其它三类都不清。
+            match self.clean_caches(accounts, scope, None) {
+                Ok(base) => base,
+                Err(err) => {
+                    let mut base = empty_clean_result(scope, None, None);
+                    base.skipped.push(ProfileCleanSkippedDto {
+                        kind: ProfileKind::Chatgpt.as_str().into(),
+                        name: ProfileKind::Chatgpt.root_dir().into(),
+                        reason: err.message,
+                    });
+                    base
+                }
+            }
         } else {
             empty_clean_result(scope, kind_tag, None)
         };
@@ -515,6 +529,20 @@ impl ProfileManager {
         name: &str,
     ) -> Result<JsonValue, CoreError> {
         let target = self.existing_owned_profile(kind, name)?;
+        let _lease = self.begin_maintenance(&target)?;
+        // 顺序很重要：还原、导入是「先把目录移进来，再写记录，最后才结束占用」。
+        // 先确认没有这类操作在进行，再读归属；反过来读，就可能读到记录写入前的旧结果，
+        // 再在占用结束后误删一个刚还原的窗口。
+        let still_moving = || {
+            CoreError::new(
+                codes::RESOURCE_BUSY,
+                format!("{}正在写入新的 Profile，请稍后重试", kind.label()),
+                true,
+            )
+        };
+        if self.owner_busy(kind, None) {
+            return Err(still_moving());
+        }
         let owners = self.load_owners()?;
         if find_owner(owners.for_kind(kind), name).is_some() {
             return Err(CoreError::new(
@@ -524,13 +552,8 @@ impl ProfileManager {
             ));
         }
         if self.owner_busy(kind, None) {
-            return Err(CoreError::new(
-                codes::RESOURCE_BUSY,
-                format!("{}正在写入新的 Profile，请稍后重试", kind.label()),
-                true,
-            ));
+            return Err(still_moving());
         }
-        let _lease = self.begin_maintenance(&target)?;
         self.purge_at(&target, None)
     }
 
@@ -838,6 +861,37 @@ mod tests {
         assert!(!cache.exists());
     }
 
+    #[tokio::test]
+    async fn scan_reports_launching_profile_as_busy() {
+        let dir = TestDir::new();
+        seed_profile(&dir.0.join("icloud-profiles/icloud_a"));
+        let pm = manager(&dir.0, None);
+        let claim = pm
+            .leases()
+            .claim_launch(
+                &dir.0.join("icloud-profiles/icloud_a"),
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        let scan = pm.scan_all(&[], None).unwrap();
+        let entry = scan.profiles.iter().find(|p| p.kind == "icloud").unwrap();
+        assert!(
+            entry.busy,
+            "正在启动的 Profile 必须显示为使用中，且扫描不能去探测它的锁文件"
+        );
+        drop(claim);
+        let scan = pm.scan_all(&[], None).unwrap();
+        assert!(
+            !scan
+                .profiles
+                .iter()
+                .find(|p| p.kind == "icloud")
+                .unwrap()
+                .busy
+        );
+    }
+
     #[test]
     fn purge_orphan_only_deletes_unowned_directories() {
         let dir = TestDir::new();
@@ -880,6 +934,74 @@ mod tests {
                 "{bad}"
             );
         }
+    }
+
+    /// 还原 / 导入是「先移目录、再写记录、最后结束占用」。删除必须在读归属之前确认没有这类操作，
+    /// 否则会读到写记录之前的旧归属，等占用结束后把刚还原的目录当孤儿删掉。
+    #[test]
+    fn purge_orphan_checks_moves_before_reading_owners() {
+        use std::sync::Mutex as StdMutex;
+
+        let dir = TestDir::new();
+        seed_profile(&dir.0.join("temporary-windows/tmp_new"));
+        // 模拟还原进行中：busy(None) 为真；第一次读归属看不到新窗口，此后能看到。
+        let restoring = Arc::new(AtomicBool::new(true));
+        let owner_reads = Arc::new(StdMutex::new(0u32));
+        let (r1, r2, reads) = (
+            Arc::clone(&restoring),
+            Arc::clone(&restoring),
+            Arc::clone(&owner_reads),
+        );
+        let (tx, _) = broadcast::channel(16);
+        let locks = Arc::new(AccountLockRegistry::new());
+        let runs = Arc::new(BrowserRunRegistry::with_locks(tx, Arc::clone(&locks)));
+        let pm = ProfileManager::new(dir.0.clone(), locks)
+            .with_browser_guards(ProfileLeaseRegistry::new(), runs)
+            .with_owner_sources(OwnerSources {
+                owners: Arc::new(move || {
+                    let mut n = reads.lock().unwrap();
+                    *n += 1;
+                    // 读归属发生在还原写记录之前：看不到 tmp_new；随后还原完成、占用结束。
+                    let mut owners = ProfileOwners::default();
+                    if *n > 1 {
+                        owners.temporary_windows.push(ProfileOwner {
+                            id: "tmp_new".into(),
+                            label: "刚还原".into(),
+                            dir_name: "tmp_new".into(),
+                        });
+                    }
+                    r1.store(false, Ordering::SeqCst);
+                    Ok(owners)
+                }),
+                busy: Arc::new(move |_kind, owner| owner.is_none() && r2.load(Ordering::SeqCst)),
+            });
+
+        let err = pm
+            .purge_owned_orphan(ProfileKind::TemporaryWindow, "tmp_new")
+            .unwrap_err();
+        assert_eq!(err.code, codes::RESOURCE_BUSY);
+        assert!(
+            dir.0.join("temporary-windows/tmp_new").exists(),
+            "还原进行中不能删除目录"
+        );
+        assert!(
+            restoring.load(Ordering::SeqCst),
+            "必须在读归属之前就因占用而停下"
+        );
+    }
+
+    #[test]
+    fn bulk_clean_of_all_kinds_survives_chatgpt_failure() {
+        let dir = TestDir::new();
+        let (cache, _) = seed_profile(&dir.0.join("icloud-profiles/icloud_a"));
+        // profiles/ 是一个文件而不是目录：ChatGPT 部分会校验失败
+        fs::write(dir.0.join("profiles"), b"not a dir").unwrap();
+        let pm = manager(&dir.0, None);
+        let out = pm.clean_caches_unified(&[], None, "all", None).unwrap();
+        assert_eq!(out.profiles_cleaned, 1);
+        assert!(!cache.exists(), "ChatGPT 部分失败不能连带其它类型不清理");
+        assert!(out.skipped.iter().any(|s| s.kind == "chatgpt"));
+        assert_eq!(out.kind, None);
     }
 
     #[test]

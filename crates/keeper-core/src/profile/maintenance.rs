@@ -11,11 +11,12 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use tokio::sync::{watch, Mutex as AsyncMutex};
+use tokio::sync::{broadcast, watch, Mutex as AsyncMutex};
 use tokio_util::sync::CancellationToken;
 
 use crate::browser::locks::AccountLockRegistry;
 use crate::error::codes;
+use crate::events::CoreEvent;
 use crate::profile::manager::{ProfileAccountRef, ProfileManager};
 use crate::profile::storage::ProfileKind;
 use crate::storage::repository::KeeperRepository;
@@ -25,9 +26,17 @@ pub const PROFILE_CACHE_LIMIT_BYTES: u64 = 128 * 1024 * 1024;
 const CHECK_COOLDOWN: Duration = Duration::from_secs(60 * 60);
 const STARTUP_DELAY: Duration = Duration::from_secs(30);
 const CLOSE_DELAY: Duration = Duration::from_secs(1);
+/// 浏览器关闭事件发出时，所属功能可能还没撤销会话（例如临时窗口要等进程退出）。
+/// 这种「刚关闭仍显示占用」的情况按递增间隔重试几次，之后等下一次关闭再说。
+const BUSY_RETRY_DELAYS: [Duration; 3] = [
+    Duration::from_secs(5),
+    Duration::from_secs(30),
+    Duration::from_secs(120),
+];
 
 struct MaintenanceState {
     started: bool,
+    watching: bool,
     paused: bool,
     stopped: bool,
     last_checked_at: HashMap<String, Instant>,
@@ -43,6 +52,8 @@ pub struct ProfileMaintenanceService {
     serial_lock: AsyncMutex<()>,
     cancel: CancellationToken,
     active_tx: watch::Sender<usize>,
+    close_delay: Duration,
+    busy_retry_delays: Vec<Duration>,
 }
 
 impl ProfileMaintenanceService {
@@ -60,6 +71,7 @@ impl ProfileMaintenanceService {
             profiles,
             state: Mutex::new(MaintenanceState {
                 started: false,
+                watching: false,
                 paused: false,
                 stopped: false,
                 last_checked_at: HashMap::new(),
@@ -68,7 +80,17 @@ impl ProfileMaintenanceService {
             serial_lock: AsyncMutex::new(()),
             cancel: CancellationToken::new(),
             active_tx,
+            close_delay: CLOSE_DELAY,
+            busy_retry_delays: BUSY_RETRY_DELAYS.to_vec(),
         })
+    }
+
+    #[cfg(test)]
+    fn with_test_delays(mut svc: Arc<Self>, close: Duration, retries: Vec<Duration>) -> Arc<Self> {
+        let inner = Arc::get_mut(&mut svc).expect("测试中尚未共享");
+        inner.close_delay = close;
+        inner.busy_retry_delays = retries;
+        svc
     }
 
     fn lock_state(&self) -> std::sync::MutexGuard<'_, MaintenanceState> {
@@ -162,6 +184,53 @@ impl ProfileMaintenanceService {
         }
     }
 
+    /// 监听浏览器运行关闭事件：临时窗口、iCloud、DO 的浏览器关闭后检查对应 Profile。
+    ///
+    /// 必须在 Tokio runtime 内调用（由 `start_background_services` 调用）。桌面端在没有
+    /// runtime 的线程上打开核心，放在构造阶段会静默不生效。
+    pub fn watch_browser_runs(self: &Arc<Self>, mut rx: broadcast::Receiver<CoreEvent>) {
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        {
+            let mut st = self.lock_state();
+            if st.watching || st.stopped {
+                return;
+            }
+            st.watching = true;
+        }
+        let weak = Arc::downgrade(self);
+        let cancel = self.cancel.clone();
+        handle.spawn(async move {
+            loop {
+                let received = tokio::select! {
+                    received = rx.recv() => received,
+                    _ = cancel.cancelled() => break,
+                };
+                match received {
+                    Ok(ev) if ev.name == "browserRun.changed" => {
+                        let closed =
+                            ev.payload.get("state").and_then(|v| v.as_str()) == Some("closed");
+                        let path = ev.payload.get("profilePath").and_then(|v| v.as_str());
+                        if let (true, Some(path)) = (closed, path) {
+                            let Some(svc) = weak.upgrade() else { break };
+                            svc.schedule_path(std::path::Path::new(path));
+                        }
+                    }
+                    Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+            if let Some(svc) = weak.upgrade() {
+                svc.lock_state().watching = false;
+            }
+        });
+    }
+
+    pub fn is_watching_browser_runs(&self) -> bool {
+        self.lock_state().watching
+    }
+
     pub fn schedule(self: &Arc<Self>, account_id: &str) {
         self.schedule_with_delay(account_id.to_string(), CLOSE_DELAY);
     }
@@ -170,7 +239,7 @@ impl ProfileMaintenanceService {
     pub fn schedule_path(self: &Arc<Self>, profile_path: &std::path::Path) {
         if let Some((kind, name)) = self.profiles.classify_profile_path(profile_path) {
             if kind != ProfileKind::Chatgpt {
-                self.schedule_with_delay(owned_key(kind, &name), CLOSE_DELAY);
+                self.schedule_with_delay(owned_key(kind, &name), self.close_delay);
             }
         }
     }
@@ -198,9 +267,24 @@ impl ProfileMaintenanceService {
                         }
                     }
                 }
-                let _serial = svc.serial_lock.lock().await;
-                if !cancel.is_cancelled() {
-                    let _ = svc.run_now(&account_id, false).await;
+                let retry_delays = svc.busy_retry_delays.clone();
+                let mut retries = retry_delays.iter();
+                loop {
+                    let outcome = {
+                        let _serial = svc.serial_lock.lock().await;
+                        if cancel.is_cancelled() {
+                            break;
+                        }
+                        svc.run_now(&account_id, false).await
+                    };
+                    if outcome != "busy" || parse_owned_key(&account_id).is_none() {
+                        break;
+                    }
+                    let Some(wait) = retries.next() else { break };
+                    tokio::select! {
+                        _ = tokio::time::sleep(*wait) => {}
+                        _ = cancel.cancelled() => break,
+                    }
                 }
                 svc.lock_state().scheduled.remove(&account_id);
             });
@@ -377,5 +461,117 @@ mod tests {
         // ChatGPT 账号 ID 不会被误认成其它类型的 Profile。
         assert_eq!(parse_owned_key("acc_123"), None);
         assert_eq!(parse_owned_key("profile:unknown:x"), None);
+    }
+
+    /// 关闭事件到达时所属功能可能还显示占用；必须稍后重试，而不是等下一次关闭。
+    #[tokio::test]
+    async fn busy_owned_profile_is_retried_after_close() {
+        use crate::profile::storage::{OwnerSources, ProfileOwner, ProfileOwners};
+        use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
+        let dir =
+            std::env::temp_dir().join(format!("keeper-maint-{}", uuid::Uuid::new_v4().simple()));
+        let cache = dir.join("do-profiles/doacc_a/Default/Cache/data_1");
+        std::fs::create_dir_all(cache.parent().unwrap()).unwrap();
+        std::fs::write(&cache, vec![0u8; (PROFILE_CACHE_LIMIT_BYTES + 1) as usize]).unwrap();
+
+        let repo = Arc::new(Mutex::new(KeeperRepository::open_in_memory(None).unwrap()));
+        {
+            let r = repo.lock().unwrap();
+            r.update_settings(&crate::dto::AppSettingsPatch {
+                profile_auto_clean_enabled: Some(true),
+                ..Default::default()
+            })
+            .unwrap();
+        }
+        let sealing = SealingBox::from_master_key(&crate::storage::sealing::MasterKey::generate());
+        let locks = Arc::new(AccountLockRegistry::new());
+        let busy = Arc::new(AtomicBool::new(true));
+        let checks = Arc::new(AtomicU32::new(0));
+        let (b, c) = (Arc::clone(&busy), Arc::clone(&checks));
+        let pm = Arc::new(
+            ProfileManager::new(dir.clone(), Arc::clone(&locks)).with_owner_sources(OwnerSources {
+                owners: Arc::new(|| {
+                    Ok(ProfileOwners {
+                        do_accounts: vec![ProfileOwner {
+                            id: "doacc_a".into(),
+                            label: "DO A".into(),
+                            dir_name: "doacc_a".into(),
+                        }],
+                        ..Default::default()
+                    })
+                }),
+                busy: Arc::new(move |_kind, owner| {
+                    if owner.is_some() {
+                        c.fetch_add(1, Ordering::SeqCst);
+                    }
+                    owner.is_some() && b.load(Ordering::SeqCst)
+                }),
+            }),
+        );
+        let svc = ProfileMaintenanceService::with_test_delays(
+            ProfileMaintenanceService::new(repo, sealing, locks, pm),
+            Duration::from_millis(10),
+            vec![Duration::from_millis(50); 3],
+        );
+        svc.schedule_path(&dir.join("do-profiles").join("doacc_a"));
+
+        // 第一次检查时仍占用
+        for _ in 0..200 {
+            if checks.load(Ordering::SeqCst) >= 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(cache.exists());
+        // 会话随后撤销，重试应当清掉缓存
+        busy.store(false, Ordering::SeqCst);
+        for _ in 0..400 {
+            if !cache.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        svc.stop();
+        let cleaned = !cache.exists();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(cleaned, "占用解除后必须在重试中完成清理");
+    }
+
+    #[tokio::test]
+    async fn closed_browser_run_schedules_owned_profile_check() {
+        let dir =
+            std::env::temp_dir().join(format!("keeper-maint-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(dir.join("icloud-profiles").join("icloud_a")).unwrap();
+        let repo = Arc::new(Mutex::new(KeeperRepository::open_in_memory(None).unwrap()));
+        let sealing = SealingBox::from_master_key(&crate::storage::sealing::MasterKey::generate());
+        let locks = Arc::new(AccountLockRegistry::new());
+        let pm = Arc::new(ProfileManager::new(dir.clone(), Arc::clone(&locks)));
+        let svc = ProfileMaintenanceService::new(repo, sealing, locks, pm);
+        let (tx, _) = broadcast::channel(16);
+        svc.watch_browser_runs(tx.subscribe());
+        assert!(svc.is_watching_browser_runs());
+
+        let profile_path = dir.join("icloud-profiles").join("icloud_a");
+        tx.send(CoreEvent::new(
+            "browserRun.changed",
+            serde_json::json!({
+                "state": "closed",
+                "profilePath": profile_path.to_string_lossy(),
+            }),
+        ))
+        .unwrap();
+        let key = owned_key(ProfileKind::Icloud, "icloud_a");
+        let mut seen = false;
+        for _ in 0..50 {
+            if svc.lock_state().scheduled.contains(&key) {
+                seen = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        svc.stop();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(seen, "浏览器关闭后必须调度该 Profile 的缓存检查");
     }
 }

@@ -310,33 +310,6 @@ impl KeeperCore {
             Arc::clone(&account_locks),
             Arc::clone(&profile_manager),
         );
-        {
-            // 任何浏览器关闭后都检查一次对应 Profile 的缓存（临时窗口、iCloud、DO 走这里；
-            // ChatGPT 账号另有队列结束与关闭网页两个触发点）。
-            let maint = Arc::downgrade(&profile_maintenance);
-            let mut rx = events_tx.subscribe();
-            if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                handle.spawn(async move {
-                    loop {
-                        match rx.recv().await {
-                            Ok(ev) if ev.name == "browserRun.changed" => {
-                                let closed = ev.payload.get("state").and_then(|v| v.as_str())
-                                    == Some("closed");
-                                let path = ev.payload.get("profilePath").and_then(|v| v.as_str());
-                                if let (true, Some(path)) = (closed, path) {
-                                    let Some(svc) = maint.upgrade() else { break };
-                                    svc.schedule_path(std::path::Path::new(path));
-                                }
-                            }
-                            Ok(_) => {}
-                            Err(broadcast::error::RecvError::Lagged(_)) => {}
-                            Err(broadcast::error::RecvError::Closed) => break,
-                        }
-                    }
-                });
-            }
-        }
-
         // 组合根：注册统一后台队列复验、调度联动与四类执行处理器（全部通过 Weak 打破环引用）
         {
             let rev_repo = Arc::clone(&repo);
@@ -830,6 +803,8 @@ impl KeeperCore {
     pub fn start_background_services(&self) {
         self.queue.start_event_listeners();
         self.icloud.start_scheduler();
+        self.profile_maintenance
+            .watch_browser_runs(self.events_tx.subscribe());
         self.profile_maintenance.start();
         self.status_monitor.start();
         self.scheduler.restore_schedule();

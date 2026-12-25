@@ -911,3 +911,19 @@ async fn p4_multi_icloud_bootstrap_activity_blockers_and_draining_broadcast() {
 
     core.drain_and_shutdown(true, "update").await.unwrap();
 }
+
+/// 桌面端在没有 Tokio runtime 的线程上打开核心，之后才在 runtime 内启动后台服务。
+/// 浏览器关闭监听必须在启动后台服务时建立，否则在桌面端永远不会生效。
+#[test]
+fn p4_profile_close_listener_starts_when_core_opened_outside_runtime() {
+    let env = IsolatedCoreEnv::new("keeper-p4-maint-watch");
+    assert!(tokio::runtime::Handle::try_current().is_err());
+    let core = KeeperCore::open(&env.paths, Some("0.4.1-test".into())).unwrap();
+    assert!(!core.profile_maintenance().is_watching_browser_runs());
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        core.start_background_services();
+        assert!(core.profile_maintenance().is_watching_browser_runs());
+        core.drain_and_shutdown(false, "test").await.unwrap();
+    });
+}

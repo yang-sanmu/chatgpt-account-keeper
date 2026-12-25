@@ -31,6 +31,8 @@ enum LeaseState {
 #[derive(Default)]
 pub struct ProfileLeaseRegistry {
     state: Mutex<HashMap<String, LeaseState>>,
+    /// 只读探测（扫描时探测 Chrome 文件锁）。与清理共存，但同样挡住启动。
+    probes: Mutex<HashMap<String, u32>>,
     released: Notify,
 }
 
@@ -59,6 +61,48 @@ impl ProfileLeaseRegistry {
         })
     }
 
+    fn lock_probes(&self) -> std::sync::MutexGuard<'_, HashMap<String, u32>> {
+        self.probes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// 只读探测占用。目录正在启动浏览器时返回 `None`；与清理、其它探测互不排斥。
+    pub fn try_begin_probe(self: &Arc<Self>, profile_dir: &Path) -> Option<ProbeLease> {
+        let key = path_key(profile_dir);
+        // 先锁 state 再锁 probes，与 try_claim_launch 的顺序一致。
+        let map = self.lock();
+        if matches!(map.get(&key), Some(LeaseState::Launching(_))) {
+            return None;
+        }
+        *self.lock_probes().entry(key.clone()).or_insert(0) += 1;
+        drop(map);
+        Some(ProbeLease {
+            registry: Arc::clone(self),
+            key,
+        })
+    }
+
+    fn release_probe(&self, key: &str) {
+        let emptied = {
+            let mut probes = self.lock_probes();
+            match probes.get_mut(key) {
+                Some(count) if *count > 1 => {
+                    *count -= 1;
+                    false
+                }
+                Some(_) => {
+                    probes.remove(key);
+                    true
+                }
+                None => false,
+            }
+        };
+        if emptied {
+            self.released.notify_waiters();
+        }
+    }
+
     pub fn is_under_maintenance(&self, profile_dir: &Path) -> bool {
         matches!(
             self.lock().get(&path_key(profile_dir)),
@@ -68,6 +112,9 @@ impl ProfileLeaseRegistry {
 
     fn try_claim_launch(self: &Arc<Self>, key: &str) -> Option<LaunchClaim> {
         let mut map = self.lock();
+        if self.lock_probes().contains_key(key) {
+            return None;
+        }
         match map.get_mut(key) {
             Some(LeaseState::Maintenance) => None,
             Some(LeaseState::Launching(count)) => {
@@ -166,6 +213,18 @@ impl Drop for MaintenanceLease {
     }
 }
 
+/// 扫描探测期间持有；Drop 时释放并唤醒等待中的启动方。
+pub struct ProbeLease {
+    registry: Arc<ProfileLeaseRegistry>,
+    key: String,
+}
+
+impl Drop for ProbeLease {
+    fn drop(&mut self) {
+        self.registry.release_probe(&self.key);
+    }
+}
+
 /// 启动期间持有，直到浏览器运行已登记。
 pub struct LaunchClaim {
     registry: Arc<ProfileLeaseRegistry>,
@@ -233,6 +292,29 @@ mod tests {
             .expect("释放清理后启动应立即继续")
             .unwrap()
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn probe_coexists_with_maintenance_but_blocks_launch() {
+        let reg = ProfileLeaseRegistry::new();
+        let cancel = CancellationToken::new();
+        let probe = reg.try_begin_probe(&dir("p")).unwrap();
+        // 扫描探测期间，清理照常进行（不再因为后台扫描而被跳过）
+        let lease = reg.try_begin_maintenance(&dir("p")).unwrap();
+        drop(lease);
+        let err = reg
+            .claim_launch_within(&dir("p"), &cancel, Duration::from_millis(50))
+            .await
+            .err()
+            .expect("探测期间启动必须等待");
+        assert_eq!(err.code, codes::RESOURCE_BUSY);
+        drop(probe);
+        let claim = reg.claim_launch(&dir("p"), &cancel).await.unwrap();
+        assert!(
+            reg.try_begin_probe(&dir("p")).is_none(),
+            "启动中的目录不能探测"
+        );
+        drop(claim);
     }
 
     #[tokio::test]

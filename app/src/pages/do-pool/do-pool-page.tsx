@@ -47,13 +47,21 @@ import {
 } from "./do-actions-dialogs";
 import { DoArtifactsDrawer } from "./do-artifacts-drawer";
 import {
+  checkRegionSizeCompatibility,
+  estimatePoolCost,
+  formatHourlyCostLabel,
+  formatSizeShortPrice,
+  resolveCatalogForAccount,
+  resolveEffectiveRegion,
+  resolvePoolCatalog,
+} from "./catalog";
+import {
   Check,
   Confirm,
   CopyButton,
   LifecycleBadge,
   attempt,
   formatBalanceText,
-  formatCost,
   panel,
   selectClass,
 } from "./shared";
@@ -187,7 +195,11 @@ export function DoPoolPage() {
     () => accounts.filter((a) => a.snapshotStale).length,
     [accounts],
   );
-  const cost = formatCost(poolDroplets.length + tempMothers.length);
+  const cost = useMemo(
+    () => estimatePoolCost(droplets, accounts),
+    [droplets, accounts],
+  );
+  const poolCatalog = useMemo(() => resolvePoolCatalog(accounts), [accounts]);
   const artifactsDataVersion = useMemo(
     () =>
       JSON.stringify({
@@ -330,18 +342,22 @@ export function DoPoolPage() {
         </div>
 
         <div className={panel + " space-y-1 py-3"}>
-          <div className="text-xs text-muted">实时费用估算（按 $4/月 机型）</div>
+          <div className="text-xs text-muted">实时费用估算（按实例实际机型）</div>
           <div
             className={
-              poolDroplets.length + tempMothers.length === 0
+              cost.dropletCount === 0
                 ? "text-lg font-semibold text-ok tabular"
                 : "text-lg font-semibold text-warn tabular"
             }
           >
-            ${cost.perHour}/小时
+            {formatHourlyCostLabel(cost)}
           </div>
           <div className="text-xs text-secondary tabular">
-            约 ${cost.perDay}/天（不含快照 $0.06/GB/月）
+            {cost.dropletCount === 0
+              ? "约 $0.00/天（不含快照 $0.06/GB/月）"
+              : cost.unknownCount > 0
+                ? `约 $${cost.perDay}/天（另有 ${cost.unknownCount} 台未同步单价，不含快照）`
+                : `约 $${cost.perDay}/天${cost.sizeBreakdown ? ` · ${cost.sizeBreakdown}` : ""}（不含快照）`}
           </div>
         </div>
 
@@ -580,6 +596,27 @@ export function DoPoolPage() {
                   {accounts.map((acc) => {
                     const browserOpen = acc.browserState === "open";
                     const browserBusy = acc.browserState === "busy";
+                    const accCatalog = resolveCatalogForAccount(null, acc, []);
+                    const accEffRegion = resolveEffectiveRegion({
+                      accountRegion: acc.region,
+                      snapshotMode: acc.snapshotMode,
+                      pinnedSnapshotId: acc.pinnedSnapshotId,
+                      accountSnapshots: snapshots.filter(
+                        (s) => s.accountId === acc.id,
+                      ),
+                    });
+                    const accEffSize =
+                      acc.size.trim() || state.settings.defaultSize;
+                    const accCatalogIssue =
+                      acc.lifecycleStatus === "active" &&
+                      accEffRegion &&
+                      accCatalog.hasLiveRegions
+                        ? checkRegionSizeCompatibility(
+                            accCatalog,
+                            accEffRegion,
+                            accEffSize,
+                          )
+                        : null;
                     return (
                       <article key={acc.id} className={panel + " flex flex-col gap-3"}>
                         <div className="flex items-start justify-between gap-2">
@@ -634,9 +671,23 @@ export function DoPoolPage() {
                               {acc.activeDropletCount} / {acc.dropletLimit ?? "—"}
                             </p>
                           </div>
-                          <div className="space-y-0.5">
-                            <p className="text-muted">区域</p>
-                            <p className="font-mono text-primary">{acc.region || "自动"}</p>
+                          <div className="space-y-0.5 min-w-0">
+                            <p className="text-muted">区域 / 机型</p>
+                            <p
+                              className="truncate font-mono text-primary"
+                              title={`${acc.region || "自动"} · ${accEffSize}`}
+                            >
+                              {acc.region || "自动"}
+                              {acc.size ? (
+                                <span className="text-secondary">
+                                  {" · "}
+                                  {formatSizeShortPrice(
+                                    acc.size,
+                                    accCatalog.sizeMap,
+                                  ) || acc.size}
+                                </span>
+                              ) : null}
+                            </p>
                           </div>
                           <div className="space-y-0.5">
                             <p className="text-muted">镜像/快照</p>
@@ -675,6 +726,12 @@ export function DoPoolPage() {
                           {acc.note && (
                             <p className="truncate text-muted" title={acc.note}>
                               备注：{acc.note}
+                            </p>
+                          )}
+                          {accCatalogIssue && (
+                            <p className="flex items-start gap-1 break-words text-warn">
+                              <AlertTriangle className="size-3.5 shrink-0 mt-0.5" />
+                              <span>{accCatalogIssue.message}</span>
                             </p>
                           )}
                           {acc.lastError && (
@@ -855,7 +912,7 @@ export function DoPoolPage() {
                   {droplets.length > 0 && (filterAccount || filterRegion || filterBatch) ? (
                     <>
                       <p>
-                        当前筛选条件下没有匹配的实例（全池仍有 {droplets.length} 台实例，估算费用 ${cost.perHour}/小时）。
+                        当前筛选条件下没有匹配的实例（全池仍有 {droplets.length} 台实例，估算费用 {formatHourlyCostLabel(cost)}）。
                       </p>
                       <Button
                         size="sm"
@@ -945,7 +1002,16 @@ export function DoPoolPage() {
                             </td>
                             <td className="px-3 py-2 font-mono tabular">
                               <div className="text-primary">{d.region}</div>
-                              <div className="text-[11px] text-muted">{d.sizeSlug}</div>
+                              <div className="text-[11px] text-muted">
+                                {d.sizeSlug}
+                                {(() => {
+                                  const p = formatSizeShortPrice(
+                                    d.sizeSlug,
+                                    poolCatalog.sizeMap,
+                                  );
+                                  return p ? ` · ${p}` : "";
+                                })()}
+                              </div>
                             </td>
                             <td className="px-3 py-2">
                               <div className="flex flex-wrap items-center gap-1">
@@ -1106,7 +1172,10 @@ export function DoPoolPage() {
       {/* 弹窗与抽屉 */}
       {editAccount && state && (
         <DoAccountDialog
+          key={editAccountKey}
           account={editAccount === "new" ? undefined : editAccount}
+          allAccounts={accounts}
+          settings={state.settings}
           snapshots={snapshots}
           onClose={() => setEditAccountKey(null)}
           onSaved={() => void refresh()}
@@ -1126,6 +1195,7 @@ export function DoPoolPage() {
         <DoPresetAndSettingsDialog
           settings={state.settings}
           presets={presets}
+          accounts={accounts}
           defaultClashPath={state.defaultClashScriptPath}
           onClose={() => setPresetOpen(false)}
           onChanged={() => void refresh()}
@@ -1135,6 +1205,7 @@ export function DoPoolPage() {
       {upOpen && state && (
         <DoUpDialog
           accounts={accounts}
+          snapshots={snapshots}
           settings={state.settings}
           onClose={() => setUpOpen(false)}
           onStarted={() => {
@@ -1147,6 +1218,7 @@ export function DoPoolPage() {
       {buildSnapOpen && state && (
         <DoBuildSnapshotsDialog
           accounts={accounts}
+          settings={state.settings}
           onClose={() => setBuildSnapOpen(false)}
           onStarted={() => {
             setTab("logs");

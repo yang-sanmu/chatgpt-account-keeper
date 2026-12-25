@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { AlertTriangle, ExternalLink, Trash2 } from "lucide-react";
 import {
   Dialog,
@@ -19,15 +19,34 @@ import type {
   DoSnapshotView,
 } from "@/ipc/coreBindings";
 import { notify } from "@/lib/notify";
-import { Check, Confirm, DO_REGIONS, Field, attempt, selectClass } from "./shared";
+import {
+  checkRegionSizeCompatibility,
+  findCheapestCommonSizeForTargets,
+  formatMonthlyPrice,
+  isRegionDeployable,
+  resolveCatalogForAccount,
+  resolveEffectiveRegion,
+  resolvePoolCatalog,
+} from "./catalog";
+import {
+  Check,
+  Confirm,
+  DoRegionSelect,
+  DoSizeSelect,
+  Field,
+  attempt,
+  selectClass,
+} from "./shared";
 
 export function DoUpDialog({
   accounts,
+  snapshots,
   settings,
   onClose,
   onStarted,
 }: {
   accounts: DoAccountView[];
+  snapshots: DoSnapshotView[];
   settings: DoPoolSettings;
   onClose: () => void;
   onStarted: () => void;
@@ -44,12 +63,115 @@ export function DoUpDialog({
     String(settings.defaultCount || 10),
   );
   const [regionOverride, setRegionOverride] = useState("");
+  const [sizeOverride, setSizeOverride] = useState("");
   const [cloudInitOverride, setCloudInitOverride] = useState<"account" | "cloud_init" | "snapshot">("account");
   const [autoImport, setAutoImport] = useState(false);
   const [importHy2, setImportHy2] = useState(false);
   const [autoSyncClash, setAutoSyncClash] = useState(false);
   const [clashSyncMode, setClashSyncMode] = useState<"full" | "ips_only">("full");
   const [submitting, setSubmitting] = useState(false);
+
+  const selectedAccounts = useMemo(
+    () => activeAccounts.filter((a) => selectedIds.includes(a.id)),
+    [activeAccounts, selectedIds],
+  );
+  const selectedAccountIds = useMemo(
+    () => selectedAccounts.map((a) => a.id),
+    [selectedAccounts],
+  );
+  const upCatalog = useMemo(() => {
+    const scope = selectedAccounts.length > 0 ? selectedAccounts : activeAccounts;
+    return resolvePoolCatalog(scope);
+  }, [selectedAccounts, activeAccounts]);
+  const regionAvailabilityMap = useMemo(() => {
+    const synced = selectedAccounts.filter(
+      (a) => (a.catalog?.regions?.length ?? 0) > 0,
+    );
+    const map = new Map<string, { ok: number; total: number }>();
+    if (synced.length <= 1) return map;
+    for (const r of upCatalog.regions) {
+      const ok = synced.filter((a) =>
+        (a.catalog?.regions ?? []).some(
+          (ar) => ar.slug === r.slug && isRegionDeployable(ar, true),
+        ),
+      ).length;
+      map.set(r.slug, { ok, total: synced.length });
+    }
+    return map;
+  }, [selectedAccounts, upCatalog]);
+
+  const effectiveCloudInitOverride =
+    cloudInitOverride === "account"
+      ? null
+      : cloudInitOverride === "cloud_init";
+
+  const selectedEffectiveRegions = useMemo(
+    () =>
+      selectedAccounts.map((acc) => ({
+        acc,
+        region: resolveEffectiveRegion({
+          explicitRegion: regionOverride,
+          accountRegion: acc.region,
+          snapshotMode: acc.snapshotMode,
+          pinnedSnapshotId: acc.pinnedSnapshotId,
+          useCloudInitOverride: effectiveCloudInitOverride,
+          accountSnapshots: snapshots.filter((s) => s.accountId === acc.id),
+        }),
+      })),
+    [selectedAccounts, regionOverride, effectiveCloudInitOverride, snapshots],
+  );
+
+  // 若所有选中账号解析到同一个有效区域，临时统一机型下拉自动按该区域筛选
+  const commonSizeFilterRegion = useMemo(() => {
+    if (regionOverride.trim()) return regionOverride.trim().toLowerCase();
+    const regs = [
+      ...new Set(
+        selectedEffectiveRegions
+          .map((x) => x.region)
+          .filter((r) => r.length > 0),
+      ),
+    ];
+    return regs.length === 1 ? regs[0]! : "";
+  }, [regionOverride, selectedEffectiveRegions]);
+
+  const upConflicts = useMemo(() => {
+    const list: {
+      accountName: string;
+      message: string;
+      kind: string;
+    }[] = [];
+    for (const { acc, region } of selectedEffectiveRegions) {
+      if ((acc.catalog?.regions?.length ?? 0) === 0 || !region) continue;
+      const accCat = resolveCatalogForAccount(null, acc, []);
+      const effSize =
+        sizeOverride.trim() || acc.size.trim() || settings.defaultSize;
+      const issue = checkRegionSizeCompatibility(accCat, region, effSize);
+      if (issue) {
+        list.push({
+          accountName: acc.name,
+          message: issue.message,
+          kind: issue.kind,
+        });
+      }
+    }
+    return list;
+  }, [selectedEffectiveRegions, sizeOverride, settings.defaultSize]);
+
+  const suggestedOverrideSize = useMemo(() => {
+    if (
+      upConflicts.length === 0 ||
+      !upConflicts.every((c) => c.kind === "size_unavailable")
+    ) {
+      return null;
+    }
+    const targets = selectedEffectiveRegions
+      .filter(({ acc, region }) => (acc.catalog?.regions?.length ?? 0) > 0 && Boolean(region))
+      .map(({ acc, region }) => ({
+        catalog: resolveCatalogForAccount(null, acc, []),
+        region,
+      }));
+    return findCheapestCommonSizeForTargets(targets, upCatalog.sizeMap);
+  }, [upConflicts, selectedEffectiveRegions, upCatalog.sizeMap]);
 
   const parsePositiveInt = (raw: string, min: number, max: number): number | null => {
     const trimmed = raw.trim();
@@ -75,7 +197,7 @@ export function DoUpDialog({
     );
 
   const handleStart = async () => {
-    if (selectedIds.length === 0) {
+    if (selectedAccountIds.length === 0) {
       notify.warning("请至少选择一个已配置 Token 的启用账号");
       return;
     }
@@ -87,12 +209,13 @@ export function DoUpDialog({
     try {
       await agentCall("doPool.up", {
         input: {
-          accountIds: selectedIds,
+          accountIds: selectedAccountIds,
           countMode: mode === "per_account_cfg" ? "per_account" : mode,
           countPerAccount: mode === "uniform" ? (parsedUniform ?? 0) : 0,
           totalCount: mode === "total" ? (parsedTotal ?? 0) : 0,
           tag: null,
           regionOverride: regionOverride.trim() || null,
+          sizeOverride: sizeOverride.trim() || null,
           useCloudInitOverride:
             cloudInitOverride === "account"
               ? null
@@ -126,7 +249,7 @@ export function DoUpDialog({
         <div className="scroll-slim flex-1 overflow-y-auto space-y-4 py-1 pr-1">
           <div className="space-y-1.5">
             <div className="flex items-center justify-between text-xs text-secondary">
-              <span>参与拉起的 DO 账号（{selectedIds.length}/{activeAccounts.length}）</span>
+              <span>参与拉起的 DO 账号（{selectedAccountIds.length}/{activeAccounts.length}）</span>
               <div className="flex gap-2">
                 <button
                   type="button"
@@ -233,33 +356,78 @@ export function DoUpDialog({
               </Field>
             )}
             <Field label="临时统一区域" hint="仅本次生效，留空按各账号配置">
-              <select
-                className={selectClass}
+              <DoRegionSelect
+                ariaLabel="临时统一区域"
                 value={regionOverride}
-                onChange={(e) => setRegionOverride(e.target.value)}
-              >
-                <option value="">跟随各账号自身区域</option>
-                {DO_REGIONS.filter((r) => r.value).map((r) => (
-                  <option key={r.value} value={r.value}>
-                    {r.label}
-                  </option>
-                ))}
-              </select>
+                onChange={setRegionOverride}
+                catalog={upCatalog}
+                availabilityMap={regionAvailabilityMap}
+                emptyLabel="跟随各账号自身区域"
+              />
             </Field>
-            <Field label="镜像策略覆盖">
-              <select
-                className={selectClass}
-                value={cloudInitOverride}
-                onChange={(e) =>
-                  setCloudInitOverride(e.target.value as typeof cloudInitOverride)
-                }
-              >
-                <option value="account">遵循各账号自身配置（默认免快照）</option>
-                <option value="cloud_init">强制免快照 cloud-init 直装（推荐）</option>
-                <option value="snapshot">强制走母机快照（需先构建快照）</option>
-              </select>
+            <Field label="临时统一机型" hint="仅本次生效，留空按各账号/全局配置">
+              <DoSizeSelect
+                ariaLabel="临时统一机型"
+                value={sizeOverride}
+                onChange={setSizeOverride}
+                catalog={upCatalog}
+                regionSlug={commonSizeFilterRegion}
+                emptyLabel="跟随各账号 / 全局默认机型"
+              />
             </Field>
+            <div className={mode === "per_account_cfg" ? "col-span-2" : undefined}>
+              <Field label="镜像策略覆盖">
+                <select
+                  className={selectClass}
+                  value={cloudInitOverride}
+                  onChange={(e) =>
+                    setCloudInitOverride(e.target.value as typeof cloudInitOverride)
+                  }
+                >
+                  <option value="account">遵循各账号自身配置（默认免快照）</option>
+                  <option value="cloud_init">强制免快照 cloud-init 直装（推荐）</option>
+                  <option value="snapshot">强制走母机快照（需先构建快照）</option>
+                </select>
+              </Field>
+            </div>
           </div>
+
+          {upConflicts.length > 0 && (
+            <div
+              role="alert"
+              className="space-y-2 rounded-control bg-warn-soft p-3 text-xs text-warn"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="flex items-center gap-1.5 font-medium">
+                  <AlertTriangle className="size-4 shrink-0" />
+                  检测到 {upConflicts.length} 个账号的区域与机型可能不兼容
+                </span>
+                {suggestedOverrideSize && (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    onClick={() => setSizeOverride(suggestedOverrideSize.slug)}
+                  >
+                    本次临时改用 {suggestedOverrideSize.slug}
+                    {suggestedOverrideSize.priceMonthly > 0
+                      ? `（${formatMonthlyPrice(suggestedOverrideSize.priceMonthly)}）`
+                      : ""}
+                  </Button>
+                )}
+              </div>
+              <ul className="space-y-1 pl-5 list-disc">
+                {upConflicts.slice(0, 5).map((c) => (
+                  <li key={c.accountName}>
+                    <span className="font-medium">{c.accountName}</span>：{c.message}
+                  </li>
+                ))}
+                {upConflicts.length > 5 && (
+                  <li>另有 {upConflicts.length - 5} 个账号存在类似冲突</li>
+                )}
+              </ul>
+            </div>
+          )}
 
           <div className="space-y-2 rounded-control border border-subtle bg-sunken/50 p-3">
             <div className="text-xs font-medium text-primary">拉起就绪后自动联动</div>
@@ -303,7 +471,7 @@ export function DoUpDialog({
           </Button>
           <Button
             onClick={() => void handleStart()}
-            disabled={submitting || selectedIds.length === 0 || Boolean(countError)}
+            disabled={submitting || selectedAccountIds.length === 0 || Boolean(countError)}
           >
             {submitting ? "提交中…" : "立即批量拉起"}
           </Button>
@@ -315,10 +483,12 @@ export function DoUpDialog({
 
 export function DoBuildSnapshotsDialog({
   accounts,
+  settings,
   onClose,
   onStarted,
 }: {
   accounts: DoAccountView[];
+  settings: DoPoolSettings;
   onClose: () => void;
   onStarted: () => void;
 }) {
@@ -332,13 +502,46 @@ export function DoBuildSnapshotsDialog({
   const [regionOverride, setRegionOverride] = useState("");
   const [submitting, setSubmitting] = useState(false);
 
+  const selectedEligible = useMemo(
+    () => eligible.filter((a) => selectedIds.includes(a.id)),
+    [eligible, selectedIds],
+  );
+  const selectedEligibleIds = useMemo(
+    () => selectedEligible.map((a) => a.id),
+    [selectedEligible],
+  );
+  const buildCatalog = useMemo(
+    () =>
+      resolvePoolCatalog(
+        selectedEligible.length > 0 ? selectedEligible : eligible,
+      ),
+    [selectedEligible, eligible],
+  );
+  const buildConflicts = useMemo(() => {
+    const out: { accountName: string; message: string }[] = [];
+    for (const acc of selectedEligible) {
+      if ((acc.catalog?.regions?.length ?? 0) === 0) continue;
+      const effRegion = regionOverride.trim() || acc.region.trim() || "sgp1";
+      const effSize = acc.size.trim() || settings.defaultSize;
+      const issue = checkRegionSizeCompatibility(
+        resolveCatalogForAccount(null, acc, []),
+        effRegion,
+        effSize,
+      );
+      if (issue) {
+        out.push({ accountName: acc.name, message: issue.message });
+      }
+    }
+    return out;
+  }, [selectedEligible, regionOverride, settings.defaultSize]);
+
   const toggle = (id: string) =>
     setSelectedIds((prev) =>
       prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id],
     );
 
   const handleBuild = async () => {
-    if (selectedIds.length === 0) {
+    if (selectedEligibleIds.length === 0) {
       notify.warning("请至少选择一个 DO 账号");
       return;
     }
@@ -346,7 +549,7 @@ export function DoBuildSnapshotsDialog({
     try {
       await agentCall("doPool.buildSnapshots", {
         input: {
-          accountIds: selectedIds,
+          accountIds: selectedEligibleIds,
           force,
           regionOverride: regionOverride.trim() || null,
         },
@@ -400,12 +603,32 @@ export function DoBuildSnapshotsDialog({
             ))}
           </div>
           <Field label="覆盖构建区域（可选）" hint="留空按账号自身区域，无区域默认 sgp1">
-            <Input
+            <DoRegionSelect
+              ariaLabel="覆盖构建区域"
               value={regionOverride}
-              placeholder="例如 sgp1 / fra1 / blr1"
-              onChange={(e) => setRegionOverride(e.target.value)}
+              onChange={setRegionOverride}
+              catalog={buildCatalog}
+              emptyLabel="按各账号自身区域（无区域默认 sgp1）"
             />
           </Field>
+          {buildConflicts.length > 0 && (
+            <div
+              role="alert"
+              className="space-y-1 rounded-control bg-warn-soft p-2.5 text-xs text-warn"
+            >
+              <div className="flex items-center gap-1.5 font-medium">
+                <AlertTriangle className="size-4 shrink-0" />
+                以下账号的目标区域与机型不兼容，构建临时母机可能失败：
+              </div>
+              <ul className="space-y-0.5 pl-5 list-disc">
+                {buildConflicts.slice(0, 4).map((c) => (
+                  <li key={c.accountName}>
+                    <span className="font-medium">{c.accountName}</span>：{c.message}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
           <Check
             label="强制覆盖重建（即使目标区域已有快照也重新构建）"
             checked={force}

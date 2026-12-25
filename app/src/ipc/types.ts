@@ -1464,6 +1464,7 @@ export interface IpcMethodContracts {
   "doPool.closeAccountBrowser": { params: { accountId: string }; result: Operation };
   "doPool.deleteSnapshot": { params: { input: Core.DoSnapshotDeleteInput }; result: null };
   "doPool.importJson": { params: { input: Core.DoPoolImportJsonInput }; result: Core.DoPoolImportJsonResult };
+  "doPool.fetchCatalog": { params: { input: Core.DoPoolFetchCatalogInput }; result: Core.DoAccountCatalog };
   "doPool.sync": { params: { input: Core.DoPoolSyncInput }; result: Operation };
   "doPool.buildSnapshots": { params: { input: Core.DoPoolBuildSnapshotsInput }; result: Operation };
   "doPool.up": { params: { input: Core.DoPoolUpInput }; result: Operation };

@@ -1,5 +1,11 @@
-import { useEffect, useState } from "react";
-import { Check as CheckIcon, KeyRound, Sparkles, Trash2 } from "lucide-react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import {
+  Check as CheckIcon,
+  KeyRound,
+  RefreshCw,
+  Sparkles,
+  Trash2,
+} from "lucide-react";
 import {
   Dialog,
   DialogContent,
@@ -14,24 +20,33 @@ import { Textarea } from "@/components/ui/textarea";
 import { Badge } from "@/components/ui/badge";
 import { agentCall } from "@/ipc/bridge";
 import type {
+  DoAccountCatalog,
+  DoAccountView,
   DoPoolPreset,
   DoPoolSettings,
   VpsNode,
 } from "@/ipc/coreBindings";
 import { notify } from "@/lib/notify";
-import { Check, Field, attempt, selectClass } from "./shared";
+import {
+  countRegionsSupportingSize,
+  isRegionDeployable,
+  resolvePoolCatalog,
+} from "./catalog";
+import { Check, DoSizeSelect, Field, attempt, selectClass } from "./shared";
 
 const DEFAULT_BASE_IMAGE = "debian-13-x64";
 
 export function DoPresetAndSettingsDialog({
   settings,
   presets,
+  accounts,
   defaultClashPath,
   onClose,
   onChanged,
 }: {
   settings: DoPoolSettings;
   presets: DoPoolPreset[];
+  accounts: DoAccountView[];
   defaultClashPath: string | null;
   onClose: () => void;
   onChanged: () => void;
@@ -40,6 +55,19 @@ export function DoPresetAndSettingsDialog({
   const [createMode, setCreateMode] = useState("local");
   const [vpsNodes, setVpsNodes] = useState<VpsNode[]>([]);
   const [busy, setBusy] = useState(false);
+  const [refreshingCatalog, setRefreshingCatalog] = useState(false);
+  const [refreshedCatalog, setRefreshedCatalog] =
+    useState<DoAccountCatalog | null>(null);
+  const catalogFetchSeqRef = useRef(0);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      catalogFetchSeqRef.current += 1;
+    };
+  }, []);
 
   // 本地一键生成表单
   const [localName, setLocalName] = useState("默认 DO 预设");
@@ -70,6 +98,46 @@ export function DoPresetAndSettingsDialog({
 
   // 全局设置表单
   const [cfg, setCfg] = useState<DoPoolSettings>(settings);
+
+  const poolCatalog = useMemo(
+    () => resolvePoolCatalog(accounts, refreshedCatalog),
+    [refreshedCatalog, accounts],
+  );
+  const defaultSizeSupport = useMemo(
+    () => countRegionsSupportingSize(poolCatalog, cfg.defaultSize),
+    [poolCatalog, cfg.defaultSize],
+  );
+  const hasAnyTokenAccount = useMemo(
+    () =>
+      accounts.some((a) => a.hasApiToken && a.lifecycleStatus !== "closed"),
+    [accounts],
+  );
+
+  const handleRefreshPoolCatalog = async () => {
+    const seq = ++catalogFetchSeqRef.current;
+    setRefreshingCatalog(true);
+    try {
+      const cat = await agentCall("doPool.fetchCatalog", {
+        input: { accountId: null, apiToken: null, proxyId: null },
+      });
+      if (!mountedRef.current || seq !== catalogFetchSeqRef.current) return;
+      setRefreshedCatalog(cat);
+      const avail = (cat.regions ?? []).filter((r) =>
+        isRegionDeployable(r, true),
+      ).length;
+      notify.success(
+        `已刷新云端目录：${avail} 个可用区，${cat.sizes?.length ?? 0} 种机型`,
+      );
+      onChanged();
+    } catch (e) {
+      if (!mountedRef.current || seq !== catalogFetchSeqRef.current) return;
+      notify.error("刷新云端目录失败", e);
+    } finally {
+      if (mountedRef.current && seq === catalogFetchSeqRef.current) {
+        setRefreshingCatalog(false);
+      }
+    }
+  };
 
   useEffect(() => {
     void agentCall("vps.list", {})
@@ -449,9 +517,11 @@ export function DoPresetAndSettingsDialog({
                   />
                 </Field>
                 <Field label="默认机型规格">
-                  <Input
+                  <DoSizeSelect
+                    ariaLabel="默认机型规格"
                     value={cfg.defaultSize}
-                    onChange={(e) => setCfg({ ...cfg, defaultSize: e.target.value })}
+                    onChange={(defaultSize) => setCfg({ ...cfg, defaultSize })}
+                    catalog={poolCatalog}
                   />
                 </Field>
                 <Field label="每号默认拉起数量">
@@ -464,6 +534,43 @@ export function DoPresetAndSettingsDialog({
                     onChange={(e) => setCfg({ ...cfg, defaultCount: Number(e.target.value) })}
                   />
                 </Field>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                <span
+                  className={
+                    defaultSizeSupport && defaultSizeSupport.supported === 0
+                      ? "text-warn"
+                      : "text-muted"
+                  }
+                >
+                  {defaultSizeSupport
+                    ? defaultSizeSupport.supported === 0
+                      ? `⚠ 当前已同步目录中暂无地区支持 ${cfg.defaultSize}，建议切换其他默认机型。`
+                      : defaultSizeSupport.supported <
+                          defaultSizeSupport.totalAvailable
+                        ? `当前已同步目录中 ${defaultSizeSupport.supported}/${defaultSizeSupport.totalAvailable} 个可用区支持 ${cfg.defaultSize}（${defaultSizeSupport.sampleSlugs.join(", ")}）；其他区域请在账号配置或拉起时单独选择机型。`
+                        : `当前已同步的全部 ${defaultSizeSupport.totalAvailable} 个可用区均支持 ${cfg.defaultSize}。`
+                    : "尚未同步云端机型目录；可先刷新目录查看各地区对默认机型的支持情况。"}
+                </span>
+                {hasAnyTokenAccount && (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    disabled={refreshingCatalog || busy}
+                    onClick={() => void handleRefreshPoolCatalog()}
+                  >
+                    <RefreshCw
+                      className={
+                        refreshingCatalog
+                          ? "size-3.5 animate-spin"
+                          : "size-3.5"
+                      }
+                    />
+                    {refreshingCatalog ? "刷新中…" : "刷新云端目录"}
+                  </Button>
+                )}
               </div>
 
               <Field label="DO API 网络路由策略">

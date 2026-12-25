@@ -97,7 +97,7 @@ fn validate_slug_optional(raw: &str, label: &str) -> Result<String, CoreError> {
     if trimmed.len() > 64
         || !trimmed
             .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
     {
         return Err(CoreError::validation(format!("{label}格式不正确")));
     }
@@ -145,6 +145,7 @@ pub(crate) struct RawDoAccountRow {
     pub do_account_status: Option<String>,
     pub droplet_limit: Option<u32>,
     pub balance: Option<DoAccountBalance>,
+    pub catalog: Option<DoAccountCatalog>,
     pub region: String,
     pub size: String,
     pub snapshot_mode: String,
@@ -607,7 +608,7 @@ impl KeeperRepository {
                     droplet_limit, balance_json, region, size, snapshot_mode, pinned_snapshot_id,
                     default_count, profile_rel, browser_engine, proxy_id, timezone_mode,
                     locale_mode, timezone, locale, exit_ip, detected_at, note,
-                    last_synced_at, last_error, created_at, updated_at
+                    last_synced_at, last_error, created_at, updated_at, catalog_json
              FROM do_accounts
              ORDER BY sort_order ASC, created_at ASC, name COLLATE NOCASE ASC",
         )?;
@@ -625,6 +626,9 @@ impl KeeperRepository {
                 droplet_limit: r.get(9)?,
                 balance: r
                     .get::<_, Option<String>>(10)?
+                    .and_then(|s| serde_json::from_str(&s).ok()),
+                catalog: r
+                    .get::<_, Option<String>>(30)?
                     .and_then(|s| serde_json::from_str(&s).ok()),
                 region: r.get(11)?,
                 size: r.get(12)?,
@@ -657,11 +661,7 @@ impl KeeperRepository {
             .ok_or_else(|| CoreError::not_found("DO 账号不存在"))
     }
 
-    pub(crate) fn do_account_token(
-        &self,
-        id: &str,
-        seal: &SealingBox,
-    ) -> Result<String, CoreError> {
+    pub(crate) fn do_account_sealed_token(&self, id: &str) -> Result<Option<String>, CoreError> {
         let sealed: Option<String> = self
             .connection()
             .query_row(
@@ -671,7 +671,15 @@ impl KeeperRepository {
             )
             .optional()?
             .flatten();
-        let Some(sealed) = sealed else {
+        Ok(sealed)
+    }
+
+    pub(crate) fn do_account_token(
+        &self,
+        id: &str,
+        seal: &SealingBox,
+    ) -> Result<String, CoreError> {
+        let Some(sealed) = self.do_account_sealed_token(id)? else {
             return Err(CoreError::validation("该 DO 账号尚未配置 API Token"));
         };
         seal.unseal_do_account_token(id, &sealed)
@@ -844,12 +852,16 @@ impl KeeperRepository {
             } else {
                 prev.locale
             };
+            let invalidate_catalog =
+                lifecycle == "closed" || input.clear_api_token || raw_token_input.is_some();
             db.execute(
                 "UPDATE do_accounts
                  SET name=?2, enabled=?3, lifecycle_status=?4, sealed_api_token=?5, token_hint=?6,
                      region=?7, size=?8, snapshot_mode=?9, pinned_snapshot_id=?10, default_count=?11,
                      browser_engine=?12, proxy_id=?13, timezone_mode=?14, locale_mode=?15,
-                     timezone=?16, locale=?17, note=?18, updated_at=?19
+                     timezone=?16, locale=?17, note=?18,
+                     catalog_json=CASE WHEN ?20 != 0 THEN NULL ELSE catalog_json END,
+                     updated_at=?19
                  WHERE id=?1",
                 params![
                     id,
@@ -871,6 +883,7 @@ impl KeeperRepository {
                     locale,
                     input.note,
                     now,
+                    invalidate_catalog as i64,
                 ],
             )?;
         } else {
@@ -947,11 +960,33 @@ impl KeeperRepository {
         Ok(())
     }
 
+    /// 仅当账号未归档且加密 Token 仍与发起请求时一致时才落盘目录缓存，防止并发换 Token/归档后写回旧目录。
+    pub(crate) fn do_account_save_catalog_if_token_matches(
+        &self,
+        account_id: &str,
+        expected_sealed_token: &str,
+        catalog: &DoAccountCatalog,
+    ) -> Result<bool, CoreError> {
+        let catalog_json = encode_json(catalog)?;
+        let updated = self.connection().execute(
+            "UPDATE do_accounts
+             SET catalog_json = ?2, updated_at = ?3
+             WHERE id = ?1 AND lifecycle_status <> 'closed' AND sealed_api_token = ?4",
+            params![account_id, catalog_json, now_iso(), expected_sealed_token],
+        )?;
+        Ok(updated > 0)
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Sync writes account, balance, catalog, snapshots and droplets atomically"
+    )]
     pub(crate) fn do_account_save_sync(
         &self,
         account_id: &str,
         info: &DoApiAccount,
         balance: Option<&DoAccountBalance>,
+        catalog: Option<&DoAccountCatalog>,
         snapshots: &[DoApiSnapshot],
         pool_droplets: &[DoApiDroplet],
         temp_mothers: &[DoApiDroplet],
@@ -960,11 +995,42 @@ impl KeeperRepository {
         let balance_json = balance.map(encode_json).transpose()?;
         let tx = self.connection().unchecked_transaction()?;
 
+        let catalog_json: Option<String> = match catalog {
+            Some(new_cat) if new_cat.regions.is_empty() || new_cat.sizes.is_empty() => {
+                let prev: Option<DoAccountCatalog> = tx
+                    .query_row(
+                        "SELECT catalog_json FROM do_accounts WHERE id = ?1",
+                        [account_id],
+                        |r| r.get::<_, Option<String>>(0),
+                    )
+                    .optional()?
+                    .flatten()
+                    .and_then(|s| serde_json::from_str(&s).ok());
+                let merged = DoAccountCatalog {
+                    regions: if new_cat.regions.is_empty() {
+                        prev.as_ref().map(|p| p.regions.clone()).unwrap_or_default()
+                    } else {
+                        new_cat.regions.clone()
+                    },
+                    sizes: if new_cat.sizes.is_empty() {
+                        prev.as_ref().map(|p| p.sizes.clone()).unwrap_or_default()
+                    } else {
+                        new_cat.sizes.clone()
+                    },
+                    synced_at: new_cat.synced_at.clone(),
+                };
+                Some(encode_json(&merged)?)
+            }
+            Some(new_cat) => Some(encode_json(new_cat)?),
+            None => None,
+        };
+
         tx.execute(
             "UPDATE do_accounts
              SET email=?2, do_account_status=?3, droplet_limit=?4,
                  balance_json=COALESCE(?5, balance_json),
-                 last_synced_at=?6, last_error=NULL, updated_at=?6
+                 catalog_json=COALESCE(?6, catalog_json),
+                 last_synced_at=?7, last_error=NULL, updated_at=?7
              WHERE id=?1",
             params![
                 account_id,
@@ -972,6 +1038,7 @@ impl KeeperRepository {
                 info.status,
                 info.droplet_limit,
                 balance_json,
+                catalog_json,
                 now,
             ],
         )?;

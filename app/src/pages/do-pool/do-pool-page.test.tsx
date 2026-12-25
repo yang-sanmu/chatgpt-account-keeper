@@ -76,6 +76,7 @@ const sampleState: DoPoolState = {
         monthToDateUsage: "5.00",
         generatedAt: "2026-12-21T00:00:00Z",
       },
+      catalog: null,
       region: "sgp1",
       size: "",
       snapshotMode: "auto",
@@ -387,5 +388,258 @@ describe("DoPoolPage", () => {
     ).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "清空筛选条件" }));
     expect(await screen.findByText("198.51.100.88")).toBeInTheDocument();
+  });
+
+  it("renders dynamic synced regions/sizes, flags sfo3+$4 incompatibility with one-click fix, supports live refresh, and estimates actual droplet cost", async () => {
+    const syncedCatalog = {
+      regions: [
+        {
+          slug: "sfo2",
+          name: "San Francisco 2",
+          available: true,
+          sizes: ["s-1vcpu-1gb", "s-1vcpu-2gb"],
+        },
+        {
+          slug: "sfo3",
+          name: "San Francisco 3",
+          available: true,
+          sizes: ["s-1vcpu-1gb", "s-1vcpu-2gb"],
+        },
+        {
+          slug: "sgp1",
+          name: "Singapore 1",
+          available: true,
+          sizes: ["s-1vcpu-512mb-10gb", "s-1vcpu-1gb", "s-1vcpu-2gb"],
+        },
+        {
+          slug: "sfo1",
+          name: "San Francisco 1",
+          available: false,
+          sizes: [],
+        },
+      ],
+      sizes: [
+        {
+          slug: "s-1vcpu-512mb-10gb",
+          memoryMb: 512,
+          vcpus: 1,
+          diskGb: 10,
+          transferTb: 0.5,
+          priceMonthly: 4,
+          priceHourly: 0.00595,
+          regions: ["sgp1"],
+          available: true,
+          description: "Basic",
+        },
+        {
+          slug: "s-1vcpu-1gb",
+          memoryMb: 1024,
+          vcpus: 1,
+          diskGb: 25,
+          transferTb: 1,
+          priceMonthly: 6,
+          priceHourly: 0.00893,
+          regions: ["sgp1", "sfo2", "sfo3"],
+          available: true,
+          description: "Basic",
+        },
+        {
+          slug: "s-1vcpu-2gb",
+          memoryMb: 2048,
+          vcpus: 1,
+          diskGb: 50,
+          transferTb: 2,
+          priceMonthly: 12,
+          priceHourly: 0.01786,
+          regions: ["sgp1", "sfo2", "sfo3"],
+          available: true,
+          description: "Basic",
+        },
+      ],
+      syncedAt: "2026-12-25T10:00:00Z",
+    };
+
+    const stateWithCatalog: DoPoolState = {
+      ...sampleState,
+      accounts: [
+        {
+          ...sampleState.accounts[0]!,
+          region: "sfo3",
+          size: "",
+          catalog: syncedCatalog,
+        },
+      ],
+      droplets: [
+        {
+          ...sampleState.droplets[0]!,
+          dropletId: "2001",
+          region: "sfo3",
+          sizeSlug: "s-1vcpu-1gb",
+        },
+        {
+          ...sampleState.droplets[0]!,
+          dropletId: "2002",
+          name: "vpn-do-sgp-002",
+          publicIpv4: "198.51.100.89",
+          region: "sfo2",
+          sizeSlug: "s-1vcpu-2gb",
+        },
+      ],
+    };
+
+    mockAgentCall.mockImplementation(async (method: string) => {
+      if (method === "doPool.state") return stateWithCatalog;
+      if (method === "doPool.fetchCatalog") return syncedCatalog;
+      if (method === "doPool.renderArtifacts") return sampleArtifacts;
+      return null;
+    });
+
+    const user = userEvent.setup();
+    render(<DoPoolPage />);
+
+    // 顶部实时费用按实际机型汇总：$0.00893 + $0.01786 = $0.027/小时
+    expect(await screen.findByText("$0.027/小时")).toBeInTheDocument();
+    // 账号卡片直接提示 sfo3 不支持默认 $4 机型
+    expect(
+      screen.getByText(/区域 sfo3 · 旧金山 3 当前不支持机型 s-1vcpu-512mb-10gb/),
+    ).toBeInTheDocument();
+
+    // 打开账号配置弹窗：可见 sfo2，不可用 sfo1 为 disabled，且有一键切换最低配按钮
+    await user.click(screen.getByRole("button", { name: "配置" }));
+    const accRegionSelect = await screen.findByLabelText("目标区域");
+    expect(accRegionSelect).toHaveValue("sfo3");
+    expect(
+      screen.getByRole("option", { name: /sfo2 · 旧金山 2（最低 \$6\/月）/ }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("option", { name: /sfo1 · 旧金山 1（不可用）/ }),
+    ).toBeDisabled();
+
+    // 点击刷新地区/机型触发 doPool.fetchCatalog（显式直连传 ""）
+    await user.click(screen.getByRole("button", { name: /刷新地区\/机型/ }));
+    await waitFor(() => {
+      expect(mockAgentCall).toHaveBeenCalledWith("doPool.fetchCatalog", {
+        input: {
+          accountId: "doacc_1",
+          apiToken: null,
+          proxyId: "",
+        },
+      });
+    });
+
+    // 一键改用该区最低可用机型 s-1vcpu-1gb（$6/月），冲突告警消失
+    const fixBtn = screen.getByRole("button", {
+      name: /改用 s-1vcpu-1gb（\$6\/月）/,
+    });
+    await user.click(fixBtn);
+    expect(screen.getByLabelText("规格机型")).toHaveValue("s-1vcpu-1gb");
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "取消" }));
+
+    // 批量拉起弹窗：选择 sfo3 时提示冲突，支持一键临时改用 s-1vcpu-1gb 并携带 sizeOverride 提交
+    await user.click(screen.getByRole("button", { name: /批量拉起/ }));
+    expect(
+      await screen.findByText(/检测到 1 个账号的区域与机型可能不兼容/),
+    ).toBeInTheDocument();
+    await user.click(
+      screen.getByRole("button", {
+        name: /本次临时改用 s-1vcpu-1gb（\$6\/月）/,
+      }),
+    );
+    expect(screen.getByLabelText("临时统一机型")).toHaveValue("s-1vcpu-1gb");
+    await user.click(screen.getByRole("button", { name: "立即批量拉起" }));
+    await waitFor(() => {
+      expect(mockAgentCall).toHaveBeenCalledWith("doPool.up", {
+        input: expect.objectContaining({
+          sizeOverride: "s-1vcpu-1gb",
+        }),
+      });
+    });
+  });
+
+  it("drops in-flight catalog refresh and hides old account catalog when replacing API token", async () => {
+    const oldCatalog = {
+      regions: [
+        {
+          slug: "sfo3",
+          name: "San Francisco 3",
+          available: true,
+          sizes: ["s-1vcpu-1gb"],
+        },
+      ],
+      sizes: [
+        {
+          slug: "s-1vcpu-1gb",
+          memoryMb: 1024,
+          vcpus: 1,
+          diskGb: 25,
+          transferTb: 1,
+          priceMonthly: 6,
+          priceHourly: 0.00893,
+          regions: ["sfo3"],
+          available: true,
+          description: "Basic",
+        },
+      ],
+      syncedAt: "2026-12-25T10:00:00Z",
+    };
+
+    const deferred: { resolve: ((v: typeof oldCatalog) => void) | null } = {
+      resolve: null,
+    };
+    mockAgentCall.mockImplementation(async (method: string) => {
+      if (method === "doPool.state") {
+        return {
+          ...sampleState,
+          accounts: [
+            {
+              ...sampleState.accounts[0]!,
+              region: "sfo3",
+              size: "s-1vcpu-1gb",
+              catalog: oldCatalog,
+            },
+          ],
+        };
+      }
+      if (method === "doPool.fetchCatalog") {
+        return new Promise((resolve) => {
+          deferred.resolve = resolve;
+        });
+      }
+      return null;
+    });
+
+    const user = userEvent.setup();
+    render(<DoPoolPage />);
+
+    // 账号卡片显示已配置机型的价格
+    expect(await screen.findByText(/\$6\/月/)).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "配置" }));
+    expect(
+      await screen.findByText(/已按该账号实时同步（1 个可用区）/),
+    ).toBeInTheDocument();
+
+    // 发起旧 Token 的刷新请求（挂起中）
+    await user.click(screen.getByRole("button", { name: /刷新地区\/机型/ }));
+    expect(screen.getByRole("button", { name: /刷新中/ })).toBeDisabled();
+
+    // 挂起期间输入新 Token：立即停止显示旧账号已同步态，且恢复按钮可点
+    const tokenInput = screen.getByPlaceholderText(/输入新 Token 以替换/);
+    await user.type(tokenInput, "dop_v1_brand_new_token_9999");
+    expect(
+      screen.queryByText(/已按该账号实时同步/),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: /刷新地区\/机型/ }),
+    ).toBeEnabled();
+
+    // 旧请求迟到返回：必须被丢弃，不能把旧账号目录复活成新 Token 的实时目录
+    deferred.resolve?.(oldCatalog);
+    await waitFor(() => {
+      expect(
+        screen.queryByText(/已按该账号实时同步/),
+      ).not.toBeInTheDocument();
+    });
   });
 });

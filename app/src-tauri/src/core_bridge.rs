@@ -14,13 +14,13 @@ use keeper_core::browser::{
     ICLOUD_RESOURCE_PREFIX,
 };
 use keeper_core::do_pool::{
-    DoAccountBrowserOpenInput, DoAccountRemoveInput, DoAccountSave, DoPoolArtifacts,
-    DoPoolBuildSnapshotsInput, DoPoolClashSyncInput, DoPoolClashSyncPreview, DoPoolDownInput,
-    DoPoolExportBundleInput, DoPoolImportJsonInput, DoPoolImportJsonResult,
-    DoPoolImportProxiesInput, DoPoolJsonExportInput, DoPoolPreset, DoPoolPresetCloneVps,
-    DoPoolPresetCreateLocal, DoPoolPresetImportManual, DoPoolRecreateDropletInput,
-    DoPoolRenderInput, DoPoolSettings, DoPoolState, DoPoolSyncInput, DoPoolUpInput,
-    DoSnapshotDeleteInput,
+    DoAccountBrowserOpenInput, DoAccountCatalog, DoAccountRemoveInput, DoAccountSave,
+    DoPoolArtifacts, DoPoolBuildSnapshotsInput, DoPoolClashSyncInput, DoPoolClashSyncPreview,
+    DoPoolDownInput, DoPoolExportBundleInput, DoPoolFetchCatalogInput, DoPoolImportJsonInput,
+    DoPoolImportJsonResult, DoPoolImportProxiesInput, DoPoolJsonExportInput, DoPoolPreset,
+    DoPoolPresetCloneVps, DoPoolPresetCreateLocal, DoPoolPresetImportManual,
+    DoPoolRecreateDropletInput, DoPoolRenderInput, DoPoolSettings, DoPoolState, DoPoolSyncInput,
+    DoPoolUpInput, DoSnapshotDeleteInput,
 };
 use keeper_core::dto::{
     AccountCredentialsInput, AccountInspectInput, AccountPatch, AccountPlanQueryInput,
@@ -1229,6 +1229,20 @@ pub async fn core_do_pool_import_json(
 ) -> Result<DoPoolImportJsonResult, ApiError> {
     let core = state.require_core()?;
     core.do_pool_import_json(input).map_err(ApiError::from)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn core_do_pool_fetch_catalog(
+    app: AppHandle,
+    state: State<'_, Arc<CoreState>>,
+    input: DoPoolFetchCatalogInput,
+) -> Result<DoAccountCatalog, ApiError> {
+    let core = state.require_core()?;
+    state.ensure_event_forwarder(&app, &core);
+    core.do_pool_fetch_catalog(input)
+        .await
+        .map_err(ApiError::from)
 }
 
 #[tauri::command]
@@ -4231,6 +4245,7 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
             core_do_account_close_browser,
             core_do_snapshot_delete,
             core_do_pool_import_json,
+            core_do_pool_fetch_catalog,
             core_do_pool_sync,
             core_do_pool_build_snapshots,
             core_do_pool_up,

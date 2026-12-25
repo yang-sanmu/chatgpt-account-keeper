@@ -7,7 +7,7 @@ use sha2::{Digest, Sha256};
 
 use crate::error::{codes, CoreError};
 
-pub const SCHEMA_VERSION: u32 = 23;
+pub const SCHEMA_VERSION: u32 = 24;
 
 /// 开发期某版曾将 `link_revision` 列直接写进 v14。仅兼容这一条已知校验和。
 pub const V14_WITH_LINK_REVISION_CHECKSUM: &str =
@@ -150,6 +150,11 @@ pub const MIGRATIONS: &[MigrationDef] = &[
         version: 23,
         name: "do-pool",
         sql: include_str!("../../migrations/v23.sql"),
+    },
+    MigrationDef {
+        version: 24,
+        name: "do-account-catalog",
+        sql: include_str!("../../migrations/v24.sql"),
     },
 ];
 
@@ -360,7 +365,7 @@ mod tests {
         }
         conn.pragma_update(None, "user_version", 21).unwrap();
         apply_migrations(&mut conn, "now", None).unwrap();
-        assert_eq!(get_schema_version(&conn).unwrap(), 23);
+        assert_eq!(get_schema_version(&conn).unwrap(), SCHEMA_VERSION);
         conn.execute("INSERT INTO vps_nodes(id,host,tag,created_at,updated_at) VALUES ('a','example.com','one','now','now')",[]).unwrap();
         let status: String = conn
             .query_row("SELECT verify_status FROM vps_nodes", [], |r| r.get(0))
@@ -657,5 +662,47 @@ mod tests {
             )
             .unwrap();
         assert_eq!(after_del, None);
+    }
+
+    #[test]
+    fn v23_database_upgrades_to_v24_with_do_account_catalog_column() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+        conn.execute_batch(MIGRATION_LEDGER_SQL).unwrap();
+
+        for migration in MIGRATIONS.iter().filter(|m| m.version <= 23) {
+            conn.execute_batch(migration.sql).unwrap();
+            let checksum = sha256_hex(migration.sql);
+            conn.execute(
+                "INSERT INTO schema_migrations VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    migration.version,
+                    migration.name,
+                    checksum,
+                    "2026-12-21T00:00:00Z",
+                    "0.4.2"
+                ],
+            )
+            .unwrap();
+        }
+        conn.pragma_update(None, "user_version", 23u32).unwrap();
+        conn.execute(
+            "INSERT INTO do_accounts(id, name, profile_rel, created_at, updated_at)
+             VALUES ('doacc_v23', 'legacy-do', 'do-profiles/doacc_v23', '2026-12-21T00:00:00Z', '2026-12-21T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+
+        apply_migrations(&mut conn, "2026-12-25T00:00:00Z", Some("0.4.3")).unwrap();
+        assert_eq!(get_schema_version(&conn).unwrap(), SCHEMA_VERSION);
+
+        let catalog_json: Option<String> = conn
+            .query_row(
+                "SELECT catalog_json FROM do_accounts WHERE id = 'doacc_v23'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(catalog_json, None);
     }
 }

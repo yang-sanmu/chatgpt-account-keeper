@@ -105,6 +105,54 @@ pub struct DoAccountBalance {
     pub generated_at: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+#[serde(rename_all = "camelCase")]
+pub struct DoCatalogRegion {
+    pub slug: String,
+    pub name: String,
+    pub available: bool,
+    #[serde(default)]
+    pub sizes: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+#[serde(rename_all = "camelCase")]
+pub struct DoCatalogSize {
+    pub slug: String,
+    pub memory_mb: u32,
+    pub vcpus: u32,
+    pub disk_gb: u32,
+    pub transfer_tb: f64,
+    pub price_monthly: f64,
+    pub price_hourly: f64,
+    #[serde(default)]
+    pub regions: Vec<String>,
+    pub available: bool,
+    pub description: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+#[serde(rename_all = "camelCase")]
+pub struct DoAccountCatalog {
+    #[serde(default)]
+    pub regions: Vec<DoCatalogRegion>,
+    #[serde(default)]
+    pub sizes: Vec<DoCatalogSize>,
+    pub synced_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+#[serde(rename_all = "camelCase")]
+pub struct DoPoolFetchCatalogInput {
+    pub account_id: Option<String>,
+    pub api_token: Option<String>,
+    pub proxy_id: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[cfg_attr(feature = "specta", derive(specta::Type))]
 #[serde(rename_all = "camelCase")]
@@ -144,6 +192,7 @@ pub struct DoAccountView {
     pub do_account_status: Option<String>,
     pub droplet_limit: Option<u32>,
     pub balance: Option<DoAccountBalance>,
+    pub catalog: Option<DoAccountCatalog>,
     pub region: String,
     pub size: String,
     pub snapshot_mode: String,
@@ -279,6 +328,8 @@ pub struct DoPoolUpInput {
     pub tag: Option<String>,
     #[serde(default)]
     pub region_override: Option<String>,
+    #[serde(default)]
+    pub size_override: Option<String>,
     pub use_cloud_init_override: Option<bool>,
     pub auto_import_proxies: bool,
     pub import_hy2: bool,

@@ -505,7 +505,7 @@ async fn mock_do_api_sync_up_import_and_down_cleanup_proxies() {
     assert_eq!(created.len(), 2);
     {
         let repo = core.lock_repo().unwrap();
-        repo.do_account_save_sync(&acc.id, &info, bal.as_ref(), &[], &created, &[])
+        repo.do_account_save_sync(&acc.id, &info, bal.as_ref(), None, &[], &created, &[])
             .unwrap();
     }
 
@@ -1211,6 +1211,7 @@ async fn b04_b06_b07_b09_b11_b12_orchestration_regressions() {
                 total_count: 0,
                 tag: None,
                 region_override: None,
+                size_override: None,
                 use_cloud_init_override: Some(true),
                 auto_import_proxies: false,
                 import_hy2: false,
@@ -1782,6 +1783,7 @@ async fn followups_cloud_init_default_region_override_and_f1_f4_f11_f12_status_m
                 count_per_account: 0,
                 tag: None,
                 region_override: Some("fra1".into()),
+                size_override: None,
                 use_cloud_init_override: None,
                 auto_import_proxies: false,
                 import_hy2: false,
@@ -2137,6 +2139,383 @@ async fn b05_r2_json_import_blocked_during_queued_down_prevents_cross_account_de
         .do_account_token(&acc_ids[6], &core.sealing)
         .unwrap();
     assert_eq!(updated_tok, "dop_v1_after_done_token_7777");
+
+    server.abort();
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[tokio::test]
+async fn do_pool_catalog_sync_fetch_and_size_override() {
+    let (root, core) = temp_core("do-pool-catalog");
+    core.do_pool_create_preset_local(DoPoolPresetCreateLocal {
+        name: "catalog-preset".into(),
+        base_image: "debian-13-x64".into(),
+        vless_port: 56702,
+        hy2_port: 443,
+        sni_domain: "aws.amazon.com".into(),
+        activate: true,
+    })
+    .unwrap();
+
+    let st = core
+        .do_account_save(DoAccountSave {
+            name: "do-sfo".into(),
+            api_token: Some("dop_v1_catalog_saved_1111".into()),
+            enabled: true,
+            lifecycle_status: "active".into(),
+            region: "sfo3".into(),
+            size: "".into(),
+            snapshot_mode: "cloud_init".into(),
+            browser_engine: "chrome".into(),
+            timezone_mode: "auto".into(),
+            locale_mode: "auto".into(),
+            default_count: Some(1),
+            ..Default::default()
+        })
+        .unwrap();
+    let acc_id = st.accounts[0].id.clone();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let api_base = format!("http://{addr}/v2");
+    let created_payloads = Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+    let srv_payloads = Arc::clone(&created_payloads);
+    let base_for_links = api_base.clone();
+
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let payloads = Arc::clone(&srv_payloads);
+            let links_base = base_for_links.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 32768];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first = req.lines().next().unwrap_or("");
+                let mut parts = first.split_whitespace();
+                let method = parts.next().unwrap_or("GET");
+                let path = parts.next().unwrap_or("/");
+                let auth = req
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        if k.eq_ignore_ascii_case("authorization") {
+                            Some(v.trim().to_string())
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or_default();
+                let body_val: serde_json::Value = req
+                    .split_once("\r\n\r\n")
+                    .and_then(|(_, b)| serde_json::from_str(b).ok())
+                    .unwrap_or_default();
+
+                let (status, body) = if method == "GET" && path == "/v2/account" {
+                    (
+                        "200 OK",
+                        r#"{"account":{"email":"sfo@example.com","droplet_limit":10,"status":"active"}}"#
+                            .to_string(),
+                    )
+                } else if method == "GET" && path == "/v2/customers/my/balance" {
+                    ("404 Not Found", r#"{"message":"not found"}"#.to_string())
+                } else if method == "GET" && path.starts_with("/v2/snapshots") {
+                    ("200 OK", r#"{"snapshots":[]}"#.to_string())
+                } else if method == "GET" && path.starts_with("/v2/regions") {
+                    if path.contains("?page=2") {
+                        (
+                            "200 OK",
+                            r#"{"regions":[
+                                {"slug":"sfo3","name":"San Francisco 3","available":true,"sizes":["s-1vcpu-1gb","so1_5-2vcpu-16gb"]},
+                                {"slug":"sfo1","name":null,"available":false,"sizes":null}
+                            ]}"#
+                            .to_string(),
+                        )
+                    } else {
+                        let next_url = format!("{links_base}/regions?page=2");
+                        (
+                            "200 OK",
+                            serde_json::json!({
+                                "regions": [
+                                    {
+                                        "slug": "sfo2",
+                                        "name": "San Francisco 2",
+                                        "available": true,
+                                        "sizes": ["s-1vcpu-1gb"]
+                                    },
+                                    {
+                                        "slug": "sgp1",
+                                        "name": "Singapore 1",
+                                        "available": true,
+                                        "sizes": ["s-1vcpu-512mb-10gb", "s-1vcpu-1gb"]
+                                    }
+                                ],
+                                "links": { "pages": { "next": next_url } }
+                            })
+                            .to_string(),
+                        )
+                    }
+                } else if method == "GET" && path.starts_with("/v2/sizes") {
+                    if auth.contains("dop_v1_preview_only_2222") {
+                        (
+                            "200 OK",
+                            r#"{"sizes":[
+                                {"slug":"s-1vcpu-2gb","memory":2048,"vcpus":1,"disk":50,"transfer":2.0,"price_monthly":12.0,"price_hourly":0.01786,"regions":["sfo2","sfo3"],"available":true,"description":"Basic"}
+                            ]}"#
+                            .to_string(),
+                        )
+                    } else {
+                        (
+                            "200 OK",
+                            r#"{"sizes":[
+                                {"slug":"so1_5-2vcpu-16gb","memory":16384,"vcpus":2,"disk":450,"transfer":null,"price_monthly":131.0,"price_hourly":0.19494,"regions":["sfo3"],"available":true,"description":null},
+                                {"slug":"s-1vcpu-1gb","memory":1024,"vcpus":1,"disk":25,"transfer":1.0,"price_monthly":6.0,"price_hourly":0.00893,"regions":["sgp1","sfo2","sfo3"],"available":true,"description":"Basic"},
+                                {"slug":"s-1vcpu-512mb-10gb","memory":512,"vcpus":1,"disk":10,"transfer":0.5,"price_monthly":4.0,"price_hourly":0.00595,"regions":["sgp1"],"available":true,"description":"Basic"}
+                            ]}"#
+                            .to_string(),
+                        )
+                    }
+                } else if method == "POST" && path == "/v2/droplets" {
+                    payloads.lock().unwrap().push(body_val.clone());
+                    let sz = body_val["size"].as_str().unwrap_or("");
+                    let reg = body_val["region"].as_str().unwrap_or("");
+                    if reg == "sfo3" && sz == "s-1vcpu-512mb-10gb" {
+                        (
+                            "422 Unprocessable Entity",
+                            r#"{"id":"unprocessable_entity","message":"Size is not available in this region."}"#
+                                .to_string(),
+                        )
+                    } else {
+                        (
+                            "202 Accepted",
+                            serde_json::json!({
+                                "droplets": [{
+                                    "id": 7701,
+                                    "name": "vpn-do-sfo-001",
+                                    "status": "active",
+                                    "size_slug": sz,
+                                    "region": {"slug": reg},
+                                    "networks": {"v4": [{"ip_address": "198.51.100.77", "type": "public"}]},
+                                    "tags": body_val["tags"],
+                                    "created_at": "2026-12-25T10:00:00Z"
+                                }]
+                            })
+                            .to_string(),
+                        )
+                    }
+                } else if method == "GET" && path.starts_with("/v2/droplets") {
+                    if path.contains("batch-") {
+                        (
+                            "200 OK",
+                            r#"{"droplets":[{"id":7701,"name":"vpn-do-sfo-001","status":"active","size_slug":"s-1vcpu-1gb","region":{"slug":"sfo3"},"networks":{"v4":[{"ip_address":"198.51.100.77","type":"public"}]},"tags":["vpn-pool","batch-test"]}]}"#
+                                .to_string(),
+                        )
+                    } else {
+                        ("200 OK", r#"{"droplets":[]}"#.to_string())
+                    }
+                } else {
+                    ("404 Not Found", r#"{"message":"not found"}"#.to_string())
+                };
+
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    // 1) sync 自动分页拉取 /v2/regions 与 /v2/sizes 并落库，可用区在前、机型按月费升序
+    let logger_sync = make_test_logger(&core).await;
+    let cancel = CancellationToken::new();
+    core.execute_do_sync(
+        DoPoolSyncInput {
+            account_ids: vec![acc_id.clone()],
+            tag: None,
+        },
+        &logger_sync,
+        &cancel,
+        Some(&api_base),
+    )
+    .await
+    .unwrap();
+    let acc_view = core.do_pool_state().unwrap().accounts.remove(0);
+    let cat = acc_view.catalog.expect("同步后应持久化账号级目录缓存");
+    let reg_slugs: Vec<&str> = cat.regions.iter().map(|r| r.slug.as_str()).collect();
+    assert_eq!(reg_slugs, vec!["sfo2", "sfo3", "sgp1", "sfo1"]);
+    assert!(!cat.regions[3].available);
+    let size_slugs: Vec<&str> = cat.sizes.iter().map(|s| s.slug.as_str()).collect();
+    assert_eq!(
+        size_slugs,
+        vec!["s-1vcpu-512mb-10gb", "s-1vcpu-1gb", "so1_5-2vcpu-16gb"]
+    );
+    assert!(logger_sync.text().contains("可用区 3"));
+
+    // 2) 未保存临时 Token 调用 fetch_catalog 返回实时目录且不覆盖已持久化账号缓存
+    let preview_cat = core
+        .execute_do_fetch_catalog(
+            DoPoolFetchCatalogInput {
+                account_id: Some(acc_id.clone()),
+                api_token: Some("dop_v1_preview_only_2222".into()),
+                proxy_id: None,
+            },
+            Some(&api_base),
+        )
+        .await
+        .unwrap();
+    assert_eq!(preview_cat.sizes.len(), 1);
+    assert_eq!(preview_cat.sizes[0].slug, "s-1vcpu-2gb");
+    let still_saved = core.do_pool_state().unwrap().accounts[0]
+        .catalog
+        .clone()
+        .unwrap();
+    assert_eq!(still_saved.sizes.len(), 3);
+
+    // 3) 支持含下划线的真实 DO 机型 slug（如 so1_5-2vcpu-16gb）
+    core.do_account_save(DoAccountSave {
+        id: Some(acc_id.clone()),
+        name: "do-sfo".into(),
+        enabled: true,
+        lifecycle_status: "active".into(),
+        region: "sfo3".into(),
+        size: "so1_5-2vcpu-16gb".into(),
+        snapshot_mode: "cloud_init".into(),
+        browser_engine: "chrome".into(),
+        timezone_mode: "auto".into(),
+        locale_mode: "auto".into(),
+        default_count: Some(1),
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(
+        core.do_pool_state().unwrap().accounts[0].size,
+        "so1_5-2vcpu-16gb"
+    );
+
+    // 4) DO 返回 size 在该区不可用时，错误提示包含可操作中文引导
+    let client =
+        super::api::DoApiClient::new("dop_v1_catalog_saved_1111", None, Some(&api_base)).unwrap();
+    let err = client
+        .create_droplets(
+            &["test-bad-size".into()],
+            "sfo3",
+            "s-1vcpu-512mb-10gb",
+            "debian-13-x64",
+            &["vpn-pool".into()],
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(err.message.contains("刷新地区/机型"));
+    assert!(err.message.contains("sfo3"));
+    assert!(err.message.contains("s-1vcpu-512mb-10gb"));
+
+    // 5) Up 支持 size_override 覆盖账号/全局默认机型
+    let logger_up = make_test_logger(&core).await;
+    core.execute_do_up(
+        DoPoolUpInput {
+            account_ids: vec![acc_id.clone()],
+            count_mode: "uniform".into(),
+            count_per_account: 1,
+            total_count: 0,
+            tag: None,
+            region_override: Some("sfo3".into()),
+            size_override: Some("s-1vcpu-1gb".into()),
+            use_cloud_init_override: Some(true),
+            auto_import_proxies: false,
+            import_hy2: false,
+            auto_sync_clash: false,
+            clash_sync_mode: None,
+        },
+        &logger_up,
+        &cancel,
+        Some(&api_base),
+    )
+    .await
+    .unwrap();
+    {
+        let sent = created_payloads.lock().unwrap();
+        assert_eq!(sent.last().unwrap()["size"], "s-1vcpu-1gb");
+        assert_eq!(sent.last().unwrap()["region"], "sfo3");
+    }
+
+    // 6) 替换 Token 或注销归档应自动失效旧目录缓存，并发旧目录写回必须被 CAS 拦截，且已归档账号拒绝刷新目录
+    let old_sealed = core
+        .lock_repo()
+        .unwrap()
+        .do_account_sealed_token(&acc_id)
+        .unwrap()
+        .expect("原账号应有加密 Token");
+    core.do_account_save(DoAccountSave {
+        id: Some(acc_id.clone()),
+        name: "do-sfo".into(),
+        api_token: Some("dop_v1_replaced_token_3333".into()),
+        enabled: true,
+        lifecycle_status: "active".into(),
+        region: "sfo3".into(),
+        size: "s-1vcpu-1gb".into(),
+        snapshot_mode: "cloud_init".into(),
+        browser_engine: "chrome".into(),
+        timezone_mode: "auto".into(),
+        locale_mode: "auto".into(),
+        default_count: Some(1),
+        ..Default::default()
+    })
+    .unwrap();
+    assert!(
+        core.do_pool_state().unwrap().accounts[0].catalog.is_none(),
+        "替换 API Token 后应清除旧账号目录缓存"
+    );
+    let stale_saved = core
+        .lock_repo()
+        .unwrap()
+        .do_account_save_catalog_if_token_matches(&acc_id, &old_sealed, &cat)
+        .unwrap();
+    assert!(
+        !stale_saved,
+        "并发旧 Token 的目录结果不得写回已更换 Token 的账号"
+    );
+    assert!(core.do_pool_state().unwrap().accounts[0].catalog.is_none());
+
+    // 7) build_snapshots 入口应同步拒绝非法 region_override
+    let bad_snap_reg = core.do_pool_start_build_snapshots(DoPoolBuildSnapshotsInput {
+        account_ids: vec![acc_id.clone()],
+        force: false,
+        region_override: Some("bad region!".into()),
+    });
+    assert!(bad_snap_reg.is_err());
+
+    core.do_account_save(DoAccountSave {
+        id: Some(acc_id.clone()),
+        name: "do-sfo".into(),
+        clear_api_token: true,
+        enabled: false,
+        lifecycle_status: "closed".into(),
+        region: "sfo3".into(),
+        size: "s-1vcpu-1gb".into(),
+        snapshot_mode: "cloud_init".into(),
+        browser_engine: "chrome".into(),
+        timezone_mode: "auto".into(),
+        locale_mode: "auto".into(),
+        default_count: Some(1),
+        ..Default::default()
+    })
+    .unwrap();
+    let closed_err = core
+        .execute_do_fetch_catalog(
+            DoPoolFetchCatalogInput {
+                account_id: Some(acc_id.clone()),
+                api_token: None,
+                proxy_id: None,
+            },
+            Some(&api_base),
+        )
+        .await
+        .unwrap_err();
+    assert!(closed_err.message.contains("已注销归档"));
 
     server.abort();
     std::fs::remove_dir_all(&root).ok();

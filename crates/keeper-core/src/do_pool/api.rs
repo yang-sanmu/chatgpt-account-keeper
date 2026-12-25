@@ -1,11 +1,13 @@
+use std::collections::HashSet;
 use std::time::Duration;
 
 use reqwest::{Method, StatusCode};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use super::model::DoAccountBalance;
+use super::model::{DoAccountBalance, DoAccountCatalog, DoCatalogRegion, DoCatalogSize};
 use crate::error::CoreError;
+use crate::storage::repository::now_iso;
 
 pub(crate) const DEFAULT_DO_API_BASE: &str = "https://api.digitalocean.com/v2";
 
@@ -41,6 +43,49 @@ pub(crate) struct DoApiSnapshot {
 #[derive(Debug, Clone, Deserialize)]
 pub(crate) struct DoApiRegion {
     pub slug: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct DoApiCatalogRegion {
+    #[serde(default)]
+    pub slug: Option<String>,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub available: Option<bool>,
+    #[serde(default)]
+    pub sizes: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct DoApiSize {
+    #[serde(default)]
+    pub slug: Option<String>,
+    #[serde(default)]
+    pub memory: Option<u32>,
+    #[serde(default)]
+    pub vcpus: Option<u32>,
+    #[serde(default)]
+    pub disk: Option<u32>,
+    #[serde(default)]
+    pub transfer: Option<f64>,
+    #[serde(default)]
+    pub price_monthly: Option<f64>,
+    #[serde(default)]
+    pub price_hourly: Option<f64>,
+    #[serde(default)]
+    pub regions: Option<Vec<String>>,
+    #[serde(default)]
+    pub available: Option<bool>,
+    #[serde(default)]
+    pub description: Option<String>,
+}
+
+fn sanitize_non_negative_f64(val: Option<f64>) -> f64 {
+    match val {
+        Some(v) if v.is_finite() && v >= 0.0 => v,
+        _ => 0.0,
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -223,6 +268,148 @@ impl DoApiClient {
         })
     }
 
+    pub(crate) async fn list_regions(&self) -> Result<Vec<DoCatalogRegion>, CoreError> {
+        let mut all = Vec::new();
+        let mut seen_slugs = HashSet::new();
+        let mut next: Option<String> = Some("/regions?per_page=200".into());
+        let mut guard = 0usize;
+        while let Some(url) = next {
+            guard += 1;
+            if guard > 25 {
+                break;
+            }
+            let (_, val) = self.request_json(Method::GET, &url, None).await?;
+            if let Some(arr) = val.get("regions").and_then(Value::as_array) {
+                for item in arr {
+                    if let Ok(r) = serde_json::from_value::<DoApiCatalogRegion>(item.clone()) {
+                        let slug = r.slug.unwrap_or_default().trim().to_ascii_lowercase();
+                        if slug.is_empty() || !seen_slugs.insert(slug.clone()) {
+                            continue;
+                        }
+                        let mut size_seen = HashSet::new();
+                        let sizes: Vec<String> = r
+                            .sizes
+                            .unwrap_or_default()
+                            .into_iter()
+                            .map(|s| s.trim().to_ascii_lowercase())
+                            .filter(|s| !s.is_empty() && size_seen.insert(s.clone()))
+                            .collect();
+                        all.push(DoCatalogRegion {
+                            slug,
+                            name: r.name.unwrap_or_default().trim().to_string(),
+                            available: r.available.unwrap_or(false),
+                            sizes,
+                        });
+                    }
+                }
+            }
+            next = val
+                .pointer("/links/pages/next")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+        }
+        all.sort_by(|a, b| {
+            let a_deployable = a.available && !a.sizes.is_empty();
+            let b_deployable = b.available && !b.sizes.is_empty();
+            b_deployable
+                .cmp(&a_deployable)
+                .then_with(|| b.available.cmp(&a.available))
+                .then_with(|| a.slug.cmp(&b.slug))
+        });
+        Ok(all)
+    }
+
+    pub(crate) async fn list_sizes(&self) -> Result<Vec<DoCatalogSize>, CoreError> {
+        let mut all = Vec::new();
+        let mut seen_slugs = HashSet::new();
+        let mut next: Option<String> = Some("/sizes?per_page=200".into());
+        let mut guard = 0usize;
+        while let Some(url) = next {
+            guard += 1;
+            if guard > 25 {
+                break;
+            }
+            let (_, val) = self.request_json(Method::GET, &url, None).await?;
+            if let Some(arr) = val.get("sizes").and_then(Value::as_array) {
+                for item in arr {
+                    if let Ok(s) = serde_json::from_value::<DoApiSize>(item.clone()) {
+                        let slug = s.slug.unwrap_or_default().trim().to_ascii_lowercase();
+                        if slug.is_empty() || !seen_slugs.insert(slug.clone()) {
+                            continue;
+                        }
+                        let mut reg_seen = HashSet::new();
+                        let regions: Vec<String> = s
+                            .regions
+                            .unwrap_or_default()
+                            .into_iter()
+                            .map(|r| r.trim().to_ascii_lowercase())
+                            .filter(|r| !r.is_empty() && reg_seen.insert(r.clone()))
+                            .collect();
+                        all.push(DoCatalogSize {
+                            slug,
+                            memory_mb: s.memory.unwrap_or(0),
+                            vcpus: s.vcpus.unwrap_or(0),
+                            disk_gb: s.disk.unwrap_or(0),
+                            transfer_tb: sanitize_non_negative_f64(s.transfer),
+                            price_monthly: sanitize_non_negative_f64(s.price_monthly),
+                            price_hourly: sanitize_non_negative_f64(s.price_hourly),
+                            regions,
+                            available: s.available.unwrap_or(false),
+                            description: s.description.unwrap_or_default().trim().to_string(),
+                        });
+                    }
+                }
+            }
+            next = val
+                .pointer("/links/pages/next")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+        }
+        all.sort_by(|a, b| {
+            a.price_monthly
+                .total_cmp(&b.price_monthly)
+                .then_with(|| a.memory_mb.cmp(&b.memory_mb))
+                .then_with(|| a.vcpus.cmp(&b.vcpus))
+                .then_with(|| a.disk_gb.cmp(&b.disk_gb))
+                .then_with(|| a.slug.cmp(&b.slug))
+        });
+        Ok(all)
+    }
+
+    pub(crate) async fn fetch_catalog(&self) -> Result<DoAccountCatalog, CoreError> {
+        let (regions, sizes) = tokio::try_join!(self.list_regions(), self.list_sizes())?;
+        Ok(DoAccountCatalog {
+            regions,
+            sizes,
+            synced_at: now_iso(),
+        })
+    }
+
+    /// 目录接口在权限受限 Token 上可能返回 403/404，同步主流程静默降级为 None 不阻断账号/实例同步。
+    pub(crate) async fn fetch_catalog_optional(&self) -> Option<DoAccountCatalog> {
+        let (reg_res, size_res) = tokio::join!(self.list_regions(), self.list_sizes());
+        match (reg_res, size_res) {
+            (Ok(regions), Ok(sizes)) => Some(DoAccountCatalog {
+                regions,
+                sizes,
+                synced_at: now_iso(),
+            }),
+            (Ok(regions), Err(_)) if !regions.is_empty() => Some(DoAccountCatalog {
+                regions,
+                sizes: Vec::new(),
+                synced_at: now_iso(),
+            }),
+            (Err(_), Ok(sizes)) if !sizes.is_empty() => Some(DoAccountCatalog {
+                regions: Vec::new(),
+                sizes,
+                synced_at: now_iso(),
+            }),
+            _ => None,
+        }
+    }
+
     pub(crate) async fn list_snapshots(&self) -> Result<Vec<DoApiSnapshot>, CoreError> {
         let mut all = Vec::new();
         let mut next: Option<String> = Some("/snapshots?resource_type=droplet&per_page=200".into());
@@ -379,9 +566,20 @@ impl DoApiClient {
             .request_json(Method::POST, "/droplets", Some(&payload))
             .await
             .map_err(|mut err| {
-                if err.message.to_ascii_lowercase().contains("invalid image") {
+                let lower = err.message.to_ascii_lowercase();
+                if lower.contains("invalid image") {
                     err.message.push_str(&format!(
                         " 请确认镜像 [{image}] 仍可用，且当前账号可在区域 [{region}] 使用该镜像。"
+                    ));
+                } else if lower.contains("invalid size")
+                    || lower.contains("size is not available")
+                    || lower.contains("invalid region")
+                    || lower.contains("region is not available")
+                    || (lower.contains("not available")
+                        && (lower.contains("region") || lower.contains("size")))
+                {
+                    err.message.push_str(&format!(
+                        " 请在 DO 账号配置中点击「刷新地区/机型」，确认当前账号可在区域 [{region}] 创建 [{size}] 规格实例。"
                     ));
                 }
                 err

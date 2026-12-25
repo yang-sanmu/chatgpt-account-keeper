@@ -332,10 +332,11 @@ impl KeeperCore {
     /// - `direct`：显式 `no_proxy()`，绝不偷用环境变量代理；
     /// - `inherit`：复用 `ProxyManager::with_subscription_http_proxy`（完整支持 Direct 旁路、System HTTP/SOCKS5 桥接与 PAC/不可用报错、Relay 节点校验）；
     /// - `account_proxy`：账号绑定节点则经该节点（不可用直接报错），否则显式直连。
-    async fn with_do_client_for_account<T, F, Fut>(
+    async fn with_do_client_with_credentials<T, F, Fut>(
         &self,
         settings: &DoPoolSettings,
-        acc: &RawDoAccountRow,
+        token: String,
+        proxy_id: Option<&str>,
         api_base_override: Option<&str>,
         action: F,
     ) -> Result<T, CoreError>
@@ -343,7 +344,6 @@ impl KeeperCore {
         F: FnOnce(DoApiClient) -> Fut,
         Fut: Future<Output = Result<T, CoreError>>,
     {
-        let token = self.lock_repo()?.do_account_token(&acc.id, &self.sealing)?;
         if api_base_override.is_some() {
             let client = DoApiClient::new(token, None, api_base_override)?;
             return action(client).await;
@@ -365,24 +365,45 @@ impl KeeperCore {
                     .await
             }
             _ => {
-                let proxy_url =
-                    if let Some(pid) = acc.proxy_id.as_deref().filter(|s| !s.trim().is_empty()) {
-                        self.proxies().ensure_running().await?;
-                        match self.proxies().proxy_for_node(Some(pid))? {
-                            Some(url) => Some(url),
-                            None => {
-                                return Err(CoreError::proxy_unavailable(
-                                    "该 DO 账号绑定的出口代理不可用，请启用节点或切换 API 网络模式",
-                                ));
-                            }
+                let proxy_url = if let Some(pid) = proxy_id.filter(|s| !s.trim().is_empty()) {
+                    self.proxies().ensure_running().await?;
+                    match self.proxies().proxy_for_node(Some(pid))? {
+                        Some(url) => Some(url),
+                        None => {
+                            return Err(CoreError::proxy_unavailable(
+                                "该 DO 账号绑定的出口代理不可用，请启用节点或切换 API 网络模式",
+                            ));
                         }
-                    } else {
-                        None
-                    };
+                    }
+                } else {
+                    None
+                };
                 let client = DoApiClient::new(token, proxy_url.as_deref(), None)?;
                 action(client).await
             }
         }
+    }
+
+    async fn with_do_client_for_account<T, F, Fut>(
+        &self,
+        settings: &DoPoolSettings,
+        acc: &RawDoAccountRow,
+        api_base_override: Option<&str>,
+        action: F,
+    ) -> Result<T, CoreError>
+    where
+        F: FnOnce(DoApiClient) -> Fut,
+        Fut: Future<Output = Result<T, CoreError>>,
+    {
+        let token = self.lock_repo()?.do_account_token(&acc.id, &self.sealing)?;
+        self.with_do_client_with_credentials(
+            settings,
+            token,
+            acc.proxy_id.as_deref(),
+            api_base_override,
+            action,
+        )
+        .await
     }
 
     pub fn do_pool_state(&self) -> Result<DoPoolState, CoreError> {
@@ -450,6 +471,7 @@ impl KeeperCore {
                     do_account_status: a.do_account_status,
                     droplet_limit: a.droplet_limit,
                     balance: a.balance,
+                    catalog: a.catalog,
                     region: a.region,
                     size: a.size,
                     snapshot_mode: a.snapshot_mode,
@@ -675,6 +697,128 @@ impl KeeperCore {
         self.do_browsers.close(&account_id).await
     }
 
+    pub async fn do_pool_fetch_catalog(
+        &self,
+        input: DoPoolFetchCatalogInput,
+    ) -> Result<DoAccountCatalog, CoreError> {
+        self.execute_do_fetch_catalog(input, None).await
+    }
+
+    pub(crate) async fn execute_do_fetch_catalog(
+        &self,
+        input: DoPoolFetchCatalogInput,
+        api_base_override: Option<&str>,
+    ) -> Result<DoAccountCatalog, CoreError> {
+        self.ensure_not_draining()?;
+        let (settings, token, proxy_id, persist_target) = {
+            let repo = self.lock_repo()?;
+            let settings = repo.do_pool_settings()?;
+            let raw_token = input
+                .api_token
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let raw_account_id = input
+                .account_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            // proxy_id 语义：
+            // - None: 未显式覆写（已有账号沿用其已保存代理，防误直连关联）
+            // - Some(""): 显式直连
+            // - Some(pid): 显式指定代理节点
+            let resolve_proxy = |fallback: Option<String>| -> Option<String> {
+                match input.proxy_id.as_deref() {
+                    Some(raw) => {
+                        let t = raw.trim();
+                        if t.is_empty() {
+                            None
+                        } else {
+                            Some(t.to_string())
+                        }
+                    }
+                    None => fallback,
+                }
+            };
+
+            if let Some(tok) = raw_token {
+                if tok.len() > 512 || tok.contains(['\r', '\n', '\0']) {
+                    return Err(CoreError::validation("API Token 格式无效"));
+                }
+                let fallback_proxy = raw_account_id
+                    .and_then(|aid| repo.do_account_raw(aid).ok())
+                    .and_then(|acc| acc.proxy_id);
+                (
+                    settings,
+                    tok.to_string(),
+                    resolve_proxy(fallback_proxy),
+                    None,
+                )
+            } else if let Some(aid) = raw_account_id {
+                let acc = repo.do_account_raw(aid)?;
+                if acc.lifecycle_status == "closed" {
+                    return Err(CoreError::validation(
+                        "已注销归档账号无法刷新云端目录，请先恢复启用并配置 API Token",
+                    ));
+                }
+                let tok = repo.do_account_token(&acc.id, &self.sealing)?;
+                let sealed_snapshot = repo.do_account_sealed_token(&acc.id)?;
+                let pid = resolve_proxy(acc.proxy_id);
+                (settings, tok, pid, sealed_snapshot.map(|s| (acc.id, s)))
+            } else {
+                let accounts = repo.do_accounts_raw()?;
+                let picked = accounts
+                    .iter()
+                    .find(|a| a.has_api_token && a.lifecycle_status == "active" && a.enabled)
+                    .or_else(|| {
+                        accounts
+                            .iter()
+                            .find(|a| a.has_api_token && a.lifecycle_status == "active")
+                    })
+                    .or_else(|| {
+                        accounts
+                            .iter()
+                            .find(|a| a.has_api_token && a.lifecycle_status != "closed")
+                    })
+                    .ok_or_else(|| {
+                        CoreError::validation(
+                            "请先填写 API Token 或先配置一个含 API Token 的 DO 账号",
+                        )
+                    })?;
+                let tok = repo.do_account_token(&picked.id, &self.sealing)?;
+                let sealed_snapshot = repo.do_account_sealed_token(&picked.id)?;
+                (
+                    settings,
+                    tok,
+                    picked.proxy_id.clone(),
+                    sealed_snapshot.map(|s| (picked.id.clone(), s)),
+                )
+            }
+        };
+
+        let catalog = self
+            .with_do_client_with_credentials(
+                &settings,
+                token,
+                proxy_id.as_deref(),
+                api_base_override,
+                |client| async move { client.fetch_catalog().await },
+            )
+            .await?;
+
+        if let Some((aid, expected_sealed)) = persist_target {
+            let saved = self.lock_repo()?.do_account_save_catalog_if_token_matches(
+                &aid,
+                &expected_sealed,
+                &catalog,
+            )?;
+            if saved {
+                self.emit_do_pool_changed();
+            }
+        }
+        Ok(catalog)
+    }
+
     pub async fn do_snapshot_delete(&self, input: DoSnapshotDeleteInput) -> Result<(), CoreError> {
         self.ensure_not_draining()?;
         if self.do_pool.is_account_busy(&input.account_id) {
@@ -898,14 +1042,15 @@ impl KeeperCore {
                         &acc,
                         api_base.as_deref(),
                         |client| async move {
-                            let (info, balance, snaps, pool_ds, tmp_ds) = tokio::join!(
+                            let (info, balance, snaps, pool_ds, tmp_ds, catalog) = tokio::join!(
                                 client.get_account(),
                                 client.get_balance_optional(),
                                 client.list_snapshots(),
                                 client.list_droplets_by_tag(&active_tag),
                                 client.list_droplets_by_tag(TEMP_MOTHER_TAG),
+                                client.fetch_catalog_optional(),
                             );
-                            Ok((info?, balance, snaps?, pool_ds?, tmp_ds?))
+                            Ok((info?, balance, snaps?, pool_ds?, tmp_ds?, catalog))
                         },
                     )
                     .await;
@@ -922,7 +1067,7 @@ impl KeeperCore {
         while let Some((acc, res)) = futs.next().await {
             done += 1;
             match res {
-                Ok((info, balance, snaps, pool_ds, tmp_ds)) => {
+                Ok((info, balance, snaps, pool_ds, tmp_ds, catalog)) => {
                     ok_count += 1;
                     total_droplets += pool_ds.len();
                     total_snaps += snaps.len();
@@ -931,11 +1076,24 @@ impl KeeperCore {
                             &acc.id,
                             &info,
                             balance.as_ref(),
+                            catalog.as_ref(),
                             &snaps,
                             &pool_ds,
                             &tmp_ds,
                         );
                     }
+                    let catalog_note = catalog
+                        .as_ref()
+                        .filter(|c| !c.regions.is_empty())
+                        .map(|c| {
+                            let avail = c
+                                .regions
+                                .iter()
+                                .filter(|r| r.available && !r.sizes.is_empty())
+                                .count();
+                            format!(" | 可用区 {avail}")
+                        })
+                        .unwrap_or_default();
                     let extra = if tmp_ds.is_empty() {
                         String::new()
                     } else {
@@ -962,13 +1120,14 @@ impl KeeperCore {
                     };
                     logger.log(
                         &format!(
-                            "✓ [{}] 上限 {} | 快照 {} | 实例 {}{}{}",
+                            "✓ [{}] 上限 {} | 快照 {} | 实例 {}{}{}{}",
                             acc.name,
                             info.droplet_limit
                                 .map(|n| n.to_string())
                                 .unwrap_or_else(|| "?".into()),
                             snaps.len(),
                             pool_ds.len(),
+                            catalog_note,
                             extra,
                             status_note,
                         ),
@@ -1007,10 +1166,26 @@ impl KeeperCore {
         Ok(Some(summary))
     }
 
+    fn validate_region_override_opt(raw: Option<&str>, label: &str) -> Result<(), CoreError> {
+        if let Some(custom_region) = raw.map(str::trim).filter(|s| !s.is_empty()) {
+            if custom_region.len() > 32
+                || !custom_region
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            {
+                return Err(CoreError::validation(format!(
+                    "{label}格式无效，请使用类似 sgp1 / fra1 / blr1 的区域代码"
+                )));
+            }
+        }
+        Ok(())
+    }
+
     pub fn do_pool_start_build_snapshots(
         self: &Arc<Self>,
         input: DoPoolBuildSnapshotsInput,
     ) -> Result<OperationDto, CoreError> {
+        Self::validate_region_override_opt(input.region_override.as_deref(), "覆盖构建区域")?;
         let scope = account_scope_from_ids(&input.account_ids);
         self.spawn_do_operation(
             "build-snapshots",
@@ -1031,6 +1206,7 @@ impl KeeperCore {
         cancel: &CancellationToken,
         api_base_override: Option<&str>,
     ) -> Result<Option<String>, CoreError> {
+        Self::validate_region_override_opt(input.region_override.as_deref(), "覆盖构建区域")?;
         let (settings, resolved_preset, accounts) = {
             let repo = self.lock_repo()?;
             (
@@ -1108,13 +1284,13 @@ impl KeeperCore {
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .map(ToString::to_string)
+                .map(str::to_ascii_lowercase)
                 .or_else(|| {
                     let r = acc.region.trim();
                     if r.is_empty() {
                         None
                     } else {
-                        Some(r.to_string())
+                        Some(r.to_ascii_lowercase())
                     }
                 })
                 .unwrap_or_else(|| "sgp1".into());
@@ -1737,19 +1913,20 @@ impl KeeperCore {
                 )));
             }
         }
-        if let Some(custom_region) = input
-            .region_override
+        Self::validate_region_override_opt(input.region_override.as_deref(), "临时统一区域")?;
+        if let Some(custom_size) = input
+            .size_override
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            if custom_region.len() > 32
-                || !custom_region
+            if custom_size.len() > 64
+                || !custom_size
                     .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
             {
                 return Err(CoreError::validation(
-                    "临时统一区域格式无效，请使用类似 sgp1 / fra1 / blr1 的区域代码",
+                    "临时统一机型格式无效，请使用类似 s-1vcpu-1gb 的规格代码",
                 ));
             }
         }
@@ -1810,6 +1987,12 @@ impl KeeperCore {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_ascii_lowercase);
+        let size_override: Option<String> = input
+            .size_override
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase);
 
         let mut remaining_caps: Vec<(RawDoAccountRow, u32)> = targets
             .into_iter()
@@ -1837,9 +2020,13 @@ impl KeeperCore {
             .as_deref()
             .map(|r| format!("，临时统一区域：{r}"))
             .unwrap_or_default();
+        let size_hint = size_override
+            .as_deref()
+            .map(|s| format!("，临时统一机型：{s}"))
+            .unwrap_or_default();
         logger.log(
             &format!(
-                "[1/2] 开始向最多 {} 个候选账号并发批量创建实例（标签：{active_tag}, {batch_tag}{region_hint}）...",
+                "[1/2] 开始向最多 {} 个候选账号并发批量创建实例（标签：{active_tag}, {batch_tag}{region_hint}{size_hint}）...",
                 remaining_caps.len()
             ),
             "info",
@@ -1923,6 +2110,7 @@ impl KeeperCore {
                 let cloud_init_script = cloud_init_script.clone();
                 let force_ci = input.use_cloud_init_override;
                 let region_ov = region_override.clone();
+                let size_ov = size_override.clone();
                 let cancel = cancel.clone();
                 let api_base = api_base_override.map(ToString::to_string);
 
@@ -1955,11 +2143,13 @@ impl KeeperCore {
                                         region_ov.as_deref(),
                                     )
                                     .await?;
-                                let size = if acc_inner.size.trim().is_empty() {
-                                    default_size
-                                } else {
-                                    acc_inner.size.clone()
-                                };
+                                let size = size_ov.unwrap_or_else(|| {
+                                    if acc_inner.size.trim().is_empty() {
+                                        default_size
+                                    } else {
+                                        acc_inner.size.clone()
+                                    }
+                                });
                                 let safe_acc = sanitize_droplet_slug(&acc_inner.name);
                                 let names: Vec<String> = (1..=cnt)
                                     .map(|i| {

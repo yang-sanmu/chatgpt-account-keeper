@@ -1,4 +1,5 @@
-import { useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { AlertTriangle, RefreshCw } from "lucide-react";
 import {
   Dialog,
   DialogContent,
@@ -11,13 +12,27 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { agentCall } from "@/ipc/bridge";
-import type { DoAccountSave, DoAccountView, DoSnapshotView } from "@/ipc/coreBindings";
+import type {
+  DoAccountCatalog,
+  DoAccountSave,
+  DoAccountView,
+  DoPoolSettings,
+  DoSnapshotView,
+} from "@/ipc/coreBindings";
 import { useKeeperStore } from "@/store/keeperStore";
 import { notify } from "@/lib/notify";
 import {
+  checkRegionSizeCompatibility,
+  formatMonthlyPrice,
+  formatSizeShortPrice,
+  isRegionDeployable,
+  resolveCatalogForAccount,
+  resolveEffectiveRegion,
+} from "./catalog";
+import {
   Check,
-  DO_REGIONS,
-  DO_SIZES,
+  DoRegionSelect,
+  DoSizeSelect,
   Field,
   accountDefaults,
   selectClass,
@@ -49,11 +64,15 @@ function toSaveForm(acc?: DoAccountView): DoAccountSave {
 
 export function DoAccountDialog({
   account,
+  allAccounts,
+  settings,
   snapshots,
   onClose,
   onSaved,
 }: {
   account?: DoAccountView;
+  allAccounts: DoAccountView[];
+  settings: DoPoolSettings;
   snapshots: DoSnapshotView[];
   onClose: () => void;
   onSaved: () => void;
@@ -61,12 +80,120 @@ export function DoAccountDialog({
   const [form, setForm] = useState<DoAccountSave>(() => toSaveForm(account));
   const [tokenInput, setTokenInput] = useState("");
   const [saving, setSaving] = useState(false);
+  const [fetchedCatalog, setFetchedCatalog] = useState<DoAccountCatalog | null>(
+    null,
+  );
+  const [fetchingCatalog, setFetchingCatalog] = useState(false);
+  const fetchSeqRef = useRef(0);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      fetchSeqRef.current += 1;
+    };
+  }, []);
+
+  const invalidateFetchedCatalog = () => {
+    fetchSeqRef.current += 1;
+    setFetchedCatalog(null);
+    setFetchingCatalog(false);
+  };
 
   const proxyNodes = useKeeperStore((s) => s.proxies.nodes);
   const usableProxies = proxyNodes.filter((n) => n.enabled && !n.missing);
-  const accountSnapshots = account
-    ? snapshots.filter((s) => s.accountId === account.id)
-    : [];
+  const accountSnapshots = useMemo(
+    () => (account ? snapshots.filter((s) => s.accountId === account.id) : []),
+    [account, snapshots],
+  );
+
+  // 若用户在表单中输入了新 Token、勾选清除 Token 或设为归档，则不再将旧账号缓存目录展示为“已按该账号实时同步”
+  const tokenChangedOrCleared =
+    Boolean(tokenInput.trim()) ||
+    form.clearApiToken ||
+    form.lifecycleStatus === "closed";
+  const catalog = useMemo(
+    () =>
+      resolveCatalogForAccount(
+        fetchedCatalog,
+        tokenChangedOrCleared ? undefined : account,
+        allAccounts,
+      ),
+    [fetchedCatalog, tokenChangedOrCleared, account, allAccounts],
+  );
+  const availableRegionCount = useMemo(
+    () =>
+      catalog.regions.filter((r) =>
+        isRegionDeployable(r, catalog.hasLiveRegions),
+      ).length,
+    [catalog],
+  );
+
+  const effectiveRegion = useMemo(
+    () =>
+      resolveEffectiveRegion({
+        accountRegion: form.region,
+        snapshotMode: form.snapshotMode,
+        pinnedSnapshotId: form.pinnedSnapshotId,
+        accountSnapshots,
+      }),
+    [form.region, form.snapshotMode, form.pinnedSnapshotId, accountSnapshots],
+  );
+  const effectiveSize = form.size.trim() || settings.defaultSize;
+  const compatibilityIssue = useMemo(
+    () =>
+      effectiveRegion
+        ? checkRegionSizeCompatibility(catalog, effectiveRegion, effectiveSize)
+        : null,
+    [catalog, effectiveRegion, effectiveSize],
+  );
+  const defaultSizePrice = formatSizeShortPrice(
+    settings.defaultSize,
+    catalog.sizeMap,
+  );
+  const defaultSizeEmptyLabel = defaultSizePrice
+    ? `继承全局默认（${settings.defaultSize} · ${defaultSizePrice}）`
+    : `继承全局默认（${settings.defaultSize}）`;
+
+  const canFetchCatalog =
+    form.lifecycleStatus !== "closed" &&
+    !form.clearApiToken &&
+    Boolean(tokenInput.trim() || account?.hasApiToken);
+
+  const handleRefreshCatalog = async () => {
+    if (!canFetchCatalog) {
+      notify.warning("请先填写或保存有效的 DigitalOcean API Token");
+      return;
+    }
+    const seq = ++fetchSeqRef.current;
+    setFetchingCatalog(true);
+    try {
+      const cat = await agentCall("doPool.fetchCatalog", {
+        input: {
+          accountId: account?.id ?? null,
+          apiToken: tokenInput.trim() || null,
+          // 显式传 "" 表示直连，确保在表单切换为直连后刷新不会继续走旧代理
+          proxyId: form.proxyId ?? "",
+        },
+      });
+      if (!mountedRef.current || seq !== fetchSeqRef.current) return;
+      setFetchedCatalog(cat);
+      const avail = (cat.regions ?? []).filter((r) =>
+        isRegionDeployable(r, true),
+      ).length;
+      notify.success(
+        `已刷新可用目录：${avail} 个可用地区，${cat.sizes?.length ?? 0} 种机型`,
+      );
+    } catch (e) {
+      if (!mountedRef.current || seq !== fetchSeqRef.current) return;
+      notify.error("刷新 DO 地区与机型目录失败", e);
+    } finally {
+      if (mountedRef.current && seq === fetchSeqRef.current) {
+        setFetchingCatalog(false);
+      }
+    }
+  };
 
   const patch = (p: Partial<DoAccountSave>) =>
     setForm((prev) => ({ ...prev, ...p }));
@@ -129,6 +256,7 @@ export function DoAccountDialog({
                       clearApiToken: true,
                     });
                     setTokenInput("");
+                    invalidateFetchedCatalog();
                   } else {
                     patch({
                       lifecycleStatus: next,
@@ -171,7 +299,10 @@ export function DoAccountDialog({
                       ? "输入新 Token 以替换，或留空保持原 Token"
                       : "粘贴 dop_v1_...（也可先保存后打开 Profile 控制台去申请）"
                 }
-                onChange={(e) => setTokenInput(e.target.value)}
+                onChange={(e) => {
+                  setTokenInput(e.target.value);
+                  invalidateFetchedCatalog();
+                }}
               />
             </Field>
             {form.lifecycleStatus === "closed" ? (
@@ -185,68 +316,108 @@ export function DoAccountDialog({
                   checked={form.clearApiToken}
                   set={(clearApiToken) => {
                     patch({ clearApiToken });
-                    if (clearApiToken) setTokenInput("");
+                    if (clearApiToken) {
+                      setTokenInput("");
+                      invalidateFetchedCatalog();
+                    }
                   }}
                 />
               )
             )}
           </div>
 
-          <div className="grid grid-cols-3 gap-3">
-            <Field label="目标区域">
-              <select
-                className={selectClass}
-                value={
-                  DO_REGIONS.some((r) => r.value === form.region)
-                    ? form.region
-                    : "__custom__"
-                }
-                onChange={(e) => {
-                  if (e.target.value !== "__custom__") {
-                    patch({ region: e.target.value });
+          <div className="space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+              <span className="text-muted">
+                {catalog.source === "account"
+                  ? `已按该账号实时同步（${availableRegionCount} 个可用区）`
+                  : catalog.source === "pool_fallback"
+                    ? "当前参考其他已同步账号目录，可刷新获取此号实时可用区"
+                    : "尚未同步云端目录（当前为默认列表），刷新可实时获取各区可用机型"}
+              </span>
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                disabled={!canFetchCatalog || fetchingCatalog || saving}
+                onClick={() => void handleRefreshCatalog()}
+              >
+                <RefreshCw
+                  className={
+                    fetchingCatalog ? "size-3.5 animate-spin" : "size-3.5"
                   }
-                }}
+                />
+                {fetchingCatalog ? "刷新中…" : "刷新地区/机型"}
+              </Button>
+            </div>
+
+            <div className="grid grid-cols-3 gap-3">
+              <Field label="目标区域">
+                <DoRegionSelect
+                  ariaLabel="目标区域"
+                  value={form.region}
+                  onChange={(region) => patch({ region })}
+                  catalog={catalog}
+                  emptyLabel="留空（默认 sgp1 / 自动选区）"
+                />
+              </Field>
+              <Field label="规格机型">
+                <DoSizeSelect
+                  ariaLabel="规格机型"
+                  value={form.size}
+                  onChange={(size) => patch({ size })}
+                  catalog={catalog}
+                  regionSlug={effectiveRegion}
+                  emptyLabel={defaultSizeEmptyLabel}
+                />
+              </Field>
+              <Field label="单号拉起数量" hint="留空继承全局">
+                <Input
+                  type="number"
+                  className="tabular"
+                  min={1}
+                  max={500}
+                  value={form.defaultCount ?? ""}
+                  placeholder="继承全局"
+                  onChange={(e) =>
+                    patch({
+                      defaultCount: e.target.value
+                        ? Number(e.target.value)
+                        : null,
+                    })
+                  }
+                />
+              </Field>
+            </div>
+
+            {compatibilityIssue && (
+              <div
+                role="alert"
+                className="flex flex-wrap items-center justify-between gap-2 rounded-control bg-warn-soft px-3 py-2 text-xs text-warn"
               >
-                {DO_REGIONS.map((r) => (
-                  <option key={r.value} value={r.value}>
-                    {r.label}
-                  </option>
-                ))}
-                {!DO_REGIONS.some((r) => r.value === form.region) && (
-                  <option value="__custom__">自定义：{form.region}</option>
-                )}
-              </select>
-            </Field>
-            <Field label="规格机型">
-              <select
-                className={selectClass}
-                value={
-                  DO_SIZES.some((s) => s.value === form.size) ? form.size : ""
-                }
-                onChange={(e) => patch({ size: e.target.value })}
-              >
-                {DO_SIZES.map((s) => (
-                  <option key={s.value} value={s.value}>
-                    {s.label}
-                  </option>
-                ))}
-              </select>
-            </Field>
-            <Field label="单号拉起数量" hint="留空继承全局">
-              <Input
-                type="number"
-                className="tabular"
-                min={1}
-                max={500}
-                value={form.defaultCount ?? ""}
-                placeholder="继承全局"
-                onChange={(e) =>
-                  patch({
-                    defaultCount: e.target.value ? Number(e.target.value) : null,
-                  })
-                }
-              />
-            </Field>
+                <span className="flex items-start gap-2 min-w-0">
+                  <AlertTriangle className="size-4 shrink-0 mt-0.5" />
+                  <span>{compatibilityIssue.message}</span>
+                </span>
+                {compatibilityIssue.kind === "size_unavailable" &&
+                  compatibilityIssue.cheapest && (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      className="shrink-0"
+                      onClick={() =>
+                        patch({ size: compatibilityIssue.cheapest!.slug })
+                      }
+                    >
+                      改用 {compatibilityIssue.cheapest.slug}
+                      {compatibilityIssue.cheapest.priceMonthly > 0
+                        ? `（${formatMonthlyPrice(compatibilityIssue.cheapest.priceMonthly)}）`
+                        : ""}
+                    </Button>
+                  )}
+              </div>
+            )}
           </div>
 
           <div className="grid grid-cols-2 gap-3">

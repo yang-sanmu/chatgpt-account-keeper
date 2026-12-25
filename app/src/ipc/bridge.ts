@@ -289,6 +289,10 @@ export async function agentCall<M extends IpcMethod>(
         const input = params as IpcParams<"doPool.importJson">;
         return (await coreCommands.coreDoPoolImportJson(input.input)) as IpcResult<M>;
       }
+      case "doPool.fetchCatalog": {
+        const input = params as IpcParams<"doPool.fetchCatalog">;
+        return (await coreCommands.coreDoPoolFetchCatalog(input.input)) as IpcResult<M>;
+      }
       case "doPool.sync": {
         const input = params as IpcParams<"doPool.sync">;
         return (await coreCommands.coreDoPoolSync(input.input)) as IpcResult<M>;

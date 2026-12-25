@@ -49,6 +49,7 @@ export const commands = {
 	coreDoAccountCloseBrowser: (accountId: string, options?: InvokeOptions) => __TAURI_INVOKE<OperationDto>("core_do_account_close_browser", { accountId }, options),
 	coreDoSnapshotDelete: (input: DoSnapshotDeleteInput, options?: InvokeOptions) => __TAURI_INVOKE<null>("core_do_snapshot_delete", { input }, options),
 	coreDoPoolImportJson: (input: DoPoolImportJsonInput, options?: InvokeOptions) => __TAURI_INVOKE<DoPoolImportJsonResult>("core_do_pool_import_json", { input }, options),
+	coreDoPoolFetchCatalog: (input: DoPoolFetchCatalogInput, options?: InvokeOptions) => __TAURI_INVOKE<DoAccountCatalog>("core_do_pool_fetch_catalog", { input }, options),
 	coreDoPoolSync: (input: DoPoolSyncInput, options?: InvokeOptions) => __TAURI_INVOKE<OperationDto>("core_do_pool_sync", { input }, options),
 	coreDoPoolBuildSnapshots: (input: DoPoolBuildSnapshotsInput, options?: InvokeOptions) => __TAURI_INVOKE<OperationDto>("core_do_pool_build_snapshots", { input }, options),
 	coreDoPoolUp: (input: DoPoolUpInput, options?: InvokeOptions) => __TAURI_INVOKE<OperationDto>("core_do_pool_up", { input }, options),
@@ -576,6 +577,12 @@ export type DoAccountBrowserOpenInput = {
 	target: string,
 };
 
+export type DoAccountCatalog = {
+	regions?: DoCatalogRegion[],
+	sizes?: DoCatalogSize[],
+	syncedAt: string,
+};
+
 export type DoAccountRemoveInput = {
 	id: string,
 	purgeProfile: boolean,
@@ -614,6 +621,7 @@ export type DoAccountView = {
 	doAccountStatus: string | null,
 	dropletLimit: number | null,
 	balance: DoAccountBalance | null,
+	catalog: DoAccountCatalog | null,
 	region: string,
 	size: string,
 	snapshotMode: string,
@@ -642,6 +650,26 @@ export type DoAccountView = {
 	snapshotStale: boolean,
 	createdAt: string,
 	updatedAt: string,
+};
+
+export type DoCatalogRegion = {
+	slug: string,
+	name: string,
+	available: boolean,
+	sizes?: string[],
+};
+
+export type DoCatalogSize = {
+	slug: string,
+	memoryMb: number,
+	vcpus: number,
+	diskGb: number,
+	transferTb: number | null,
+	priceMonthly: number | null,
+	priceHourly: number | null,
+	regions?: string[],
+	available: boolean,
+	description: string,
 };
 
 export type DoDropletRef = {
@@ -717,6 +745,12 @@ export type DoPoolExportBundleInput = {
 	folder: string,
 	includeFullAccountsJson: boolean,
 	confirmed: boolean,
+};
+
+export type DoPoolFetchCatalogInput = {
+	accountId: string | null,
+	apiToken: string | null,
+	proxyId: string | null,
 };
 
 export type DoPoolFile = {
@@ -864,6 +898,7 @@ export type DoPoolUpInput = {
 	totalCount: number,
 	tag: string | null,
 	regionOverride?: string | null,
+	sizeOverride?: string | null,
 	useCloudInitOverride: boolean | null,
 	autoImportProxies: boolean,
 	importHy2: boolean,

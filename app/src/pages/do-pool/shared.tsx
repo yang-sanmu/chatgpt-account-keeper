@@ -1,4 +1,4 @@
-import type { ReactNode } from "react";
+import { useState, type ReactNode } from "react";
 import { Copy } from "lucide-react";
 import {
   AlertDialog,
@@ -12,33 +12,232 @@ import {
 } from "@/components/ui/alert-dialog";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
+import { Input } from "@/components/ui/input";
 import type { DoAccountBalance, DoAccountSave } from "@/ipc/coreBindings";
 import { notify } from "@/lib/notify";
+import {
+  type ResolvedCatalog,
+  formatRegionOptionLabel,
+  formatSizeLabel,
+  getAvailableSizesForRegion,
+} from "./catalog";
 
 export const panel = "rounded-panel border border-subtle bg-panel p-4";
 export const selectClass =
   "h-9 w-full rounded-control border border-line bg-sunken px-2.5 text-sm text-primary focus-visible:border-accent focus-visible:outline-none";
 
-export const DO_REGIONS = [
-  { value: "", label: "留空（默认 sgp1 / 自动选区）" },
-  { value: "sgp1", label: "sgp1 · 新加坡" },
-  { value: "blr1", label: "blr1 · 班加罗尔（印度）" },
-  { value: "sfo3", label: "sfo3 · 旧金山 3" },
-  { value: "nyc3", label: "nyc3 · 纽约 3" },
-  { value: "nyc1", label: "nyc1 · 纽约 1" },
-  { value: "fra1", label: "fra1 · 法兰克福" },
-  { value: "lon1", label: "lon1 · 伦敦" },
-  { value: "ams3", label: "ams3 · 阿姆斯特丹" },
-  { value: "tor1", label: "tor1 · 多伦多" },
-  { value: "syd1", label: "syd1 · 悉尼" },
-] as const;
+const CUSTOM_OPTION = "__custom_slug__";
 
-export const DO_SIZES = [
-  { value: "", label: "继承全局默认规格" },
-  { value: "s-1vcpu-512mb-10gb", label: "s-1vcpu-512mb-10gb（$4/月）" },
-  { value: "s-1vcpu-1gb", label: "s-1vcpu-1gb（$6/月）" },
-  { value: "s-1vcpu-2gb", label: "s-1vcpu-2gb（$12/月）" },
-] as const;
+export function DoRegionSelect({
+  value,
+  onChange,
+  catalog,
+  emptyLabel,
+  availabilityMap,
+  ariaLabel,
+}: {
+  value: string;
+  onChange: (slug: string) => void;
+  catalog: ResolvedCatalog;
+  emptyLabel?: string;
+  availabilityMap?: Map<string, { ok: number; total: number }>;
+  ariaLabel?: string;
+}) {
+  const [customMode, setCustomMode] = useState(false);
+  const normalized = value.trim().toLowerCase();
+
+  const availableRegions = catalog.regions.filter(
+    (r) => !catalog.hasLiveRegions || (r.available && r.sizes.length > 0),
+  );
+  const unavailableRegions = catalog.hasLiveRegions
+    ? catalog.regions.filter((r) => !r.available || r.sizes.length === 0)
+    : [];
+  const inCatalog =
+    !normalized || catalog.regions.some((r) => r.slug === normalized);
+
+  if (customMode) {
+    return (
+      <div className="flex items-center gap-1.5">
+        <Input
+          autoFocus
+          aria-label={ariaLabel}
+          className="font-mono"
+          value={value}
+          placeholder="输入区域代码，例如 sfo2 / sgp1"
+          onChange={(e) => onChange(e.target.value.trim().toLowerCase())}
+        />
+        <Button
+          type="button"
+          size="sm"
+          variant="outline"
+          className="shrink-0"
+          onClick={() => setCustomMode(false)}
+        >
+          列表
+        </Button>
+      </div>
+    );
+  }
+
+  return (
+    <select
+      aria-label={ariaLabel}
+      className={selectClass}
+      value={normalized}
+      onChange={(e) => {
+        if (e.target.value === CUSTOM_OPTION) {
+          setCustomMode(true);
+          return;
+        }
+        onChange(e.target.value);
+      }}
+    >
+      {emptyLabel !== undefined ? (
+        <option value="">{emptyLabel}</option>
+      ) : (
+        !normalized && (
+          <option value="" disabled>
+            请选择区域…
+          </option>
+        )
+      )}
+      {normalized && !inCatalog && (
+        <option value={normalized}>{normalized}（自定义区域）</option>
+      )}
+      {availableRegions.map((r) => (
+        <option key={r.slug} value={r.slug}>
+          {formatRegionOptionLabel(r, catalog, availabilityMap?.get(r.slug))}
+        </option>
+      ))}
+      {unavailableRegions.length > 0 && (
+        <optgroup label="当前账号不可用地区">
+          {unavailableRegions.map((r) => (
+            <option
+              key={r.slug}
+              value={r.slug}
+              disabled={r.slug !== normalized}
+            >
+              {formatRegionOptionLabel(r, catalog)}
+            </option>
+          ))}
+        </optgroup>
+      )}
+      <option value={CUSTOM_OPTION}>手动输入自定义区域代码…</option>
+    </select>
+  );
+}
+
+export function DoSizeSelect({
+  value,
+  onChange,
+  catalog,
+  regionSlug,
+  emptyLabel,
+  ariaLabel,
+}: {
+  value: string;
+  onChange: (slug: string) => void;
+  catalog: ResolvedCatalog;
+  regionSlug?: string;
+  emptyLabel?: string;
+  ariaLabel?: string;
+}) {
+  const [customMode, setCustomMode] = useState(false);
+  const normalized = value.trim().toLowerCase();
+  const { basic, other, all, isRegionFiltered } = getAvailableSizesForRegion(
+    catalog,
+    regionSlug ?? "",
+  );
+  const inAvailable = !normalized || all.some((s) => s.slug === normalized);
+
+  if (customMode) {
+    return (
+      <div className="flex items-center gap-1.5">
+        <Input
+          autoFocus
+          aria-label={ariaLabel}
+          className="font-mono"
+          value={value}
+          placeholder="输入规格代码，例如 s-1vcpu-1gb"
+          onChange={(e) => onChange(e.target.value.trim().toLowerCase())}
+        />
+        <Button
+          type="button"
+          size="sm"
+          variant="outline"
+          className="shrink-0"
+          onClick={() => setCustomMode(false)}
+        >
+          列表
+        </Button>
+      </div>
+    );
+  }
+
+  const missingMeta = normalized ? catalog.sizeMap.get(normalized) : undefined;
+  const missingLabel = missingMeta ? formatSizeLabel(missingMeta) : normalized;
+
+  return (
+    <select
+      aria-label={ariaLabel}
+      className={selectClass}
+      value={normalized}
+      onChange={(e) => {
+        if (e.target.value === CUSTOM_OPTION) {
+          setCustomMode(true);
+          return;
+        }
+        onChange(e.target.value);
+      }}
+    >
+      {emptyLabel !== undefined ? (
+        <option value="">{emptyLabel}</option>
+      ) : (
+        !normalized && (
+          <option value="" disabled>
+            请选择规格…
+          </option>
+        )
+      )}
+      {normalized && !inAvailable && (
+        <option value={normalized}>
+          {missingLabel}（{isRegionFiltered ? "当前区域不可用" : "自定义规格"}）
+        </option>
+      )}
+      {basic.length > 0 && (
+        <optgroup
+          label={
+            isRegionFiltered && regionSlug
+              ? `基础型 / 常用（${regionSlug} 可用）`
+              : "基础型 / 常用"
+          }
+        >
+          {basic.map((s) => (
+            <option key={s.slug} value={s.slug}>
+              {formatSizeLabel(s)}
+            </option>
+          ))}
+        </optgroup>
+      )}
+      {other.length > 0 && (
+        <optgroup
+          label={
+            isRegionFiltered && regionSlug
+              ? `其他可用规格（${other.length}）`
+              : `其他规格（${other.length}）`
+          }
+        >
+          {other.map((s) => (
+            <option key={s.slug} value={s.slug}>
+              {formatSizeLabel(s)}
+            </option>
+          ))}
+        </optgroup>
+      )}
+      <option value={CUSTOM_OPTION}>手动输入自定义规格代码…</option>
+    </select>
+  );
+}
 
 export const accountDefaults: DoAccountSave = {
   id: null,
@@ -179,15 +378,6 @@ export function Confirm({
       </AlertDialogContent>
     </AlertDialog>
   );
-}
-
-export function formatCost(dropletCount: number) {
-  const perHour = dropletCount * 0.00595;
-  const perDay = perHour * 24;
-  return {
-    perHour: perHour.toFixed(3),
-    perDay: perDay.toFixed(2),
-  };
 }
 
 export function formatBalanceText(balance: DoAccountBalance | null): string {

@@ -2898,7 +2898,7 @@ dependencies = [
 
 [[package]]
 name = "keeper-app"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "hex",
  "keeper-core",
@@ -2924,7 +2924,7 @@ dependencies = [
 
 [[package]]
 name = "keeper-core"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "aes-gcm 0.10.3",
  "async-imap",

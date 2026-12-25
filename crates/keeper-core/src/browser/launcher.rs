@@ -257,6 +257,11 @@ impl BrowserLauncher {
         self
     }
 
+    /// 浏览器启动与 Profile 清理共用的租约表。删除整个 Profile 目录前应先经它取得独占。
+    pub fn profile_leases(&self) -> &Arc<ProfileLeaseRegistry> {
+        &self.profile_leases
+    }
+
     pub fn begin_shutdown(&self) {
         self.shutting_down.store(true, Ordering::SeqCst);
         self.identity_cache.begin_shutdown();

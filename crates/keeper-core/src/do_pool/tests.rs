@@ -3040,3 +3040,61 @@ fn auto_down_pending_reconcile_partial_cancel_slot_removal_and_draining_safety()
 
     std::fs::remove_dir_all(&root).ok();
 }
+
+/// 删除 DO 账号并删 Profile 时，若该目录正在清理缓存，必须整体拒绝：
+/// 先删记录再删目录失败，会留下一个没有归属、删了一半的目录。
+#[test]
+fn do_account_remove_with_purge_waits_for_profile_lease() {
+    let (root, core) = temp_core("do-pool-lease");
+    let st = core
+        .do_account_save(DoAccountSave {
+            name: "do-lease".into(),
+            enabled: true,
+            lifecycle_status: "active".into(),
+            region: "sgp1".into(),
+            snapshot_mode: "cloud_init".into(),
+            browser_engine: "chrome".into(),
+            timezone_mode: "auto".into(),
+            locale_mode: "auto".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    let acc = st.accounts[0].clone();
+    let rel = core
+        .lock_repo()
+        .unwrap()
+        .do_account_raw(&acc.id)
+        .unwrap()
+        .profile_rel;
+    let dir = super::store::resolve_do_profile_dir(&core.paths().data_directory, &rel).unwrap();
+    std::fs::create_dir_all(dir.join("Default")).unwrap();
+    std::fs::write(dir.join("Default").join("Preferences"), b"{}").unwrap();
+
+    let clean = core
+        .browser_launcher()
+        .profile_leases()
+        .try_begin_maintenance(&dir)
+        .unwrap();
+    let err = core
+        .do_account_remove(DoAccountRemoveInput {
+            id: acc.id.clone(),
+            purge_profile: true,
+        })
+        .unwrap_err();
+    assert_eq!(err.code, crate::error::codes::RESOURCE_BUSY);
+    assert!(dir.exists(), "清理进行中不能删目录");
+    assert_eq!(
+        core.do_pool_state().unwrap().accounts.len(),
+        1,
+        "也不能先删掉记录"
+    );
+    drop(clean);
+
+    core.do_account_remove(DoAccountRemoveInput {
+        id: acc.id.clone(),
+        purge_profile: true,
+    })
+    .unwrap();
+    assert!(!dir.exists());
+    std::fs::remove_dir_all(&root).ok();
+}

@@ -311,11 +311,28 @@ impl ProfileManager {
         accounts: &[ProfileAccountRef],
         backups_dir: Option<&Path>,
     ) -> Result<ProfileScanResultDto, CoreError> {
-        let mut result = self.scan(accounts)?;
-
-        let mut chatgpt = summary_of(ProfileKind::Chatgpt, &result.profiles);
-        chatgpt.trash_count = result.totals.trash_count;
-        chatgpt.trash_bytes = result.totals.trash_bytes;
+        // ChatGPT 这一类扫描失败（例如 profiles/ 是链接）时只在它的汇总里报错，其余三类照常显示。
+        let (mut result, chatgpt) = match self.scan(accounts) {
+            Ok(result) => {
+                let mut chatgpt = summary_of(ProfileKind::Chatgpt, &result.profiles);
+                chatgpt.trash_count = result.totals.trash_count;
+                chatgpt.trash_bytes = result.totals.trash_bytes;
+                (result, chatgpt)
+            }
+            Err(err) => {
+                let mut chatgpt = summary_of(ProfileKind::Chatgpt, &[]);
+                chatgpt.error = Some(err.message);
+                let empty = ProfileScanResultDto {
+                    profiles: Vec::new(),
+                    orphans: Vec::new(),
+                    archives: Vec::new(),
+                    totals: Default::default(),
+                    kinds: Vec::new(),
+                    backups: None,
+                };
+                (empty, chatgpt)
+            }
+        };
         let mut kinds = vec![chatgpt];
 
         let owners = self.load_owners();
@@ -483,7 +500,20 @@ impl ProfileManager {
         if owned_kinds.is_empty() {
             return Ok(out);
         }
-        let owners = self.load_owners()?;
+        // ChatGPT 部分可能已经清掉了；此时读归属失败不能把整次操作报成失败。
+        let owners = match self.load_owners() {
+            Ok(owners) => owners,
+            Err(err) => {
+                for kind in owned_kinds {
+                    out.skipped.push(ProfileCleanSkippedDto {
+                        kind: kind.as_str().into(),
+                        name: kind.root_dir().into(),
+                        reason: err.message.clone(),
+                    });
+                }
+                return Ok(out);
+            }
+        };
         for kind in owned_kinds {
             let records = owners.for_kind(kind);
             let dirs = match self.list_owned_dirs(kind) {
@@ -1002,6 +1032,76 @@ mod tests {
         assert!(!cache.exists(), "ChatGPT 部分失败不能连带其它类型不清理");
         assert!(out.skipped.iter().any(|s| s.kind == "chatgpt"));
         assert_eq!(out.kind, None);
+    }
+
+    /// 判断「是否在用」时必须先取探测租约、再查运行登记、最后才碰锁文件。
+    /// 用一个会在登记时记下「当时是否已有探测」的运行登记来验证顺序。
+    #[test]
+    fn busy_check_takes_probe_lease_before_reading_run_registry() {
+        let dir = TestDir::new();
+        let profile = dir.0.join("icloud-profiles/icloud_a");
+        seed_profile(&profile);
+        let pm = manager(&dir.0, None);
+        // 探测租约持有期间启动方进不来：若先查登记后取租约，中间这段空档启动方能完成登记并放掉租约。
+        let leases = Arc::clone(pm.leases());
+        let probe = leases.try_begin_probe(&profile).expect("空闲目录可以探测");
+        assert!(
+            leases.try_begin_probe(&profile).is_some(),
+            "探测之间互不排斥"
+        );
+        drop(probe);
+        // 正在启动（持有启动占用）时，判断直接返回「在用」，不去打开锁文件。
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let claim = rt
+            .block_on(leases.claim_launch(&profile, &CancellationToken::new()))
+            .unwrap();
+        assert!(pm.browser_using(&profile));
+        drop(claim);
+        assert!(!pm.browser_using(&profile));
+    }
+
+    #[test]
+    fn scan_all_keeps_other_kinds_when_chatgpt_root_is_broken() {
+        let dir = TestDir::new();
+        seed_profile(&dir.0.join("do-profiles/doacc_a"));
+        fs::write(dir.0.join("profiles"), b"not a dir").unwrap();
+        let pm = manager(&dir.0, None);
+        let scan = pm.scan_all(&[], None).expect("单类失败不能让整个扫描失败");
+        assert!(scan.kinds[0].error.is_some());
+        assert_eq!(scan.kinds[3].count, 1);
+        assert_eq!(scan.profiles.len(), 1);
+    }
+
+    #[test]
+    fn bulk_clean_reports_owner_lookup_failure_as_skipped() {
+        let dir = TestDir::new();
+        let acc_dir = dir.0.join("profiles/acc_1");
+        let cache = acc_dir.join("Default/Cache/data_0");
+        fs::create_dir_all(cache.parent().unwrap()).unwrap();
+        fs::write(&cache, b"x").unwrap();
+        let (tx, _) = broadcast::channel(16);
+        let locks = Arc::new(AccountLockRegistry::new());
+        let runs = Arc::new(BrowserRunRegistry::with_locks(tx, Arc::clone(&locks)));
+        let pm = ProfileManager::new(dir.0.clone(), locks)
+            .with_browser_guards(ProfileLeaseRegistry::new(), runs)
+            .with_owner_sources(OwnerSources {
+                owners: Arc::new(|| Err(CoreError::internal("数据库暂不可用"))),
+                busy: Arc::new(|_, _| false),
+            });
+        let acc = ProfileAccountRef {
+            id: "acc_1".into(),
+            label: "a".into(),
+            profile_dir: "profiles/acc_1".into(),
+        };
+        let out = pm
+            .clean_caches_unified(std::slice::from_ref(&acc), None, "all", None)
+            .expect("ChatGPT 已清理时不能把整次操作报成失败");
+        assert_eq!(out.profiles_cleaned, 1);
+        assert!(!cache.exists());
+        assert_eq!(out.skipped.len(), 3);
     }
 
     #[test]

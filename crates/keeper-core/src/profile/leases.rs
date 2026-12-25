@@ -103,6 +103,44 @@ impl ProfileLeaseRegistry {
         }
     }
 
+    /// 删除整个 Profile 目录前调用：等待正在进行的缓存清理或扫描探测结束，再独占该目录。
+    ///
+    /// 各功能自己的删除（临时窗口移入回收站 / 清除数据、删除 iCloud / DO 账号的 Profile）
+    /// 不能和缓存清理同时在一个目录里删文件：Windows 上会互相拿着句柄，导致其中一方失败、
+    /// 留下删了一半的目录。
+    pub async fn acquire_for_removal(
+        self: &Arc<Self>,
+        profile_dir: &Path,
+    ) -> Result<MaintenanceLease, CoreError> {
+        let key = path_key(profile_dir);
+        let deadline = tokio::time::Instant::now() + LAUNCH_WAIT_LIMIT;
+        loop {
+            let notified = self.released.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let mut map = self.lock();
+                if !map.contains_key(&key) && !self.lock_probes().contains_key(&key) {
+                    map.insert(key.clone(), LeaseState::Maintenance);
+                    return Ok(MaintenanceLease {
+                        registry: Arc::clone(self),
+                        key,
+                    });
+                }
+            }
+            tokio::select! {
+                _ = &mut notified => {}
+                _ = tokio::time::sleep_until(deadline) => {
+                    return Err(CoreError::new(
+                        codes::RESOURCE_BUSY,
+                        "该 Profile 正在清理缓存或启动浏览器，请稍后重试",
+                        true,
+                    ));
+                }
+            }
+        }
+    }
+
     pub fn is_under_maintenance(&self, profile_dir: &Path) -> bool {
         matches!(
             self.lock().get(&path_key(profile_dir)),
@@ -197,6 +235,8 @@ impl ProfileLeaseRegistry {
         };
         if drop_entry {
             map.remove(key);
+            drop(map);
+            self.released.notify_waiters();
         }
     }
 }
@@ -315,6 +355,30 @@ mod tests {
             "启动中的目录不能探测"
         );
         drop(claim);
+    }
+
+    #[tokio::test]
+    async fn removal_waits_for_running_clean_then_blocks_new_ones() {
+        let reg = ProfileLeaseRegistry::new();
+        let clean = reg.try_begin_maintenance(&dir("r")).unwrap();
+        let reg2 = Arc::clone(&reg);
+        let removal =
+            tokio::spawn(async move { reg2.acquire_for_removal(&dir("r")).await.map(|_l| ()) });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!removal.is_finished(), "清理未结束时删除必须等待");
+        drop(clean);
+        tokio::time::timeout(Duration::from_secs(2), removal)
+            .await
+            .expect("清理结束后删除应立即继续")
+            .unwrap()
+            .unwrap();
+
+        let held = reg.acquire_for_removal(&dir("r")).await.unwrap();
+        assert!(
+            reg.try_begin_maintenance(&dir("r")).is_none(),
+            "删除期间不能开始清理"
+        );
+        drop(held);
     }
 
     #[tokio::test]

@@ -41,6 +41,8 @@ struct MaintenanceState {
     stopped: bool,
     last_checked_at: HashMap<String, Instant>,
     scheduled: HashSet<String>,
+    /// 暂停（准备更新）期间到期的检查，恢复后补做。
+    deferred: HashSet<String>,
 }
 
 pub struct ProfileMaintenanceService {
@@ -76,6 +78,7 @@ impl ProfileMaintenanceService {
                 stopped: false,
                 last_checked_at: HashMap::new(),
                 scheduled: HashSet::new(),
+                deferred: HashSet::new(),
             }),
             serial_lock: AsyncMutex::new(()),
             cancel: CancellationToken::new(),
@@ -118,8 +121,22 @@ impl ProfileMaintenanceService {
         self.lock_state().paused = true;
     }
 
-    pub fn resume(&self) {
-        self.lock_state().paused = false;
+    pub fn resume(self: &Arc<Self>) {
+        let deferred: Vec<String> = {
+            let mut st = self.lock_state();
+            st.paused = false;
+            if st.stopped {
+                return;
+            }
+            st.deferred.drain().collect()
+        };
+        for key in deferred {
+            self.schedule_with_delay(key, self.close_delay);
+        }
+    }
+
+    pub fn deferred_count(&self) -> usize {
+        self.lock_state().deferred.len()
     }
 
     pub fn stop(&self) {
@@ -250,7 +267,14 @@ impl ProfileMaintenanceService {
         }
         {
             let mut st = self.lock_state();
-            if st.stopped || st.paused || !st.scheduled.insert(account_id.clone()) {
+            if st.stopped {
+                return;
+            }
+            if st.paused {
+                st.deferred.insert(account_id);
+                return;
+            }
+            if !st.scheduled.insert(account_id.clone()) {
                 return;
             }
         }
@@ -277,6 +301,14 @@ impl ProfileMaintenanceService {
                         }
                         svc.run_now(&account_id, false).await
                     };
+                    if outcome == "cancelled" && !cancel.is_cancelled() {
+                        // 被暂停打断：记下来，恢复后补做，而不是就此丢掉。
+                        let mut st = svc.lock_state();
+                        if !st.stopped {
+                            st.deferred.insert(account_id.clone());
+                        }
+                        break;
+                    }
                     if outcome != "busy" || parse_owned_key(&account_id).is_none() {
                         break;
                     }
@@ -536,6 +568,48 @@ mod tests {
         let cleaned = !cache.exists();
         let _ = std::fs::remove_dir_all(&dir);
         assert!(cleaned, "占用解除后必须在重试中完成清理");
+    }
+
+    /// 准备更新时会暂停维护；暂停期间到期的检查必须在恢复后补做，不能就此丢掉。
+    #[tokio::test]
+    async fn checks_during_pause_run_after_resume() {
+        let dir =
+            std::env::temp_dir().join(format!("keeper-maint-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(dir.join("icloud-profiles").join("icloud_a")).unwrap();
+        let repo = Arc::new(Mutex::new(KeeperRepository::open_in_memory(None).unwrap()));
+        repo.lock()
+            .unwrap()
+            .update_settings(&crate::dto::AppSettingsPatch {
+                profile_auto_clean_enabled: Some(true),
+                ..Default::default()
+            })
+            .unwrap();
+        let sealing = SealingBox::from_master_key(&crate::storage::sealing::MasterKey::generate());
+        let locks = Arc::new(AccountLockRegistry::new());
+        let pm = Arc::new(ProfileManager::new(dir.clone(), Arc::clone(&locks)));
+        let svc = ProfileMaintenanceService::with_test_delays(
+            ProfileMaintenanceService::new(repo, sealing, locks, pm),
+            Duration::from_millis(10),
+            vec![Duration::from_millis(10)],
+        );
+        svc.pause();
+        svc.schedule_path(&dir.join("icloud-profiles").join("icloud_a"));
+        let key = owned_key(ProfileKind::Icloud, "icloud_a");
+        assert_eq!(svc.deferred_count(), 1);
+        assert!(!svc.lock_state().scheduled.contains(&key));
+        svc.resume();
+        assert_eq!(svc.deferred_count(), 0);
+        let mut checked = false;
+        for _ in 0..200 {
+            if svc.lock_state().last_checked_at.contains_key(&key) {
+                checked = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        svc.stop();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(checked, "恢复后必须补做暂停期间的检查");
     }
 
     #[tokio::test]

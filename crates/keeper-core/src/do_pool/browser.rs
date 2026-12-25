@@ -21,6 +21,7 @@ use crate::error::{codes, CoreError};
 use crate::events::CoreEvent;
 use crate::network::geo::lookup_through_proxy;
 use crate::network::ProxyManager;
+use crate::profile::leases::MaintenanceLease;
 use crate::storage::repository::{now_iso, KeeperRepository};
 
 const INITIAL_PAGE_NAV_TIMEOUT: Duration = Duration::from_secs(12);
@@ -378,6 +379,17 @@ impl DoAccountBrowserManager {
     }
 
     pub fn purge_profile_dir(&self, account_id: &str, profile_rel: &str) -> Result<(), CoreError> {
+        let (lease, dir) = self.claim_profile_removal(account_id, profile_rel)?;
+        Self::remove_claimed_profile_dir(lease, &dir)
+    }
+
+    /// 删除 Profile 目录前的占用：浏览器未打开，且没有缓存清理或启动在用这个目录。
+    /// 删账号时要在删记录之前调用，拿不到就整个删除都不做，避免记录删了、目录没删。
+    pub(crate) fn claim_profile_removal(
+        &self,
+        account_id: &str,
+        profile_rel: &str,
+    ) -> Result<(MaintenanceLease, std::path::PathBuf), CoreError> {
         if self.is_active(account_id) {
             return Err(CoreError::new(
                 codes::PROFILE_IN_USE,
@@ -386,11 +398,33 @@ impl DoAccountBrowserManager {
             ));
         }
         let dir = resolve_do_profile_dir(&self.data_dir, profile_rel)?;
-        if dir.exists() {
-            fs::remove_dir_all(&dir)
-                .map_err(|e| CoreError::internal(format!("清理 DO Profile 目录失败：{e}")))?;
-        }
-        Ok(())
+        let lease = self
+            .launcher
+            .profile_leases()
+            .try_begin_maintenance(&dir)
+            .ok_or_else(|| {
+                CoreError::new(
+                    codes::RESOURCE_BUSY,
+                    "该 DO 账号的 Profile 正在清理缓存或启动浏览器，请稍后重试",
+                    true,
+                )
+            })?;
+        Ok((lease, dir))
+    }
+
+    pub(crate) fn remove_claimed_profile_dir(
+        lease: MaintenanceLease,
+        dir: &std::path::Path,
+    ) -> Result<(), CoreError> {
+        let result = match fs::remove_dir_all(dir) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(CoreError::internal(format!(
+                "清理 DO Profile 目录失败：{e}"
+            ))),
+        };
+        drop(lease);
+        result
     }
 
     pub async fn shutdown(&self) {

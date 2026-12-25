@@ -5131,6 +5131,23 @@ impl IcloudMultiManager {
             None
         };
         let _removal_guard = worker.try_lock_for_removal()?;
+        // 要删 Profile 时先占住目录（与缓存清理、浏览器启动互斥），再删记录：
+        // 记录一删，目录就成了孤儿，此时再和清理撞上只会留下删了一半的目录。
+        let _profile_lease = match purge_dir.as_ref() {
+            Some(dir) => Some(
+                self.launcher
+                    .profile_leases()
+                    .try_begin_maintenance(dir)
+                    .ok_or_else(|| {
+                        CoreError::new(
+                            codes::RESOURCE_BUSY,
+                            "该 iCloud 账号的 Profile 正在清理缓存，请稍后再移除",
+                            true,
+                        )
+                    })?,
+            ),
+            None => None,
+        };
 
         let deleted = {
             let repo = self

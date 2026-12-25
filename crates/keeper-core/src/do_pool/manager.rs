@@ -747,10 +747,19 @@ impl KeeperCore {
                 true,
             ));
         }
-        let acc = self.lock_repo()?.do_account_remove(&input.id)?;
-        if input.purge_profile {
-            self.do_browsers
-                .purge_profile_dir(&acc.id, &acc.profile_rel)?;
+        // 要删 Profile 时，先占住目录再删记录：拿不到就什么都不删。
+        let claimed = if input.purge_profile {
+            let acc = self.lock_repo()?.do_account_raw(&input.id)?;
+            Some(
+                self.do_browsers
+                    .claim_profile_removal(&acc.id, &acc.profile_rel)?,
+            )
+        } else {
+            None
+        };
+        self.lock_repo()?.do_account_remove(&input.id)?;
+        if let Some((lease, dir)) = claimed {
+            super::DoAccountBrowserManager::remove_claimed_profile_dir(lease, &dir)?;
         }
         self.emit_do_pool_changed();
         Ok(())

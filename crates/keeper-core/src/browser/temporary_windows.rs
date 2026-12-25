@@ -1332,6 +1332,12 @@ impl TemporaryWindowManager {
 
             let src = self.validate_dir_path(&self.profile_root, id, "临时窗口")?;
             let dst = self.validate_dir_path(&self.trash_root, id, "临时窗口回收站")?;
+            // 等正在进行的缓存清理结束再移走目录：两者同时操作，Windows 上移动会失败。
+            let _profile_lease = self
+                .launcher
+                .profile_leases()
+                .acquire_for_removal(&src)
+                .await?;
             let has_profile = path_exists_no_follow(&src)?;
             if has_profile {
                 if path_exists_no_follow(&dst)? {
@@ -1645,6 +1651,11 @@ impl TemporaryWindowManager {
                     .ok_or_else(|| CoreError::not_found("临时窗口不存在"))?
             };
             let target = self.validate_dir_path(&self.profile_root, id, "临时窗口")?;
+            let _profile_lease = self
+                .launcher
+                .profile_leases()
+                .acquire_for_removal(&target)
+                .await?;
             remove_dir_with_retries(target).await?;
             if clear_linked_accounts || current.pending_proxy_extension_check {
                 if clear_linked_accounts {

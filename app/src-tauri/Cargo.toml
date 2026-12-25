@@ -1,6 +1,6 @@
 [package]
 name = "keeper-app"
-version = "0.3.3"
+version = "0.4.0"
 description = "Doppel 桌面工作台"
 authors = ["yang-sanmu"]
 license = "AGPL-3.0-only"

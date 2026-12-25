@@ -96,6 +96,11 @@ on:
         required: true
         default: false
         type: boolean
+      publish_v0_4_0:
+        description: Publish v0.4.0 without Windows code signing or local installation verification
+        required: true
+        default: false
+        type: boolean
 
 permissions:
   actions: read
@@ -323,6 +328,18 @@ jobs:
             exit 1
           fi
 
+      - name: Validate the authorized v0.4.0 publication
+        if: inputs.publish_v0_4_0 == true
+        shell: bash
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          test "$VERSION" = '0.4.0'
+          if [[ '${{ inputs.publish_draft }}' == true || '${{ inputs.n_minus_one_verified }}' == true || '${{ inputs.publish_unsigned_v0_2_11 }}' == true || '${{ inputs.publish_unsigned_v0_2_12 }}' == true || '${{ inputs.publish_v0_2_13 }}' == true || '${{ inputs.publish_v0_2_14 }}' == true || '${{ inputs.publish_v0_2_15 }}' == true || '${{ inputs.publish_v0_2_16 }}' == true || '${{ inputs.publish_v0_2_17 }}' == true || '${{ inputs.publish_v0_2_18 }}' == true || '${{ inputs.publish_v0_2_19 }}' == true || '${{ inputs.publish_v0_2_20 }}' == true || '${{ inputs.publish_v0_2_21 }}' == true || '${{ inputs.publish_v0_3_0 }}' == true || '${{ inputs.publish_v0_3_1 }}' == true || '${{ inputs.publish_v0_3_2 }}' == true || '${{ inputs.publish_v0_3_3 }}' == true ]]; then
+            echo 'The v0.4.0 direct publication must not be combined with other publication modes or installed-update attestations.' >&2
+            exit 1
+          fi
+
   build:
     name: Tauri ${{ matrix.rid }} candidate
     needs: gate
@@ -424,7 +441,7 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force artifacts | Out-Null
-          if ('${{ inputs.publish_unsigned_v0_2_12 }}' -eq 'true' -or '${{ inputs.publish_v0_2_13 }}' -eq 'true' -or '${{ inputs.publish_v0_2_14 }}' -eq 'true' -or '${{ inputs.publish_v0_2_15 }}' -eq 'true' -or '${{ inputs.publish_v0_2_16 }}' -eq 'true' -or '${{ inputs.publish_v0_2_17 }}' -eq 'true' -or '${{ inputs.publish_v0_2_18 }}' -eq 'true' -or '${{ inputs.publish_v0_2_19 }}' -eq 'true' -or '${{ inputs.publish_v0_2_20 }}' -eq 'true' -or '${{ inputs.publish_v0_2_21 }}' -eq 'true' -or '${{ inputs.publish_v0_3_0 }}' -eq 'true' -or '${{ inputs.publish_v0_3_1 }}' -eq 'true' -or '${{ inputs.publish_v0_3_2 }}' -eq 'true' -or '${{ inputs.publish_v0_3_3 }}' -eq 'true') {
+          if ('${{ inputs.publish_unsigned_v0_2_12 }}' -eq 'true' -or '${{ inputs.publish_v0_2_13 }}' -eq 'true' -or '${{ inputs.publish_v0_2_14 }}' -eq 'true' -or '${{ inputs.publish_v0_2_15 }}' -eq 'true' -or '${{ inputs.publish_v0_2_16 }}' -eq 'true' -or '${{ inputs.publish_v0_2_17 }}' -eq 'true' -or '${{ inputs.publish_v0_2_18 }}' -eq 'true' -or '${{ inputs.publish_v0_2_19 }}' -eq 'true' -or '${{ inputs.publish_v0_2_20 }}' -eq 'true' -or '${{ inputs.publish_v0_2_21 }}' -eq 'true' -or '${{ inputs.publish_v0_3_0 }}' -eq 'true' -or '${{ inputs.publish_v0_3_1 }}' -eq 'true' -or '${{ inputs.publish_v0_3_2 }}' -eq 'true' -or '${{ inputs.publish_v0_3_3 }}' -eq 'true' -or '${{ inputs.publish_v0_4_0 }}' -eq 'true') {
             '{}' | Set-Content artifacts/platform-signing.conf.json -Encoding utf8
             'signed=false' >> $env:GITHUB_OUTPUT
             exit 0
@@ -626,7 +643,7 @@ jobs:
           printf '%s\n' "$LINUX_MINISIGN_PASSWORD" | "$minisign_bin" -S -s "$key" -m artifacts/release-assets/SHA256SUMS.linux-x64.txt -x artifacts/release-assets/SHA256SUMS.linux-x64.txt.minisig
           "$minisign_bin" -V -P "$LINUX_MINISIGN_PUBLIC_KEY" -m "$appimage" -x "$appimage.minisig"
           "$minisign_bin" -V -P "$LINUX_MINISIGN_PUBLIC_KEY" -m artifacts/release-assets/SHA256SUMS.linux-x64.txt -x artifacts/release-assets/SHA256SUMS.linux-x64.txt.minisig
-          printf 'untrusted comment: ChatGPT Account Keeper Minisign public key\n%s\n' "$LINUX_MINISIGN_PUBLIC_KEY" > artifacts/release-assets/minisign.pub
+          printf 'untrusted comment: Doppel Minisign public key\n%s\n' "$LINUX_MINISIGN_PUBLIC_KEY" > artifacts/release-assets/minisign.pub
           printf 'Minisign signatures verified.\n' > artifacts/release-assets/SIGNED-linux-x64.txt
           rm -f "$key"
           echo 'signed=true' >> "$GITHUB_OUTPUT"
@@ -708,7 +725,7 @@ jobs:
           retention-days: 14
 
       - name: Require human and platform signing gates before Draft
-        if: inputs.publish_draft == true && inputs.publish_unsigned_v0_2_11 != true && inputs.publish_unsigned_v0_2_12 != true && inputs.publish_v0_2_13 != true && inputs.publish_v0_2_14 != true && inputs.publish_v0_2_15 != true && inputs.publish_v0_2_16 != true && inputs.publish_v0_2_17 != true && inputs.publish_v0_2_18 != true && inputs.publish_v0_2_19 != true && inputs.publish_v0_2_20 != true && inputs.publish_v0_2_21 != true && inputs.publish_v0_3_0 != true && inputs.publish_v0_3_1 != true && inputs.publish_v0_3_2 != true && inputs.publish_v0_3_3 != true
+        if: inputs.publish_draft == true && inputs.publish_unsigned_v0_2_11 != true && inputs.publish_unsigned_v0_2_12 != true && inputs.publish_v0_2_13 != true && inputs.publish_v0_2_14 != true && inputs.publish_v0_2_15 != true && inputs.publish_v0_2_16 != true && inputs.publish_v0_2_17 != true && inputs.publish_v0_2_18 != true && inputs.publish_v0_2_19 != true && inputs.publish_v0_2_20 != true && inputs.publish_v0_2_21 != true && inputs.publish_v0_3_0 != true && inputs.publish_v0_3_1 != true && inputs.publish_v0_3_2 != true && inputs.publish_v0_3_3 != true && inputs.publish_v0_4_0 != true
         shell: bash
         run: |
           if [[ '${{ inputs.n_minus_one_verified }}' != true ]]; then
@@ -826,19 +843,26 @@ jobs:
           test "$VERSION" = '0.3.3'
           test -s artifacts/assets/UNSIGNED-win-x64.txt
 
+      - name: Confirm unsigned Windows asset for v0.4.0
+        if: inputs.publish_v0_4_0 == true
+        shell: bash
+        run: |
+          test "$VERSION" = '0.4.0'
+          test -s artifacts/assets/UNSIGNED-win-x64.txt
+
       - name: Create the single GitHub Draft or one-time public Release
-        if: inputs.publish_draft == true || inputs.publish_unsigned_v0_2_11 == true || inputs.publish_unsigned_v0_2_12 == true || inputs.publish_v0_2_13 == true || inputs.publish_v0_2_14 == true || inputs.publish_v0_2_15 == true || inputs.publish_v0_2_16 == true || inputs.publish_v0_2_17 == true || inputs.publish_v0_2_18 == true || inputs.publish_v0_2_19 == true || inputs.publish_v0_2_20 == true || inputs.publish_v0_2_21 == true || inputs.publish_v0_3_0 == true || inputs.publish_v0_3_1 == true || inputs.publish_v0_3_2 == true || inputs.publish_v0_3_3 == true
+        if: inputs.publish_draft == true || inputs.publish_unsigned_v0_2_11 == true || inputs.publish_unsigned_v0_2_12 == true || inputs.publish_v0_2_13 == true || inputs.publish_v0_2_14 == true || inputs.publish_v0_2_15 == true || inputs.publish_v0_2_16 == true || inputs.publish_v0_2_17 == true || inputs.publish_v0_2_18 == true || inputs.publish_v0_2_19 == true || inputs.publish_v0_2_20 == true || inputs.publish_v0_2_21 == true || inputs.publish_v0_3_0 == true || inputs.publish_v0_3_1 == true || inputs.publish_v0_3_2 == true || inputs.publish_v0_3_3 == true || inputs.publish_v0_4_0 == true
         shell: bash
         run: |
           mapfile -d '' assets < <(
             find artifacts/assets -maxdepth 1 -type f ! -name 'SIGNED-*.txt' ! -name 'UNSIGNED-*.txt' -print0 | sort -z
           )
           release_visibility=(--draft)
-          if [[ '${{ inputs.publish_unsigned_v0_2_11 }}' == true || '${{ inputs.publish_unsigned_v0_2_12 }}' == true || '${{ inputs.publish_v0_2_13 }}' == true || '${{ inputs.publish_v0_2_14 }}' == true || '${{ inputs.publish_v0_2_15 }}' == true || '${{ inputs.publish_v0_2_16 }}' == true || '${{ inputs.publish_v0_2_17 }}' == true || '${{ inputs.publish_v0_2_18 }}' == true || '${{ inputs.publish_v0_2_19 }}' == true || '${{ inputs.publish_v0_2_20 }}' == true || '${{ inputs.publish_v0_2_21 }}' == true || '${{ inputs.publish_v0_3_0 }}' == true || '${{ inputs.publish_v0_3_1 }}' == true || '${{ inputs.publish_v0_3_2 }}' == true || '${{ inputs.publish_v0_3_3 }}' == true ]]; then
+          if [[ '${{ inputs.publish_unsigned_v0_2_11 }}' == true || '${{ inputs.publish_unsigned_v0_2_12 }}' == true || '${{ inputs.publish_v0_2_13 }}' == true || '${{ inputs.publish_v0_2_14 }}' == true || '${{ inputs.publish_v0_2_15 }}' == true || '${{ inputs.publish_v0_2_16 }}' == true || '${{ inputs.publish_v0_2_17 }}' == true || '${{ inputs.publish_v0_2_18 }}' == true || '${{ inputs.publish_v0_2_19 }}' == true || '${{ inputs.publish_v0_2_20 }}' == true || '${{ inputs.publish_v0_2_21 }}' == true || '${{ inputs.publish_v0_3_0 }}' == true || '${{ inputs.publish_v0_3_1 }}' == true || '${{ inputs.publish_v0_3_2 }}' == true || '${{ inputs.publish_v0_3_3 }}' == true || '${{ inputs.publish_v0_4_0 }}' == true ]]; then
             release_visibility=(--latest)
           fi
-          gh release create "v$VERSION" "${assets[@]}" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "ChatGPT Account Keeper $VERSION" --notes-file artifacts/release-notes.md "${release_visibility[@]}"
+          gh release create "v$VERSION" "${assets[@]}" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "Doppel $VERSION" --notes-file artifacts/release-notes.md "${release_visibility[@]}"
 
       - name: Report candidate-only result
-        if: inputs.publish_draft != true && inputs.publish_unsigned_v0_2_11 != true && inputs.publish_unsigned_v0_2_12 != true && inputs.publish_v0_2_13 != true && inputs.publish_v0_2_14 != true && inputs.publish_v0_2_15 != true && inputs.publish_v0_2_16 != true && inputs.publish_v0_2_17 != true && inputs.publish_v0_2_18 != true && inputs.publish_v0_2_19 != true && inputs.publish_v0_2_20 != true && inputs.publish_v0_2_21 != true && inputs.publish_v0_3_0 != true && inputs.publish_v0_3_1 != true && inputs.publish_v0_3_2 != true && inputs.publish_v0_3_3 != true
+        if: inputs.publish_draft != true && inputs.publish_unsigned_v0_2_11 != true && inputs.publish_unsigned_v0_2_12 != true && inputs.publish_v0_2_13 != true && inputs.publish_v0_2_14 != true && inputs.publish_v0_2_15 != true && inputs.publish_v0_2_16 != true && inputs.publish_v0_2_17 != true && inputs.publish_v0_2_18 != true && inputs.publish_v0_2_19 != true && inputs.publish_v0_2_20 != true && inputs.publish_v0_2_21 != true && inputs.publish_v0_3_0 != true && inputs.publish_v0_3_1 != true && inputs.publish_v0_3_2 != true && inputs.publish_v0_3_3 != true && inputs.publish_v0_4_0 != true
         run: echo 'Candidate retained as a workflow artifact; no tag or GitHub Release was created.'

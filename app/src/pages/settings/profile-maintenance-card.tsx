@@ -37,7 +37,7 @@ export function ProfileMaintenanceCard() {
             <div className="space-y-0.5">
               <Label htmlFor="settings-auto-clean-profile">自动清理 Profile 缓存</Label>
               <p className="text-xs text-secondary">
-                后台自动检查并清理超出预算的浏览器缓存，默认关闭。
+                ChatGPT、临时窗口、iCloud、DO 的 Profile 在浏览器关闭后检查一次，缓存超过 128 MB 时自动清理。只删可重建的缓存，不影响登录。默认关闭。
               </p>
             </div>
             <Switch

@@ -13,18 +13,43 @@ import { notify } from "@/lib/notify";
 import { useKeeperStore } from "@/store/keeperStore";
 import { formatBytes } from "@/lib/format";
 import { narrowCleanCacheResult } from "./clean-result";
-import type { ProfileInfo } from "@/ipc/types";
+import type { ProfileInfo, ProfileKind } from "@/ipc/types";
+
+export type ProfileActionKind =
+  | "clean"
+  | "archive"
+  | "purge"
+  | "restore"
+  | "purge-archive"
+  | "clean-all"
+  | "archive-all"
+  | "purge-all";
+
+const KIND_NAMES: Record<ProfileKind, string> = {
+  chatgpt: "ChatGPT",
+  "temporary-window": "临时窗口",
+  icloud: "iCloud",
+  do: "DO",
+};
 
 interface ProfileActionDialogProps {
   state: {
-    kind: "clean" | "archive" | "purge" | "restore" | "purge-archive" | "clean-all" | "archive-all" | "purge-all";
+    kind: ProfileActionKind;
     profile?: ProfileInfo;
   } | null;
+  /// 当前页面筛选的类型；批量操作只作用于该类型。
+  kindFilter?: ProfileKind;
   onClose: () => void;
   onBulkAction: (kind: "clean" | "archive" | "purge") => Promise<void>;
 }
 
-export function ProfileActionDialog({ state, onClose, onBulkAction }: ProfileActionDialogProps) {
+/// 对话框标题里显示归属名，归属名缺失时退回目录名。
+function displayName(profile: ProfileInfo | undefined): string {
+  if (!profile) return "该 Profile";
+  return profile.linked && profile.accountLabels[0] ? profile.accountLabels[0] : profile.name;
+}
+
+export function ProfileActionDialog({ state, kindFilter, onClose, onBulkAction }: ProfileActionDialogProps) {
   const [submitting, setSubmitting] = React.useState(false);
   const runOperation = useKeeperStore((s) => s.runOperation);
 
@@ -42,7 +67,10 @@ export function ProfileActionDialog({ state, onClose, onBulkAction }: ProfileAct
         }
 
         if (state.kind === "clean") {
-          const op = await runOperation("profiles.cleanCache", { name: target.name });
+          const op = await runOperation("profiles.cleanCache", {
+            name: target.name,
+            ...(target.kind !== "chatgpt" ? { kind: target.kind } : {}),
+          });
           const outcome = narrowCleanCacheResult(op.result);
           // 占用中的 Profile 会被跳过而不是报错。这时说「清理成功」是错的：用户会以为
           // 磁盘腾出来了，回头看占用没变。
@@ -50,7 +78,7 @@ export function ProfileActionDialog({ state, onClose, onBulkAction }: ProfileAct
             const reason = outcome.skipped[0]?.reason;
             notify.warning(
               "未执行清理",
-              reason ?? `Profile「${target.name}」正被占用，已跳过`
+              reason ?? `Profile「${displayName(target)}」正被使用，已跳过`
             );
           } else if (outcome) {
             notify.success(
@@ -70,7 +98,11 @@ export function ProfileActionDialog({ state, onClose, onBulkAction }: ProfileAct
           await runOperation("profiles.archiveOrphan", { name: target.name });
           notify.success("归档完成", `「${target.name}」已移入归档目录，数据完整保留`);
         } else {
-          await runOperation("profiles.purgeOrphan", { name: target.name });
+          if (target.kind === "chatgpt") {
+            await runOperation("profiles.purgeOrphan", { name: target.name });
+          } else {
+            await runOperation("profiles.purgeOwnedOrphan", { kind: target.kind, name: target.name });
+          }
           notify.success("已永久删除", `「${target.name}」的磁盘数据已全部删除`);
         }
       } else if (state.kind === "clean-all") {
@@ -97,11 +129,11 @@ export function ProfileActionDialog({ state, onClose, onBulkAction }: ProfileAct
     title = `还原 "${state.profile?.name}"？`;
     desc = <>将恢复到原 Profile 目录。同名目录存在时会停止还原，不会覆盖现有数据。已删除的账号不会重新创建。</>;
   } else if (state?.kind === "clean") {
-    title = `清理 "${state.profile?.name ?? "该 Profile"}" 缓存？`;
+    title = `清理「${displayName(state.profile)}」的缓存？`;
     desc = (
       <>
-        此操作将清理临时文件、代码缓存和 GPU 缓存。
-        <strong>Cookies 和登录会话将得到保留</strong>，不需要重新登录。
+        只删除网页缓存、脚本编译缓存、显卡缓存和扩展安装包缓存，下次打开时会自动重建。
+        <strong>Cookies、登录信息、本地存储和扩展都会保留</strong>，不需要重新登录。
       </>
     );
   } else if (state?.kind === "archive") {
@@ -113,7 +145,7 @@ export function ProfileActionDialog({ state, onClose, onBulkAction }: ProfileAct
       </>
     );
   } else if (state?.kind === "purge" || state?.kind === "purge-archive") {
-    title = `彻底删除 Profile 数据 "${state.profile?.name ?? "该 Profile"}"？`;
+    title = `彻底删除 Profile 数据「${state.profile?.name ?? "该 Profile"}」？`;
     desc = (
       <>
         将永久删除此 Profile 的所有磁盘数据，包括 Cookies 和本地存储。
@@ -121,27 +153,29 @@ export function ProfileActionDialog({ state, onClose, onBulkAction }: ProfileAct
       </>
     );
   } else if (state?.kind === "clean-all") {
-    title = "清理所有缓存？";
+    title = kindFilter ? `清理所有${KIND_NAMES[kindFilter]} Profile 的缓存？` : "清理所有 Profile 的缓存？";
     desc = (
       <>
-        此操作将清理所有未在使用中的 Profile 的临时文件、代码缓存和 GPU 缓存。
-        <strong>Cookies 和登录会话将得到保留</strong>，不需要重新登录。
+        {kindFilter ? `所有${KIND_NAMES[kindFilter]}` : "ChatGPT、临时窗口、iCloud、DO 的所有"} Profile
+        都会删除网页缓存、脚本编译缓存、显卡缓存和扩展安装包缓存。
+        <strong>Cookies、登录信息、本地存储和扩展都会保留</strong>，不需要重新登录。
+        正在使用的 Profile 会自动跳过。
       </>
     );
   } else if (state?.kind === "archive-all") {
-    title = "归档所有孤儿数据？";
+    title = "归档所有 ChatGPT 孤儿数据？";
     desc = (
       <>
-        将所有闲置的孤儿 Profile 移动到归档目录（<code>profiles-archive/</code>）。
+        将所有闲置的 ChatGPT 孤儿 Profile 移动到归档目录（<code>profiles-archive/</code>）。
         <strong>数据完整保留，之后可以手动恢复。</strong>
         正被 Chrome 或运行中任务占用的会自动跳过。
       </>
     );
   } else if (state?.kind === "purge-all") {
-    title = "彻底删除所有孤儿数据？";
+    title = kindFilter ? `彻底删除所有${KIND_NAMES[kindFilter]}孤儿数据？` : "彻底删除所有孤儿数据？";
     desc = (
       <>
-        将永久删除所有闲置孤儿 Profile 的全部磁盘数据，包括 Cookies 和本地存储。
+        孤儿是没有任何账号或窗口记录引用的 Profile 目录。将永久删除它们的全部磁盘数据，包括 Cookies 和本地存储。
         正在使用中的 Profile 将被自动跳过。
         <strong className="text-danger block mt-2">此操作不可逆，且无法恢复。</strong>
       </>

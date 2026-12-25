@@ -1180,7 +1180,12 @@ export interface BrowserRunCloseResult {
   run: BrowserRun | null;
 }
 
+/// Profile 类型：ChatGPT 账号 / 临时窗口 / iCloud 账号 / DO 账号。
+export type ProfileKind = "chatgpt" | "temporary-window" | "icloud" | "do";
+
 export interface ProfileInfo {
+  /// 旧版核心不返回该字段，缺省视为 chatgpt。
+  kind: ProfileKind;
   archived?: boolean;
   name: string;
   linked: boolean;
@@ -1210,11 +1215,40 @@ export interface ProfileScanResult {
     trashCount: number;
     trashBytes: number;
   };
+  kinds: ProfileKindSummary[];
+  backups: ProfileBackups | null;
+}
+
+export interface ProfileKindSummary {
+  kind: ProfileKind;
+  label: string;
+  root: string;
+  count: number;
+  linked: number;
+  orphans: number;
+  busy: number;
+  bytes: number;
+  cacheBytes: number;
+  trashCount: number;
+  trashBytes: number;
+  error: string | null;
+}
+
+export interface ProfileBackups {
+  path: string;
+  count: number;
+  bytes: number;
 }
 
 export interface ProfileCleanParams {
+  kind?: ProfileKind;
   scope?: "all" | "linked" | "orphan";
   name?: string;
+}
+
+export interface ProfileKindNameParams {
+  kind: ProfileKind;
+  name: string;
 }
 
 export type ProfileChangedPayload =
@@ -1579,6 +1613,7 @@ export interface IpcMethodContracts {
   "profiles.cleanCache": { params: ProfileCleanParams; result: Operation };
   "profiles.archiveOrphan": { params: NameParams; result: Operation };
   "profiles.purgeOrphan": { params: NameParams; result: Operation };
+  "profiles.purgeOwnedOrphan": { params: ProfileKindNameParams; result: Operation };
   "profiles.restoreArchive": { params: NameParams; result: Operation };
   "profiles.purgeArchive": { params: NameParams; result: Operation };
   "conversations.list": { params: Record<string, never>; result: ConversationMap };
@@ -1664,6 +1699,7 @@ export const OPERATION_METHODS = [
   "profiles.cleanCache",
   "profiles.archiveOrphan",
   "profiles.purgeOrphan",
+  "profiles.purgeOwnedOrphan",
   "profiles.restoreArchive",
   "profiles.purgeArchive",
   "operations.get",

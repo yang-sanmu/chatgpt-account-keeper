@@ -67,7 +67,13 @@ export function resolveOperationSubject(
   }
 
   if (resource === "profile") {
-    // resourceId 就是 Profile 目录名，本身可读。
+    // resourceId 是 Profile 目录名；ChatGPT 以外的类型带「类型:」前缀。
+    const kindLabels: Record<string, string> = { "temporary-window": "临时窗口", icloud: "iCloud", do: "DO" };
+    const separator = resourceId ? resourceId.indexOf(":") : -1;
+    const prefix = separator > 0 ? resourceId!.slice(0, separator) : "";
+    if (kindLabels[prefix]) {
+      return { title: `${kindLabels[prefix]} ${resourceId!.slice(separator + 1)}`, action, deletedAccount: false };
+    }
     return { title: resourceId ?? "—", action, deletedAccount: false };
   }
 

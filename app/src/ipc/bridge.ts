@@ -57,6 +57,7 @@ import {
   type NetworkConfig as CoreNetworkConfig,
   type OperationListInput as CoreOperationListInput,
   type ProfileCleanInput as CoreProfileCleanInput,
+  type ProfileKindNameInput as CoreProfileKindNameInput,
   type RefreshSubscriptionsInput as CoreRefreshSubscriptionsInput,
   type RemoveAccountInput as CoreRemoveAccountInput,
   type SaveCustomConfigInput as CoreSaveCustomConfigInput,
@@ -687,6 +688,10 @@ export async function agentCall<M extends IpcMethod>(
       case "profiles.purgeOrphan":
         return (await coreCommands.coreProfilesPurgeOrphan(
           String(raw.name ?? "")
+        )) as unknown as IpcResult<M>;
+      case "profiles.purgeOwnedOrphan":
+        return (await coreCommands.coreProfilesPurgeOwnedOrphan(
+          raw as unknown as CoreProfileKindNameInput
         )) as unknown as IpcResult<M>;
       case "profiles.restoreArchive":
         return (await coreCommands.coreProfilesRestoreArchive(

@@ -706,6 +706,7 @@ export function makeProfileInfo(
   overrides: Record<string, unknown> = {}
 ): Record<string, unknown> {
   return {
+    kind: "chatgpt",
     name: "profile-1",
     linked: true,
     accountIds: [],

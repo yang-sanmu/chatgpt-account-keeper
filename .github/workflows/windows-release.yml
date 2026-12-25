@@ -372,7 +372,8 @@ jobs:
             rid: osx-arm64
             target: aarch64-apple-darwin
             bundles: app,dmg
-          - runner: macos-15-intel
+          # Intel 包在 Apple Silicon runner 上交叉编译：macos-15-intel 编译速度只有它的一半左右。
+          - runner: macos-15
             rid: osx-x64
             target: x86_64-apple-darwin
             bundles: app,dmg
@@ -399,9 +400,15 @@ jobs:
           cache: npm
           cache-dependency-path: app/package-lock.json
 
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
+      # 版本由仓库根目录 rust-toolchain.toml 决定；不随 stable 漂移，编译缓存才不会无故失效。
+      - name: Install pinned Rust toolchain
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          rustup toolchain install
+          rustup target add "$TARGET"
+          rustc --version
 
       - uses: Swatinem/rust-cache@v2
         with:
@@ -549,6 +556,21 @@ jobs:
           TARGET: ${{ matrix.target }}
           BUNDLES: ${{ matrix.bundles }}
         run: npm run tauri:build:release -- --target "$TARGET" --bundles "$BUNDLES" --config ../artifacts/platform-signing.conf.json
+
+      - name: Verify macOS executable architecture
+        if: startsWith(matrix.rid, 'osx-')
+        shell: bash
+        env:
+          RID: ${{ matrix.rid }}
+        run: |
+          app_bundle=$(find target -type d -path '*/release/bundle/macos/*.app' -print -quit)
+          test -n "$app_bundle"
+          executable=$(find "$app_bundle/Contents/MacOS" -maxdepth 1 -type f -perm -111 -print -quit)
+          test -n "$executable"
+          archs=$(lipo -archs "$executable")
+          echo "$executable: $archs"
+          if [[ "$RID" == osx-arm64 ]]; then expected=arm64; else expected=x86_64; fi
+          test "$archs" = "$expected"
 
       - name: Collect deterministic release assets
         run: >-

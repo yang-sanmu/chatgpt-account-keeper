@@ -63,9 +63,12 @@ jobs:
           name: frontend-dist
           path: app/dist
 
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
+      # 版本与组件由 rust-toolchain.toml 决定。
+      - name: Install pinned Rust toolchain
+        shell: bash
+        run: |
+          rustup toolchain install
+          rustc --version
 
       - uses: Swatinem/rust-cache@v2
         with:

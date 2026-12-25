@@ -1,0 +1,6 @@
+# 锁定 Rust 版本。CI 的编译缓存 key 包含 rustc 版本，跟随 stable 时每次 Rust 发新版
+# 缓存都会失效，四个平台全部从头编译。升级时只改这里的 channel。
+[toolchain]
+channel = "1.101.0"
+components = ["rustfmt", "clippy"]
+profile = "minimal"

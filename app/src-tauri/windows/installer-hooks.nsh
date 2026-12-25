@@ -11,6 +11,17 @@
 
 !define DOPPEL_DISPLAY_NAME "Doppel"
 
+; Rename / Delete 只改文件系统，不会通知资源管理器。开始菜单的索引会自己重新扫描，
+; 桌面图标却会一直显示缓存里的旧名，要手动刷新才会变。这里改完后主动通知一次。
+; SHCNE_RENAMEITEM = 0x2，SHCNE_DELETE = 0x4，SHCNF_PATHW = 0x5（Unicode 路径）。
+!macro DOPPEL_NOTIFY_RENAMED old new
+  System::Call 'shell32::SHChangeNotify(i 0x00000002, i 0x0005, w "${old}", w "${new}")'
+!macroend
+
+!macro DOPPEL_NOTIFY_DELETED path
+  System::Call 'shell32::SHChangeNotify(i 0x00000004, i 0x0005, w "${path}", p 0)'
+!macroend
+
 ; 把 dir 下指向本程序的旧名快捷方式改成 Doppel.lnk。
 ; 只处理目标是本安装目录主程序的快捷方式；已有 Doppel.lnk 时删除旧的，避免出现两个。
 !macro DOPPEL_MIGRATE_SHORTCUT dir
@@ -21,8 +32,10 @@
       ClearErrors
       ${If} ${FileExists} "${dir}\${DOPPEL_DISPLAY_NAME}.lnk"
         Delete "${dir}\${PRODUCTNAME}.lnk"
+        !insertmacro DOPPEL_NOTIFY_DELETED "${dir}\${PRODUCTNAME}.lnk"
       ${Else}
         Rename "${dir}\${PRODUCTNAME}.lnk" "${dir}\${DOPPEL_DISPLAY_NAME}.lnk"
+        !insertmacro DOPPEL_NOTIFY_RENAMED "${dir}\${PRODUCTNAME}.lnk" "${dir}\${DOPPEL_DISPLAY_NAME}.lnk"
       ${EndIf}
       ClearErrors
     ${EndIf}
@@ -37,6 +50,7 @@
     ${If} $ShortcutTargetMatches = 1
       !insertmacro UnpinShortcut "${dir}\${DOPPEL_DISPLAY_NAME}.lnk"
       Delete "${dir}\${DOPPEL_DISPLAY_NAME}.lnk"
+      !insertmacro DOPPEL_NOTIFY_DELETED "${dir}\${DOPPEL_DISPLAY_NAME}.lnk"
     ${EndIf}
   ${EndIf}
 !macroend

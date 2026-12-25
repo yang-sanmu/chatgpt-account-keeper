@@ -28,6 +28,7 @@ use crate::network::connection_mode::NetworkMode;
 use crate::network::geo::{preview_group_region, LaunchRegion};
 use crate::network::ProxyManager;
 use crate::process::{launch as launch_process, LaunchRequest, StdioMode};
+use crate::profile::leases::ProfileLeaseRegistry;
 use crate::runtime::slots::{
     ChromeSlotGuard, SlotManager, DEFAULT_CHROME_SLOTS, DEFAULT_WORK_SLOTS,
 };
@@ -200,6 +201,7 @@ pub struct BrowserLauncher {
     data_dir: PathBuf,
     running_envs: RunningEnvMap,
     shutting_down: AtomicBool,
+    profile_leases: Arc<ProfileLeaseRegistry>,
 }
 
 impl BrowserLauncher {
@@ -245,7 +247,14 @@ impl BrowserLauncher {
             data_dir,
             running_envs: Arc::new(Mutex::new(HashMap::new())),
             shutting_down: AtomicBool::new(false),
+            profile_leases: ProfileLeaseRegistry::new(),
         }
+    }
+
+    /// 与 `ProfileManager` 共用同一个租约表：浏览器启动与缓存清理互斥。
+    pub fn with_profile_leases(mut self, leases: Arc<ProfileLeaseRegistry>) -> Self {
+        self.profile_leases = leases;
+        self
     }
 
     pub fn begin_shutdown(&self) {
@@ -622,6 +631,13 @@ impl BrowserLauncher {
             .await
             .map_err(|e| (e, None))?;
 
+        // 从写 Profile 起到运行登记为止占用租约，缓存清理在此期间不会进入该目录。
+        let launch_claim = self
+            .profile_leases
+            .claim_launch(&spec.user_data_dir, cancel)
+            .await
+            .map_err(|e| (e, None))?;
+
         std::fs::create_dir_all(&spec.user_data_dir).map_err(|e| {
             (
                 CoreError::internal(format!("创建 Profile 目录失败：{e}")),
@@ -666,6 +682,7 @@ impl BrowserLauncher {
             engine: BrowserEngine::Chrome,
             chrome_slot: Some(chrome_slot),
         });
+        drop(launch_claim);
         let run_id = registered.browser_run_id.clone();
 
         let mut req = LaunchRequest::new(&executable);
@@ -837,6 +854,11 @@ impl BrowserLauncher {
             .await?;
         self.slots.await_launch_permit(cancel).await?;
 
+        let launch_claim = self
+            .profile_leases
+            .claim_launch(&spec.user_data_dir, cancel)
+            .await?;
+
         std::fs::create_dir_all(&spec.user_data_dir)
             .map_err(|e| CoreError::internal(format!("创建 Profile 目录失败：{e}")))?;
         apply_webrtc_profile_policy(&spec.user_data_dir)?;
@@ -859,6 +881,7 @@ impl BrowserLauncher {
             engine: spec.engine,
             chrome_slot: Some(chrome_slot),
         });
+        drop(launch_claim);
         let run_id = registered.browser_run_id.clone();
 
         let mut req = LaunchRequest::new(&executable);

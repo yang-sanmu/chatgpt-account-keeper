@@ -53,7 +53,10 @@ use mail::{
 use network::geo::preview_group_region;
 use network::ProxyManager;
 use paths::AppPaths;
-use profile::{ProfileAccountRef, ProfileMaintenanceService, ProfileManager};
+use profile::{
+    OwnerSources, ProfileAccountRef, ProfileKind, ProfileLeaseRegistry, ProfileMaintenanceService,
+    ProfileManager, ProfileOwner, ProfileOwners,
+};
 use runtime::{
     BackgroundQueue, DedupeParams, OperationDeclareOptions, OperationRegistry, QueueHandlerOutcome,
     QueueSubmitRequest, RevalidateVerdict, SchedulerService, SlotManager, StatusMonitorService,
@@ -211,15 +214,19 @@ impl KeeperCore {
             Arc::clone(&account_locks),
         ));
         let identity_cache = Arc::new(HeadlessIdentityCache::default());
-        let browser_launcher = Arc::new(BrowserLauncher::with_slots(
-            Arc::clone(&browser_runs),
-            Arc::clone(&slots),
-            Arc::clone(&identity_cache),
-            Arc::clone(&repo),
-            sealing.clone(),
-            Arc::clone(&proxies),
-            paths.data_directory.clone(),
-        ));
+        let profile_leases = ProfileLeaseRegistry::new();
+        let browser_launcher = Arc::new(
+            BrowserLauncher::with_slots(
+                Arc::clone(&browser_runs),
+                Arc::clone(&slots),
+                Arc::clone(&identity_cache),
+                Arc::clone(&repo),
+                sealing.clone(),
+                Arc::clone(&proxies),
+                paths.data_directory.clone(),
+            )
+            .with_profile_leases(Arc::clone(&profile_leases)),
+        );
         let open_pages = Arc::new(OpenPageManager::new(
             Arc::clone(&repo),
             sealing.clone(),
@@ -287,16 +294,48 @@ impl KeeperCore {
             Arc::clone(&account_locks),
             Arc::clone(&queue),
         );
-        let profile_manager = Arc::new(ProfileManager::new(
-            paths.data_directory.clone(),
-            Arc::clone(&account_locks),
-        ));
+        let profile_manager = Arc::new(
+            ProfileManager::new(paths.data_directory.clone(), Arc::clone(&account_locks))
+                .with_browser_guards(Arc::clone(&profile_leases), Arc::clone(&browser_runs))
+                .with_owner_sources(profile_owner_sources(
+                    Arc::clone(&repo),
+                    Arc::clone(&temporary_windows),
+                    Arc::clone(&icloud),
+                    Arc::clone(&do_browsers),
+                )),
+        );
         let profile_maintenance = ProfileMaintenanceService::new(
             Arc::clone(&repo),
             sealing.clone(),
             Arc::clone(&account_locks),
             Arc::clone(&profile_manager),
         );
+        {
+            // 任何浏览器关闭后都检查一次对应 Profile 的缓存（临时窗口、iCloud、DO 走这里；
+            // ChatGPT 账号另有队列结束与关闭网页两个触发点）。
+            let maint = Arc::downgrade(&profile_maintenance);
+            let mut rx = events_tx.subscribe();
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    loop {
+                        match rx.recv().await {
+                            Ok(ev) if ev.name == "browserRun.changed" => {
+                                let closed = ev.payload.get("state").and_then(|v| v.as_str())
+                                    == Some("closed");
+                                let path = ev.payload.get("profilePath").and_then(|v| v.as_str());
+                                if let (true, Some(path)) = (closed, path) {
+                                    let Some(svc) = maint.upgrade() else { break };
+                                    svc.schedule_path(std::path::Path::new(path));
+                                }
+                            }
+                            Ok(_) => {}
+                            Err(broadcast::error::RecvError::Lagged(_)) => {}
+                            Err(broadcast::error::RecvError::Closed) => break,
+                        }
+                    }
+                });
+            }
+        }
 
         // 组合根：注册统一后台队列复验、调度联动与四类执行处理器（全部通过 Weak 打破环引用）
         {
@@ -2176,7 +2215,8 @@ impl KeeperCore {
 
     pub fn profiles_scan_sync(&self) -> Result<ProfileScanResultDto, CoreError> {
         let refs = self.collect_profile_account_refs()?;
-        self.profile_manager.scan(&refs)
+        self.profile_manager
+            .scan_all(&refs, Some(&self.paths.backups_directory))
     }
 
     pub fn profiles_clean_cache_sync(
@@ -2184,15 +2224,26 @@ impl KeeperCore {
         scope: Option<&str>,
         name: Option<&str>,
     ) -> Result<ProfileCleanResultDto, CoreError> {
+        self.profiles_clean_cache_kind_sync(None, scope, name)
+    }
+
+    pub fn profiles_clean_cache_kind_sync(
+        &self,
+        kind: Option<&str>,
+        scope: Option<&str>,
+        name: Option<&str>,
+    ) -> Result<ProfileCleanResultDto, CoreError> {
+        let kind = ProfileKind::parse_input(kind)?;
         let refs = self.collect_profile_account_refs()?;
         self.profile_manager
-            .clean_caches(&refs, scope.unwrap_or("all"), name)
+            .clean_caches_unified(&refs, kind, scope.unwrap_or("all"), name)
     }
 
     pub fn profiles_scan_start(&self) -> Result<OperationDto, CoreError> {
         self.ensure_not_draining()?;
         let refs = self.collect_profile_account_refs()?;
         let pm = Arc::clone(&self.profile_manager);
+        let backups = self.paths.backups_directory.clone();
         let op = self.operations.spawn_tracked(
             "profile-scan",
             OperationDeclareOptions {
@@ -2202,7 +2253,7 @@ impl KeeperCore {
                 ..Default::default()
             },
             move |_handle| async move {
-                let result = pm.scan_async(refs).await?;
+                let result = pm.scan_all_async(refs, Some(backups)).await?;
                 let jv = serde_json::to_value(&result)
                     .ok()
                     .and_then(|v| serde_json::from_value::<JsonValue>(v).ok());
@@ -2217,15 +2268,21 @@ impl KeeperCore {
 
     pub fn profiles_clean_cache_start(
         &self,
+        kind: Option<String>,
         scope: Option<String>,
         name: Option<String>,
     ) -> Result<OperationDto, CoreError> {
         self.ensure_not_draining()?;
+        let kind = ProfileKind::parse_input(kind.as_deref())?;
         let refs = self.collect_profile_account_refs()?;
         let pm = Arc::clone(&self.profile_manager);
         let scope_str = scope.unwrap_or_else(|| "all".into());
         let name_clean = name.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
-        let resource_id = name_clean.clone();
+        // resourceId 带上类型前缀（chatgpt 保持旧格式），前端据此定位条目。
+        let resource_id = name_clean.as_ref().map(|n| match kind {
+            Some(k) if k != ProfileKind::Chatgpt => format!("{}:{n}", k.as_str()),
+            _ => n.clone(),
+        });
         let op = self.operations.spawn_tracked(
             "profile-cache-clean",
             OperationDeclareOptions {
@@ -2237,7 +2294,7 @@ impl KeeperCore {
             },
             move |_handle| async move {
                 let res = tokio::task::spawn_blocking(move || {
-                    pm.clean_caches(&refs, &scope_str, name_clean.as_deref())
+                    pm.clean_caches_unified(&refs, kind, &scope_str, name_clean.as_deref())
                 })
                 .await
                 .map_err(|e| CoreError::internal(format!("清理缓存任务异常：{e}")))??;
@@ -2302,6 +2359,45 @@ impl KeeperCore {
             },
             move |_handle| async move {
                 let res = tokio::task::spawn_blocking(move || pm.purge_orphan(&name, &refs))
+                    .await
+                    .map_err(|e| CoreError::internal(format!("删除任务异常：{e}")))??;
+                Ok(TrackedOutcome::succeeded_with_message(
+                    Some(res),
+                    "孤儿 Profile 已彻底删除",
+                ))
+            },
+        );
+        Ok(op)
+    }
+
+    /// 删除临时窗口 / iCloud / DO 的孤儿 Profile 目录。
+    pub fn profiles_purge_owned_orphan_start(
+        &self,
+        kind: &str,
+        name: &str,
+    ) -> Result<OperationDto, CoreError> {
+        self.ensure_not_draining()?;
+        let kind = ProfileKind::parse_input(Some(kind))?
+            .ok_or_else(|| CoreError::validation("kind 不能为空"))?;
+        if kind == ProfileKind::Chatgpt {
+            return self.profiles_purge_orphan_start(name);
+        }
+        let name = name.trim().to_string();
+        if name.is_empty() {
+            return Err(CoreError::validation("name 不能为空"));
+        }
+        let pm = Arc::clone(&self.profile_manager);
+        let op = self.operations.spawn_tracked(
+            "profile-orphan-purge",
+            OperationDeclareOptions {
+                resource_id: Some(format!("{}:{name}", kind.as_str())),
+                stage: Some("purging".into()),
+                message: Some(format!("正在删除孤儿 Profile：{name}")),
+                blocks_update: true,
+                ..Default::default()
+            },
+            move |_handle| async move {
+                let res = tokio::task::spawn_blocking(move || pm.purge_owned_orphan(kind, &name))
                     .await
                     .map_err(|e| CoreError::internal(format!("删除任务异常：{e}")))??;
                 Ok(TrackedOutcome::succeeded_with_message(
@@ -2745,6 +2841,61 @@ impl KeeperCore {
         let _ = repo.checkpoint_truncate()?;
         Ok(())
     }
+}
+
+/// 三类 Profile 的归属与占用来源。只持有各功能的弱引用以外的 Arc，均为组合根内已存在的对象。
+fn profile_owner_sources(
+    repo: Arc<Mutex<KeeperRepository>>,
+    temporary_windows: Arc<TemporaryWindowManager>,
+    icloud: Arc<IcloudMultiManager>,
+    do_browsers: Arc<do_pool::DoAccountBrowserManager>,
+) -> OwnerSources {
+    fn last_segment(rel: &str) -> String {
+        rel.rsplit(['/', '\\']).next().unwrap_or(rel).to_string()
+    }
+    let owners = Arc::new(move || -> Result<ProfileOwners, CoreError> {
+        let repo = repo
+            .lock()
+            .map_err(|_| CoreError::internal("存储锁已损坏，请重启应用"))?;
+        Ok(ProfileOwners {
+            temporary_windows: repo
+                .list_temporary_windows()?
+                .into_iter()
+                .map(|w| ProfileOwner {
+                    dir_name: w.id.clone(),
+                    label: w.name,
+                    id: w.id,
+                })
+                .collect(),
+            icloud: repo
+                .list_icloud_accounts()?
+                .into_iter()
+                .map(|a| ProfileOwner {
+                    dir_name: last_segment(&a.profile_rel),
+                    label: a.display_name,
+                    id: a.id,
+                })
+                .collect(),
+            do_accounts: repo
+                .do_accounts_raw()?
+                .into_iter()
+                .map(|a| ProfileOwner {
+                    dir_name: last_segment(&a.profile_rel),
+                    label: a.name,
+                    id: a.id,
+                })
+                .collect(),
+        })
+    });
+    let busy = Arc::new(
+        move |kind: ProfileKind, owner_id: Option<&str>| match kind {
+            ProfileKind::TemporaryWindow => temporary_windows.profile_busy(owner_id),
+            ProfileKind::Icloud => owner_id.is_some_and(|id| icloud.profile_busy(id)),
+            ProfileKind::Do => owner_id.is_some_and(|id| do_browsers.is_active(id)),
+            ProfileKind::Chatgpt => false,
+        },
+    );
+    OwnerSources { owners, busy }
 }
 
 fn prune_old_pre_update_backups(backup_dir: &std::path::Path, keep: usize) {

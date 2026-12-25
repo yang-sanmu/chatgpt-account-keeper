@@ -159,6 +159,7 @@ export const commands = {
 	coreProfilesCleanCache: (input: ProfileCleanInput, options?: InvokeOptions) => __TAURI_INVOKE<OperationDto>("core_profiles_clean_cache", { input }, options),
 	coreProfilesArchiveOrphan: (name: string, options?: InvokeOptions) => __TAURI_INVOKE<OperationDto>("core_profiles_archive_orphan", { name }, options),
 	coreProfilesPurgeOrphan: (name: string, options?: InvokeOptions) => __TAURI_INVOKE<OperationDto>("core_profiles_purge_orphan", { name }, options),
+	coreProfilesPurgeOwnedOrphan: (input: ProfileKindNameInput, options?: InvokeOptions) => __TAURI_INVOKE<OperationDto>("core_profiles_purge_owned_orphan", { input }, options),
 	coreProfilesRestoreArchive: (name: string, options?: InvokeOptions) => __TAURI_INVOKE<OperationDto>("core_profiles_restore_archive", { name }, options),
 	coreProfilesPurgeArchive: (name: string, options?: InvokeOptions) => __TAURI_INVOKE<OperationDto>("core_profiles_purge_archive", { name }, options),
 	coreSchedulerGetState: (options?: InvokeOptions) => __TAURI_INVOKE<CoreSchedulerStateDto>("core_scheduler_get_state", undefined, options),
@@ -1352,8 +1353,14 @@ export type OperationListInput = {
 };
 
 export type ProfileCleanInput = {
+	kind?: string | null,
 	scope?: string | null,
 	name?: string | null,
+};
+
+export type ProfileKindNameInput = {
+	kind: string,
+	name: string,
 };
 
 export type ProxyNodeDto = {

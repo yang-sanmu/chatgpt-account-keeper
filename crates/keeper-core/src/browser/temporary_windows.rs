@@ -670,6 +670,19 @@ impl TemporaryWindowManager {
         has_sess || is_pend || has_run
     }
 
+    /// Profile 管理用：该临时窗口是否正在使用自己的 Profile。
+    /// `id` 为 `None` 时询问是否有导入、还原等操作正在移动 `temporary-windows/` 下的目录：
+    /// 这类操作会短暂出现「目录已就位、记录未提交」的状态，此时不能把目录当孤儿删除。
+    pub fn profile_busy(&self, id: Option<&str>) -> bool {
+        match id {
+            Some(id) => self.is_active(id),
+            None => {
+                self.import_active.load(Ordering::SeqCst)
+                    || self.pending.lock().map(|p| !p.is_empty()).unwrap_or(true)
+            }
+        }
+    }
+
     fn assert_idle(&self, id: &str) -> Result<(), CoreError> {
         if self.is_active(id) {
             return Err(CoreError::new(

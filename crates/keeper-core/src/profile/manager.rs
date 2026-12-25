@@ -1,6 +1,8 @@
-//! Profile 磁盘目录管理（对齐 `src/profileManager.js`）：
+//! ChatGPT 账号 Profile 目录管理（对齐 `src/profileManager.js`）：
 //! 扫描关联/孤儿/归档/回收站目录、按白名单清理可重建缓存、孤儿归档/还原/彻底删除，
 //! 以及 `accounts.remove` 同盘原子式 Profile 编排（`detach` / `archive` / `purge` + 回滚 + 共享保护）。
+//!
+//! 其余三类 Profile（临时窗口、iCloud、DO）的扫描与清理在 `storage.rs`，复用这里的安全检查。
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -12,30 +14,22 @@ use serde_json::json;
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 
+use crate::browser::chrome_profile_import::detect_chrome_lock;
 use crate::browser::locks::AccountLockRegistry;
+use crate::browser::runs::BrowserRunRegistry;
 use crate::dto::{
     JsonValue, ProfileCleanResultDto, ProfileCleanSkippedDto, ProfileInfoDto, ProfileScanResultDto,
     ProfileTotalsDto,
 };
 use crate::error::{codes, CoreError};
+use crate::profile::leases::{MaintenanceLease, ProfileLeaseRegistry};
+use crate::profile::storage::{OwnerSources, ProfileKind};
 
-const SERVICE_WORKER_CACHE: &[&str] = &["Default", "Service Worker", "CacheStorage"];
-
-const CACHE_PATHS: &[&[&str]] = &[
-    &["Default", "Cache"],
-    &["Default", "Code Cache"],
-    &["Default", "GPUCache"],
-    &["Default", "DawnGraphiteCache"],
-    &["Default", "DawnWebGPUCache"],
-    SERVICE_WORKER_CACHE,
-    &["GrShaderCache"],
-    &["ShaderCache"],
-    &["GPUPersistentCache"],
-    &["component_crx_cache"],
-    &["extensions_crx_cache"],
-];
-
-const AUTOMATIC_CACHE_PATHS: &[&[&str]] = &[
+/// 可清理的缓存目录白名单。全部是 Chrome 下次启动会自动重建的内容。
+///
+/// 刻意不包含 Cookies、Login Data、Local Storage、IndexedDB、Session Storage、
+/// Service Worker 的 CacheStorage（站点存储）与扩展：清理缓存绝不能让任何账号掉登录。
+pub(crate) const CACHE_PATHS: &[&[&str]] = &[
     &["Default", "Cache"],
     &["Default", "Code Cache"],
     &["Default", "GPUCache"],
@@ -47,8 +41,6 @@ const AUTOMATIC_CACHE_PATHS: &[&[&str]] = &[
     &["component_crx_cache"],
     &["extensions_crx_cache"],
 ];
-
-const BROWSER_LOCK_NAMES: &[&str] = &["SingletonLock", "SingletonCookie", "SingletonSocket"];
 
 #[derive(Debug, Clone)]
 pub struct ProfileAccountRef {
@@ -74,11 +66,14 @@ pub struct CacheInspectReport {
 
 #[derive(Clone)]
 pub struct ProfileManager {
-    workspace_root: PathBuf,
-    profiles_root: PathBuf,
-    archive_root: PathBuf,
-    trash_root: PathBuf,
-    locks: Arc<AccountLockRegistry>,
+    pub(super) workspace_root: PathBuf,
+    pub(super) profiles_root: PathBuf,
+    pub(super) archive_root: PathBuf,
+    pub(super) trash_root: PathBuf,
+    pub(super) locks: Arc<AccountLockRegistry>,
+    pub(super) leases: Arc<ProfileLeaseRegistry>,
+    pub(super) runs: Option<Arc<BrowserRunRegistry>>,
+    pub(super) owner_sources: Option<OwnerSources>,
 }
 
 impl ProfileManager {
@@ -93,11 +88,66 @@ impl ProfileManager {
             archive_root,
             trash_root,
             locks,
+            leases: ProfileLeaseRegistry::new(),
+            runs: None,
+            owner_sources: None,
         }
+    }
+
+    /// 接入浏览器启动互斥与运行登记：清理前据此确认目录没有被任何浏览器使用。
+    pub fn with_browser_guards(
+        mut self,
+        leases: Arc<ProfileLeaseRegistry>,
+        runs: Arc<BrowserRunRegistry>,
+    ) -> Self {
+        self.leases = leases;
+        self.runs = Some(runs);
+        self
+    }
+
+    /// 接入其余三类 Profile 的归属列表与占用判断（临时窗口、iCloud、DO）。
+    pub fn with_owner_sources(mut self, sources: OwnerSources) -> Self {
+        self.owner_sources = Some(sources);
+        self
     }
 
     pub fn workspace_root(&self) -> &Path {
         &self.workspace_root
+    }
+
+    pub fn leases(&self) -> &Arc<ProfileLeaseRegistry> {
+        &self.leases
+    }
+
+    /// 是否有已登记的浏览器运行正在使用该目录（覆盖全部四类 Profile）。
+    pub(super) fn has_active_run(&self, target: &Path) -> bool {
+        let Some(runs) = self.runs.as_ref() else {
+            return false;
+        };
+        let key = path_key(target);
+        runs.list().active.iter().any(|run| {
+            run.profile_path
+                .as_deref()
+                .is_some_and(|p| path_key(Path::new(p)) == key)
+        })
+    }
+
+    /// 占用清理租约。目录正在启动浏览器或已在清理时返回 `RESOURCE_BUSY`。
+    pub(super) fn begin_maintenance(&self, target: &Path) -> Result<MaintenanceLease, CoreError> {
+        self.leases.try_begin_maintenance(target).ok_or_else(|| {
+            CoreError::new(
+                codes::RESOURCE_BUSY,
+                "该 Profile 正在启动浏览器或已在清理中",
+                true,
+            )
+        })
+    }
+
+    /// 目录当前是否被占用（只用于展示；真正的删除前检查在 `assert_available_except`）。
+    pub(super) fn path_in_use(&self, target: &Path) -> bool {
+        has_browser_lock(target)
+            || self.has_active_run(target)
+            || self.leases.is_under_maintenance(target)
     }
 
     fn is_account_busy(&self, account_id: &str) -> bool {
@@ -204,7 +254,7 @@ impl ProfileManager {
                 true,
             ));
         }
-        if has_browser_lock(target) {
+        if has_browser_lock(target) || self.has_active_run(target) {
             return Err(CoreError::new(
                 codes::PROFILE_IN_USE,
                 "浏览器仍在占用该 Profile，请先关闭相关窗口",
@@ -285,8 +335,9 @@ impl ProfileManager {
                     let busy = linked_refs
                         .iter()
                         .any(|r| self.is_account_busy(&r.account.id))
-                        || has_browser_lock(&full);
+                        || self.path_in_use(&full);
                     profiles.push(ProfileInfoDto {
+                        kind: ProfileKind::Chatgpt.as_str().into(),
                         name,
                         archived: None,
                         linked: !linked_refs.is_empty(),
@@ -325,6 +376,7 @@ impl ProfileManager {
                     };
                     let stats = stat_profile(&target);
                     archives.push(ProfileInfoDto {
+                        kind: ProfileKind::Chatgpt.as_str().into(),
                         name,
                         archived: Some(true),
                         linked: false,
@@ -384,6 +436,8 @@ impl ProfileManager {
             orphans,
             archives,
             totals,
+            kinds: Vec::new(),
+            backups: None,
         })
     }
 
@@ -423,7 +477,7 @@ impl ProfileManager {
             cache_bytes: 0,
             cache_files: 0,
         };
-        for parts in AUTOMATIC_CACHE_PATHS {
+        for parts in CACHE_PATHS {
             let cache_path = join_parts(&target, parts);
             assert_cache_path_is_local(&target, &cache_path)?;
             if !cache_path.exists() {
@@ -454,14 +508,17 @@ impl ProfileManager {
         } else {
             vec![account.id.clone()]
         };
-        self.clean_cache_at(&target, &ids, AUTOMATIC_CACHE_PATHS)
+        self.clean_cache_at(&target, &ids)
     }
 
-    fn clean_cache_at(
+    /// 删除白名单内的缓存目录。
+    ///
+    /// 先占用清理租约再检查占用：浏览器启动方在建目录前占用同一租约，
+    /// 所以这里要么拿不到租约，要么能在运行登记或 Chrome 锁文件上看到占用。
+    pub(super) fn clean_cache_at(
         &self,
         target: &Path,
         account_ids: &[String],
-        cache_paths: &[&[&str]],
     ) -> Result<CacheCleanReport, CoreError> {
         if !assert_real_directory(target)? {
             return Ok(CacheCleanReport {
@@ -469,10 +526,11 @@ impl ProfileManager {
                 ..Default::default()
             });
         }
+        let _lease = self.begin_maintenance(target)?;
         self.assert_available(target, account_ids)?;
 
         let mut report = CacheCleanReport::default();
-        for parts in cache_paths {
+        for parts in CACHE_PATHS {
             let cache_path = join_parts(target, parts);
             assert_cache_path_is_local(target, &cache_path)?;
             if !cache_path.exists() {
@@ -559,15 +617,21 @@ impl ProfileManager {
         let mut freed_files = 0u32;
         let mut skipped = Vec::new();
 
+        let single = name.map(str::trim).is_some_and(|s| !s.is_empty());
         for (item_name, target, ids) in targets {
-            match self.clean_cache_at(&target, &ids, CACHE_PATHS) {
+            match self.clean_cache_at(&target, &ids) {
                 Ok(cleaned) => {
                     profiles_cleaned += 1;
                     freed_bytes += cleaned.freed_bytes;
                     freed_files += cleaned.freed_files;
                 }
-                Err(err) if matches!(err.code, codes::RESOURCE_BUSY | codes::PROFILE_IN_USE) => {
+                // 占用中的跳过；批量清理时其它错误也只跳过该项，不让一个目录拖垮整批。
+                Err(err)
+                    if !single
+                        || matches!(err.code, codes::RESOURCE_BUSY | codes::PROFILE_IN_USE) =>
+                {
                     skipped.push(ProfileCleanSkippedDto {
+                        kind: ProfileKind::Chatgpt.as_str().into(),
                         name: item_name,
                         reason: err.message,
                     });
@@ -582,6 +646,7 @@ impl ProfileManager {
             freed_files,
             skipped,
             scope: normalized_scope.to_string(),
+            kind: Some(ProfileKind::Chatgpt.as_str().into()),
             name: name.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
         })
     }
@@ -751,7 +816,11 @@ impl ProfileManager {
         }))
     }
 
-    fn purge_at(&self, target: &Path, account_id: Option<&str>) -> Result<JsonValue, CoreError> {
+    pub(super) fn purge_at(
+        &self,
+        target: &Path,
+        account_id: Option<&str>,
+    ) -> Result<JsonValue, CoreError> {
         self.assert_root_boundaries()?;
         if !target.exists() {
             return json_to_dto(json!({
@@ -805,6 +874,7 @@ impl ProfileManager {
     ) -> Result<JsonValue, CoreError> {
         self.assert_root_boundaries()?;
         let target = self.find_orphan(name, accounts)?;
+        let _lease = self.begin_maintenance(&target)?;
         self.purge_at(&target, None)
     }
 
@@ -996,14 +1066,14 @@ struct LinkedRef {
 }
 
 #[derive(Debug, Default)]
-struct ProfileStats {
-    bytes: u64,
-    files: u32,
-    cache_bytes: u64,
-    cache_files: u32,
+pub(crate) struct ProfileStats {
+    pub(crate) bytes: u64,
+    pub(crate) files: u32,
+    pub(crate) cache_bytes: u64,
+    pub(crate) cache_files: u32,
 }
 
-fn stat_tree(root: &Path) -> (u64, u32) {
+pub(crate) fn stat_tree(root: &Path) -> (u64, u32) {
     if !root.exists() {
         return (0, 0);
     }
@@ -1033,7 +1103,7 @@ fn stat_tree(root: &Path) -> (u64, u32) {
     (bytes, files)
 }
 
-fn stat_profile(root: &Path) -> ProfileStats {
+pub(crate) fn stat_profile(root: &Path) -> ProfileStats {
     let mut out = ProfileStats::default();
     if !root.exists() {
         return out;
@@ -1084,18 +1154,16 @@ fn is_cache_path(parts: &[String]) -> bool {
     })
 }
 
-fn has_browser_lock(target: &Path) -> bool {
-    let Ok(entries) = fs::read_dir(target) else {
-        return false;
-    };
-    entries.flatten().any(|entry| {
-        let name = entry.file_name();
-        let name_str = name.to_string_lossy();
-        BROWSER_LOCK_NAMES.iter().any(|lock| *lock == name_str)
-    })
+/// Chrome 是否正在使用该 user-data-dir。
+///
+/// Windows 上 Chrome 以独占方式打开根目录的 `lockfile`，只看文件名会把正常退出后残留的
+/// 空文件误判为占用，而 macOS/Linux 的 `Singleton*` 文件在 Windows 上根本不存在。
+/// 因此统一按真实的文件锁探测（与导入 Chrome Profile 时同一套逻辑）。
+pub(crate) fn has_browser_lock(target: &Path) -> bool {
+    detect_chrome_lock(target, &["Default".to_string()]).is_some()
 }
 
-fn is_reparse_or_symlink(meta: &fs::Metadata) -> bool {
+pub(crate) fn is_reparse_or_symlink(meta: &fs::Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
@@ -1109,7 +1177,7 @@ fn is_reparse_or_symlink(meta: &fs::Metadata) -> bool {
     }
 }
 
-fn assert_real_directory(target: &Path) -> Result<bool, CoreError> {
+pub(crate) fn assert_real_directory(target: &Path) -> Result<bool, CoreError> {
     match fs::symlink_metadata(target) {
         Ok(meta) => {
             if !meta.is_dir() || is_reparse_or_symlink(&meta) {
@@ -1169,7 +1237,10 @@ fn write_safe_archive_manifest(destination: &Path, bytes: &[u8]) -> Result<(), C
     Ok(())
 }
 
-fn assert_cache_path_is_local(profile_path: &Path, cache_path: &Path) -> Result<(), CoreError> {
+pub(crate) fn assert_cache_path_is_local(
+    profile_path: &Path,
+    cache_path: &Path,
+) -> Result<(), CoreError> {
     let Ok(rel) = cache_path.strip_prefix(profile_path) else {
         return Err(CoreError::validation("缓存路径越过 Profile 边界"));
     };
@@ -1196,7 +1267,7 @@ fn assert_cache_path_is_local(profile_path: &Path, cache_path: &Path) -> Result<
     Ok(())
 }
 
-fn join_parts(base: &Path, parts: &[&str]) -> PathBuf {
+pub(crate) fn join_parts(base: &Path, parts: &[&str]) -> PathBuf {
     let mut out = base.to_path_buf();
     for p in parts {
         out.push(p);
@@ -1213,7 +1284,7 @@ fn resolve_under(root: &Path, raw: &str) -> PathBuf {
     }
 }
 
-fn normalize_lexical(path: &Path) -> PathBuf {
+pub(crate) fn normalize_lexical(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for comp in path.components() {
         match comp {
@@ -1227,7 +1298,7 @@ fn normalize_lexical(path: &Path) -> PathBuf {
     out
 }
 
-fn path_key(path: &Path) -> String {
+pub(crate) fn path_key(path: &Path) -> String {
     let s = normalize_lexical(path).to_string_lossy().to_string();
     if cfg!(windows) {
         s.to_ascii_lowercase()
@@ -1236,7 +1307,7 @@ fn path_key(path: &Path) -> String {
     }
 }
 
-fn is_path_inside(parent: &Path, target: &Path) -> bool {
+pub(crate) fn is_path_inside(parent: &Path, target: &Path) -> bool {
     let p_norm = normalize_lexical(parent);
     let t_norm = normalize_lexical(target);
     if cfg!(windows) {
@@ -1328,7 +1399,7 @@ fn rename_with_retry(from: &Path, to: &Path) -> Result<(), CoreError> {
     )))
 }
 
-fn remove_path_with_retry(path: &Path, is_dir: bool) -> Result<(), CoreError> {
+pub(crate) fn remove_path_with_retry(path: &Path, is_dir: bool) -> Result<(), CoreError> {
     let mut last_err = None;
     for attempt in 0..3 {
         let res = if is_dir {
@@ -1507,6 +1578,51 @@ mod tests {
             .remove_account_with_profile(&a, "detach", &all, || Ok(()))
             .unwrap();
         assert!(shared.exists());
+    }
+
+    /// Windows 上 Chrome 独占打开 `lockfile`；正常退出后留下的空文件不能算占用。
+    #[cfg(windows)]
+    #[test]
+    fn browser_lock_follows_real_file_lock_not_file_name() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let dir = TestDir::new();
+        let pm = ProfileManager::new(
+            dir.path().to_path_buf(),
+            Arc::new(AccountLockRegistry::new()),
+        );
+        let acc = make_acc("acc_lock");
+        let profile = dir.path().join("profiles/acc_lock");
+        let cache_file = profile.join("Default/Cache/data_0");
+        fs::create_dir_all(cache_file.parent().unwrap()).unwrap();
+        fs::write(&cache_file, b"x").unwrap();
+        let lockfile = profile.join("lockfile");
+        fs::write(&lockfile, b"").unwrap();
+
+        // 残留的未加锁 lockfile：可以清理
+        assert!(!has_browser_lock(&profile));
+
+        // 模拟运行中的 Chrome：独占打开，不允许任何共享
+        let held = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&lockfile)
+            .unwrap();
+        assert!(has_browser_lock(&profile));
+        let skipped = pm
+            .clean_caches(std::slice::from_ref(&acc), "all", Some("acc_lock"))
+            .unwrap();
+        assert_eq!(skipped.profiles_cleaned, 0);
+        assert_eq!(skipped.skipped.len(), 1);
+        assert!(cache_file.exists(), "浏览器占用时不能删缓存");
+        drop(held);
+
+        let cleaned = pm
+            .clean_caches(std::slice::from_ref(&acc), "all", Some("acc_lock"))
+            .unwrap();
+        assert_eq!(cleaned.profiles_cleaned, 1);
+        assert!(!cache_file.exists());
     }
 
     #[test]

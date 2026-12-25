@@ -4907,6 +4907,16 @@ impl IcloudMultiManager {
         matches!(*self.delete_gate.lock().unwrap(), DeleteGate::Deleting(_))
     }
 
+    /// Profile 管理用：该 iCloud 账号是否正在运行任务、打开浏览器或处于待回收隔离。
+    pub fn profile_busy(&self, account_id: &str) -> bool {
+        match self.get_worker(account_id) {
+            Ok(worker) => {
+                worker.is_active() || self.browser_runs.is_quarantined(account_id).is_some()
+            }
+            Err(_) => false,
+        }
+    }
+
     pub fn is_any_active(&self) -> bool {
         self.is_delete_active() || self.sorted_workers().iter().any(|w| w.is_active())
     }

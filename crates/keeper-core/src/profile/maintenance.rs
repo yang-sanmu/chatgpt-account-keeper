@@ -1,9 +1,10 @@
 //! 后台 Profile 缓存自动维护服务（对齐 `src/profileMaintenance.js`）。
 //!
 //! 规则：
-//! - 缓存上限 128 MiB，单账号 1 小时冷却；
-//! - 仅在 `profile_auto_clean_enabled == true` 且账号未被长驻窗口占用且非共享 Profile 时执行；
-//! - 启动后延迟 30 秒错峰扫描，关窗/任务结束后延迟 1 秒触发；
+//! - 缓存上限 128 MiB，单个 Profile 1 小时冷却；
+//! - 仅在 `profile_auto_clean_enabled == true` 时执行；ChatGPT 账号还要求未被长驻窗口占用且非共享 Profile；
+//! - 覆盖四类 Profile：ChatGPT 账号按账号 ID 调度，临时窗口 / iCloud / DO 按 `类型:目录名` 调度；
+//! - 启动后延迟 30 秒错峰扫描，任何浏览器关闭、ChatGPT 任务结束后延迟 1 秒触发；
 //! - 磁盘检查与清理在 `tokio::task::spawn_blocking` 中串行执行，避免阻塞异步运行时；支持 `stop()` 与停机排空等待。
 
 use std::collections::{HashMap, HashSet};
@@ -14,7 +15,9 @@ use tokio::sync::{watch, Mutex as AsyncMutex};
 use tokio_util::sync::CancellationToken;
 
 use crate::browser::locks::AccountLockRegistry;
+use crate::error::codes;
 use crate::profile::manager::{ProfileAccountRef, ProfileManager};
+use crate::profile::storage::ProfileKind;
 use crate::storage::repository::KeeperRepository;
 use crate::storage::sealing::SealingBox;
 
@@ -128,12 +131,27 @@ impl ProfileMaintenanceService {
                     _ = tokio::time::sleep(STARTUP_DELAY) => {}
                     _ = cancel.cancelled() => return,
                 }
-                let ids = svc
+                let mut ids = svc
                     .repo
                     .lock()
                     .ok()
                     .and_then(|r| r.list_all_account_ids().ok())
                     .unwrap_or_default();
+                let profiles = Arc::clone(&svc.profiles);
+                let owned = tokio::task::spawn_blocking(move || {
+                    ProfileKind::OWNED
+                        .into_iter()
+                        .flat_map(|kind| {
+                            profiles
+                                .owned_dir_names(kind)
+                                .into_iter()
+                                .map(move |name| owned_key(kind, &name))
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .await
+                .unwrap_or_default();
+                ids.extend(owned);
                 for (index, id) in ids.into_iter().enumerate() {
                     if cancel.is_cancelled() {
                         break;
@@ -146,6 +164,15 @@ impl ProfileMaintenanceService {
 
     pub fn schedule(self: &Arc<Self>, account_id: &str) {
         self.schedule_with_delay(account_id.to_string(), CLOSE_DELAY);
+    }
+
+    /// 浏览器关闭后按 Profile 路径调度。ChatGPT 账号由队列与关闭网页触发，这里只处理其余三类。
+    pub fn schedule_path(self: &Arc<Self>, profile_path: &std::path::Path) {
+        if let Some((kind, name)) = self.profiles.classify_profile_path(profile_path) {
+            if kind != ProfileKind::Chatgpt {
+                self.schedule_with_delay(owned_key(kind, &name), CLOSE_DELAY);
+            }
+        }
     }
 
     pub fn schedule_with_delay(self: &Arc<Self>, account_id: String, delay: Duration) {
@@ -197,6 +224,9 @@ impl ProfileMaintenanceService {
         }
         if !force && self.recently_checked(account_id) {
             return "recently-checked";
+        }
+        if let Some((kind, name)) = parse_owned_key(account_id) {
+            return self.run_owned(account_id, kind, name).await;
         }
         if self.locks.is_held(account_id) {
             return "window-open";
@@ -269,6 +299,53 @@ impl ProfileMaintenanceService {
     }
 }
 
+impl ProfileMaintenanceService {
+    async fn run_owned(&self, key: &str, kind: ProfileKind, name: String) -> &'static str {
+        let _active_guard = ActiveCounterGuard::new(&self.active_tx);
+        let profiles = Arc::clone(&self.profiles);
+        let outcome = tokio::task::spawn_blocking(move || -> &'static str {
+            let inspected = match profiles.inspect_owned_cache(kind, &name) {
+                Ok(report) => report,
+                Err(_) => return "error",
+            };
+            if inspected.missing {
+                return "missing";
+            }
+            if inspected.cache_bytes <= PROFILE_CACHE_LIMIT_BYTES {
+                return "below-limit";
+            }
+            match profiles.clean_owned_cache(kind, &name) {
+                Ok(_) => "cleaned",
+                Err(err) if matches!(err.code, codes::RESOURCE_BUSY | codes::PROFILE_IN_USE) => {
+                    "busy"
+                }
+                Err(_) => "error",
+            }
+        })
+        .await
+        .unwrap_or("error");
+        // 占用中不记冷却：关窗后会再次触发，届时应当能清理。
+        if outcome != "busy" {
+            self.lock_state()
+                .last_checked_at
+                .insert(key.to_string(), Instant::now());
+        }
+        outcome
+    }
+}
+
+const OWNED_KEY_PREFIX: &str = "profile:";
+
+fn owned_key(kind: ProfileKind, name: &str) -> String {
+    format!("{OWNED_KEY_PREFIX}{}:{name}", kind.as_str())
+}
+
+fn parse_owned_key(key: &str) -> Option<(ProfileKind, String)> {
+    let rest = key.strip_prefix(OWNED_KEY_PREFIX)?;
+    let (kind, name) = rest.split_once(':')?;
+    Some((ProfileKind::parse(kind)?, name.to_string()))
+}
+
 struct ActiveCounterGuard {
     tx: watch::Sender<usize>,
 }
@@ -283,5 +360,22 @@ impl ActiveCounterGuard {
 impl Drop for ActiveCounterGuard {
     fn drop(&mut self) {
         self.tx.send_modify(|c| *c = c.saturating_sub(1));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn owned_keys_roundtrip_and_never_collide_with_account_ids() {
+        let key = owned_key(ProfileKind::Icloud, "icloud_abc");
+        assert_eq!(
+            parse_owned_key(&key),
+            Some((ProfileKind::Icloud, "icloud_abc".to_string()))
+        );
+        // ChatGPT 账号 ID 不会被误认成其它类型的 Profile。
+        assert_eq!(parse_owned_key("acc_123"), None);
+        assert_eq!(parse_owned_key("profile:unknown:x"), None);
     }
 }

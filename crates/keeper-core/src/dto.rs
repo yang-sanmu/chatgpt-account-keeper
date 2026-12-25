@@ -1671,6 +1671,8 @@ pub struct OperationListInput {
 #[serde(rename_all = "camelCase")]
 #[cfg_attr(feature = "specta", derive(specta::Type))]
 pub struct ProfileInfoDto {
+    /// Profile 类型：`chatgpt` / `temporary-window` / `icloud` / `do`。
+    pub kind: String,
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "specta", specta(optional))]
@@ -1710,12 +1712,58 @@ pub struct ProfileScanResultDto {
     pub orphans: Vec<ProfileInfoDto>,
     pub archives: Vec<ProfileInfoDto>,
     pub totals: ProfileTotalsDto,
+    /// 按类型的汇总，顺序固定为 chatgpt、temporary-window、icloud、do。
+    pub kinds: Vec<ProfileKindSummaryDto>,
+    /// 数据库备份目录的占用（只读展示）。
+    pub backups: Option<ProfileBackupsDto>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+pub struct ProfileKindSummaryDto {
+    pub kind: String,
+    pub label: String,
+    /// 数据目录下的根目录名，例如 `icloud-profiles`。
+    pub root: String,
+    pub count: u32,
+    pub linked: u32,
+    pub orphans: u32,
+    pub busy: u32,
+    pub bytes: f64,
+    pub cache_bytes: f64,
+    /// 该类型的回收站（ChatGPT 的 profile-trash、临时窗口回收站）。
+    pub trash_count: u32,
+    pub trash_bytes: f64,
+    /// 该类型扫描失败时的原因；其余类型不受影响。
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+pub struct ProfileBackupsDto {
+    pub path: String,
+    /// `.db` 备份文件个数（不含 -shm / -wal 附属文件）。
+    pub count: u32,
+    pub bytes: f64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+pub struct ProfileKindNameInput {
+    pub kind: String,
+    pub name: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 #[cfg_attr(feature = "specta", derive(specta::Type))]
 pub struct ProfileCleanInput {
+    #[serde(default)]
+    #[cfg_attr(feature = "specta", specta(optional))]
+    pub kind: Option<String>,
     #[serde(default)]
     #[cfg_attr(feature = "specta", specta(optional))]
     pub scope: Option<String>,
@@ -1728,6 +1776,7 @@ pub struct ProfileCleanInput {
 #[serde(rename_all = "camelCase")]
 #[cfg_attr(feature = "specta", derive(specta::Type))]
 pub struct ProfileCleanSkippedDto {
+    pub kind: String,
     pub name: String,
     pub reason: String,
 }
@@ -1741,6 +1790,7 @@ pub struct ProfileCleanResultDto {
     pub freed_files: u32,
     pub skipped: Vec<ProfileCleanSkippedDto>,
     pub scope: String,
+    pub kind: Option<String>,
     pub name: Option<String>,
 }
 

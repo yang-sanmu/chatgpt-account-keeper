@@ -38,13 +38,14 @@ use keeper_core::dto::{
     IcloudSaveConfigInput, IcloudSaveGlobalConfigInput, ImportCustomProxyInput, JsonValue,
     LoginStartInput, LoginTaskDto,
     MailSettingsDto, MailSettingsPatch, MailTestInput, OpenPageEntryDto, OperationDto,
-    OperationListInput, ProfileCleanInput, QueueSnapshotDto, RefreshSubscriptionsInput,
-    RemoveAccountInput, RemoveAccountResult, RemoveGroupResult, SchedulerActionResultDto,
-    SelectorCheckInput, SetNodeDirectOutboundInput, TemporaryWindowClearDataInput,
-    TemporaryWindowGroupCreateInput, TemporaryWindowGroupDto, TemporaryWindowGroupRenameInput,
-    TemporaryWindowHomepagePresetAddInput, TemporaryWindowHomepagePresetDto,
-    TemporaryWindowMoveGroupInput, TemporaryWindowRestoreInput, TemporaryWindowResultDto,
-    TemporaryWindowSaveInput, TemporaryWindowTrashItemDto, UpdateSubscriptionInput,
+    OperationListInput, ProfileCleanInput, ProfileKindNameInput, QueueSnapshotDto,
+    RefreshSubscriptionsInput, RemoveAccountInput, RemoveAccountResult, RemoveGroupResult,
+    SchedulerActionResultDto, SelectorCheckInput, SetNodeDirectOutboundInput,
+    TemporaryWindowClearDataInput, TemporaryWindowGroupCreateInput, TemporaryWindowGroupDto,
+    TemporaryWindowGroupRenameInput, TemporaryWindowHomepagePresetAddInput,
+    TemporaryWindowHomepagePresetDto, TemporaryWindowMoveGroupInput, TemporaryWindowRestoreInput,
+    TemporaryWindowResultDto, TemporaryWindowSaveInput, TemporaryWindowTrashItemDto,
+    UpdateSubscriptionInput,
 };
 use keeper_core::error::{codes, ApiError};
 use keeper_core::mail::MailTestResultDto;
@@ -3563,7 +3564,20 @@ pub async fn core_profiles_clean_cache(
 ) -> Result<OperationDto, ApiError> {
     let core = state.require_core()?;
     state.ensure_event_forwarder(&app, &core);
-    core.profiles_clean_cache_start(input.scope, input.name)
+    core.profiles_clean_cache_start(input.kind, input.scope, input.name)
+        .map_err(ApiError::from)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn core_profiles_purge_owned_orphan(
+    app: AppHandle,
+    state: State<'_, Arc<CoreState>>,
+    input: ProfileKindNameInput,
+) -> Result<OperationDto, ApiError> {
+    let core = state.require_core()?;
+    state.ensure_event_forwarder(&app, &core);
+    core.profiles_purge_owned_orphan_start(&input.kind, &input.name)
         .map_err(ApiError::from)
 }
 
@@ -4413,6 +4427,7 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
             core_profiles_clean_cache,
             core_profiles_archive_orphan,
             core_profiles_purge_orphan,
+            core_profiles_purge_owned_orphan,
             core_profiles_restore_archive,
             core_profiles_purge_archive,
             core_scheduler_get_state,

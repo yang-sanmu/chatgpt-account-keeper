@@ -61,7 +61,8 @@ function makeGroup(overrides: Partial<TemporaryWindowGroup> = {}): TemporaryWind
   };
 }
 
-describe("Temporary window groups & performance", () => {
+// 这组用例每条要渲染上百张卡片，单独跑约 4 秒；全量并行时机器忙，会贴着默认 15 秒超时失败。
+describe("Temporary window groups & performance", { timeout: 30_000 }, () => {
   beforeEach(async () => {
     tauri.reset();
     __resetKeeperStoreForTests();

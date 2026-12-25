@@ -98,7 +98,15 @@ export function ProfilesPage() {
   const filterKind = kindFilter === "all" ? undefined : kindFilter;
   const visibleSummaries: ProfileKindSummary[] =
     scan?.kinds.filter((k) => !filterKind || k.kind === filterKind) ?? [];
-  const cleanableBytes = visibleSummaries.reduce((total, k) => total + k.cacheBytes, 0);
+  // 没有按类型汇总时（旧版核心）退回总数，否则「清理全部缓存」会一直不可用。
+  const cleanableBytes =
+    visibleSummaries.length > 0
+      ? visibleSummaries.reduce((total, k) => total + k.cacheBytes, 0)
+      : filterKind
+        ? (scan?.profiles ?? [])
+            .filter((p) => p.kind === filterKind)
+            .reduce((total, p) => total + p.cacheBytes, 0)
+        : scan?.totals.cacheBytes ?? 0;
   const chatgptOrphans = scan?.orphans.filter((p) => p.kind === "chatgpt") ?? [];
   const visibleOrphans =
     scan?.orphans.filter((p) => !filterKind || p.kind === filterKind) ?? [];

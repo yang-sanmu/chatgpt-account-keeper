@@ -72,10 +72,6 @@ const SCAN_TOTAL_KEYS = [
   "trashBytes",
 ] as const;
 
-/// 窄化 profiles.scan 的结果。
-///
-/// 任何字段缺失或类型不符一律返回 null：Profile 页据此显示「扫描失败」而不是「没有
-/// Profile」。这两句话对一台有 47 个 Profile 的机器意义完全不同。
 function isKindSummary(value: unknown): value is ProfileKindSummary {
   const raw = asRecord(value);
   if (!raw) return false;
@@ -99,6 +95,10 @@ function narrowBackups(value: unknown): ProfileBackups | null {
   return { path: raw.path, count: raw.count, bytes: raw.bytes };
 }
 
+/// 窄化 profiles.scan 的结果。
+///
+/// 任何字段缺失或类型不符一律返回 null：Profile 页据此显示「扫描失败」而不是「没有
+/// Profile」。这两句话对一台有 47 个 Profile 的机器意义完全不同。
 export function normalizeProfileScan(raw: unknown): ProfileScanResult | null {
   const source = asRecord(raw);
   if (!source) return null;
@@ -108,8 +108,10 @@ export function normalizeProfileScan(raw: unknown): ProfileScanResult | null {
   if (!profiles.every(isProfileInfo)) return null;
   if (!orphans.every(isProfileInfo)) return null;
 
-  const archives = (Array.isArray(source.archives) ? source.archives : source.archives === undefined ? [] : null)?.map(withKind);
-  if (!archives || !archives.every(isProfileInfo)) return null;
+  const rawArchives = source.archives ?? [];
+  if (!Array.isArray(rawArchives)) return null;
+  const archives = rawArchives.map(withKind);
+  if (!archives.every(isProfileInfo)) return null;
 
   const kinds = source.kinds ?? [];
   if (!Array.isArray(kinds) || !kinds.every(isKindSummary)) return null;

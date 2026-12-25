@@ -429,6 +429,10 @@ const CORE_COMMAND_TO_METHOD: Record<
     method: "profiles.purgeOrphan",
     toParams: (args) => ({ name: args?.name }),
   },
+  core_profiles_purge_owned_orphan: {
+    method: "profiles.purgeOwnedOrphan",
+    toParams: (args) => (args?.input ?? {}) as Record<string, unknown>,
+  },
   core_profiles_restore_archive: {
     method: "profiles.restoreArchive",
     toParams: (args) => ({ name: args?.name }),

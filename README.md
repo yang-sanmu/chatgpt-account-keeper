@@ -141,7 +141,7 @@ npm run tauri dev
 - 默认数据目录 `GptAccountKeeper`、环境变量前缀 `GPTACCOUNTKEEPER_*`、`keeper.db`、`ipc.key`
 - 单实例互斥量 `Local\GptAccountKeeper.Desktop.*`（改了会让新旧版本同时打开同一个数据库）
 
-更新源是公开的 [GitHub Releases](https://github.com/yang-sanmu/chatgpt-account-keeper/releases)，客户端不含 GitHub Token。详细发布步骤见 [远端发布流程](docs/RELEASE_REMOTE.md)、[本地 Windows 检查流程](docs/RELEASE_LOCAL.md) 与 [N-1 → N 验收](docs/RELEASE_VERIFY.md)。
+更新源是公开的 [GitHub Releases](https://github.com/yang-sanmu/doppel/releases)，客户端不含 GitHub Token。详细发布步骤见 [远端发布流程](docs/RELEASE_REMOTE.md)、[本地 Windows 检查流程](docs/RELEASE_LOCAL.md) 与 [N-1 → N 验收](docs/RELEASE_VERIFY.md)。
 
 ## 许可证、隐私与源码
 

@@ -76,7 +76,7 @@ Windows、两种 macOS 架构和 AppImage 全部通过后，公开 Draft 时必�
 Draft 尚未公开时，删除 Draft 与 tag，修复后换新版本重新构建：
 
 ~~~powershell
-gh release delete v<版本> --repo yang-sanmu/chatgpt-account-keeper --yes
+gh release delete v<版本> --repo yang-sanmu/doppel --yes
 git push origin :refs/tags/v<版本>
 git tag -d v<版本>
 ~~~
@@ -84,7 +84,7 @@ git tag -d v<版本>
 已经公开时先改回 Draft，使其退出稳定 latest：
 
 ~~~powershell
-gh release edit v<版本> --repo yang-sanmu/chatgpt-account-keeper --draft=true
+gh release edit v<版本> --repo yang-sanmu/doppel --draft=true
 ~~~
 
 已经升级的客户端不会自动降级，必须发布更高版本修复。Agent 会拒绝旧程序打开更新过的

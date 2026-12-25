@@ -1,6 +1,6 @@
 # Corresponding Source and Build Information
 
-For each release, the complete project source is the repository tree at the matching `v<version>` tag. GitHub's automatically generated source archives and the explicit `chatgpt-account-keeper-<version>-source.zip` release asset contain that tree, including build scripts and workflow definitions.
+For each release, the complete project source is the repository tree at the matching `v<version>` tag. GitHub's automatically generated source archives and the explicit `doppel-<version>-source.zip` release asset contain that tree, including build scripts and workflow definitions.
 
 Build requirements and commands are documented in `README.md`. Exact Rust dependency versions for both `crates/keeper-core` and `app/src-tauri` are recorded in the repository root `Cargo.lock`. Exact frontend build dependency versions are recorded in `app/package-lock.json`. The pinned `mihomo` binary version and SHA-256 hashes are recorded in `build/runtime-versions.json`. Release packages do not bundle Node.js, `.NET`, Playwright, or Chromium.
 

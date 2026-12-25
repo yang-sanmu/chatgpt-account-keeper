@@ -37,7 +37,7 @@ SQLite / 调度 / Profile / mihomo
 - Windows x64 首发。**macOS/Linux 发行、Authenticode 签名、公证、SBOM 移出 v1**：
   这些依赖证书、Apple Developer ID 和目标平台机器，写进 v1 只会让六条验收项永久黄灯。
   v1 交付一个可用的、未签名的 Windows 内部版本；签名与多平台各自单列一期。
-- 更新源使用当前公开的 [GitHub 仓库 Releases](https://github.com/yang-sanmu/chatgpt-account-keeper)，客户端不内嵌 GitHub Token。
+- 更新源使用当前公开的 [GitHub 仓库 Releases](https://github.com/yang-sanmu/doppel)，客户端不内嵌 GitHub Token。
 - 更新默认“自动检查、只提醒”；另提供“后台下载后提醒”和“安全空闲时自动安装”。
 - 开机启动可配置、默认关闭；启用后登录系统即隐藏到托盘并恢复调度。
 - 首次关闭窗口询问“隐藏到托盘”或“退出全部”，允许记住选择。

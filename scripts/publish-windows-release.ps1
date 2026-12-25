@@ -25,7 +25,7 @@ param(
     # plus the deb/rpm no-self-update and Linux compatibility checks.
     [switch] $UpdaterVerified,
 
-    [string] $Repository = 'yang-sanmu/chatgpt-account-keeper',
+    [string] $Repository = 'yang-sanmu/doppel',
 
     [string] $Ref = 'main',
 
@@ -232,27 +232,27 @@ function Invoke-ReleaseWorkflow {
 function Get-RequiredAssetName {
     $runtimeVersions = Get-Content (Join-Path $repositoryRoot 'build\runtime-versions.json') -Raw | ConvertFrom-Json
     return @(
-        "ChatGPT-Account-Keeper_${Version}_windows_x86_64-setup.exe",
-        "ChatGPT-Account-Keeper_${Version}_windows_x86_64-setup.exe.sig",
+        "Doppel_${Version}_windows_x86_64-setup.exe",
+        "Doppel_${Version}_windows_x86_64-setup.exe.sig",
 
-        "ChatGPT-Account-Keeper_${Version}_darwin_aarch64.dmg",
-        "ChatGPT-Account-Keeper_${Version}_darwin_aarch64.app.tar.gz",
-        "ChatGPT-Account-Keeper_${Version}_darwin_aarch64.app.tar.gz.sig",
+        "Doppel_${Version}_darwin_aarch64.dmg",
+        "Doppel_${Version}_darwin_aarch64.app.tar.gz",
+        "Doppel_${Version}_darwin_aarch64.app.tar.gz.sig",
 
-        "ChatGPT-Account-Keeper_${Version}_darwin_x86_64.dmg",
-        "ChatGPT-Account-Keeper_${Version}_darwin_x86_64.app.tar.gz",
-        "ChatGPT-Account-Keeper_${Version}_darwin_x86_64.app.tar.gz.sig",
+        "Doppel_${Version}_darwin_x86_64.dmg",
+        "Doppel_${Version}_darwin_x86_64.app.tar.gz",
+        "Doppel_${Version}_darwin_x86_64.app.tar.gz.sig",
 
-        "ChatGPT-Account-Keeper_${Version}_linux_x86_64.AppImage",
-        "ChatGPT-Account-Keeper_${Version}_linux_x86_64.AppImage.sig",
-        "ChatGPT-Account-Keeper_${Version}_linux_x86_64.AppImage.minisig",
-        "ChatGPT-Account-Keeper_${Version}_linux_x86_64.deb",
-        "ChatGPT-Account-Keeper_${Version}_linux_x86_64.rpm",
+        "Doppel_${Version}_linux_x86_64.AppImage",
+        "Doppel_${Version}_linux_x86_64.AppImage.sig",
+        "Doppel_${Version}_linux_x86_64.AppImage.minisig",
+        "Doppel_${Version}_linux_x86_64.deb",
+        "Doppel_${Version}_linux_x86_64.rpm",
         'SHA256SUMS.linux-x64.txt',
         'SHA256SUMS.linux-x64.txt.minisig',
         'minisign.pub',
 
-        "chatgpt-account-keeper-$Version-source.zip",
+        "doppel-$Version-source.zip",
         "mihomo-v$($runtimeVersions.mihomo.version)-source.zip",
         'latest.json',
         'SHA256SUMS.release.txt'
@@ -292,7 +292,7 @@ function Publish-ReleaseDraft {
     Write-Host "Target commit: $($release.targetCommitish)"
     Write-Host "Assets: $($assetNames -join ', ')"
 
-    $setup = @($release.assets | Where-Object { $_.name -eq "ChatGPT-Account-Keeper_${Version}_windows_x86_64-setup.exe" })
+    $setup = @($release.assets | Where-Object { $_.name -eq "Doppel_${Version}_windows_x86_64-setup.exe" })
     if ($setup.Count -eq 1) {
         Write-Host ''
         Write-Host 'All workflow-produced release candidates passed their platform signing gates.'
@@ -382,7 +382,7 @@ try {
             -ArgumentList @(
                 'run', 'download', $runId,
                 '--repo', $Repository,
-                '--name', "ChatGPT-Account-Keeper-all-$Version",
+                '--name', "Doppel-all-$Version",
                 '--dir', $candidateRoot
             ) | Out-Null
         Write-Host "Candidate downloaded to: $candidateRoot"

@@ -7,20 +7,20 @@ import { fileURLToPath } from "node:url";
 
 const RID_SPECS = Object.freeze({
   "win-x64": [
-    { directory: "nsis", extension: ".exe", name: (version) => `ChatGPT-Account-Keeper_${version}_windows_x86_64-setup.exe`, updater: true },
+    { directory: "nsis", extension: ".exe", name: (version) => `Doppel_${version}_windows_x86_64-setup.exe`, updater: true },
   ],
   "osx-arm64": [
-    { directory: "dmg", extension: ".dmg", name: (version) => `ChatGPT-Account-Keeper_${version}_darwin_aarch64.dmg` },
-    { directory: "macos", extension: ".app.tar.gz", name: (version) => `ChatGPT-Account-Keeper_${version}_darwin_aarch64.app.tar.gz`, updater: true },
+    { directory: "dmg", extension: ".dmg", name: (version) => `Doppel_${version}_darwin_aarch64.dmg` },
+    { directory: "macos", extension: ".app.tar.gz", name: (version) => `Doppel_${version}_darwin_aarch64.app.tar.gz`, updater: true },
   ],
   "osx-x64": [
-    { directory: "dmg", extension: ".dmg", name: (version) => `ChatGPT-Account-Keeper_${version}_darwin_x86_64.dmg` },
-    { directory: "macos", extension: ".app.tar.gz", name: (version) => `ChatGPT-Account-Keeper_${version}_darwin_x86_64.app.tar.gz`, updater: true },
+    { directory: "dmg", extension: ".dmg", name: (version) => `Doppel_${version}_darwin_x86_64.dmg` },
+    { directory: "macos", extension: ".app.tar.gz", name: (version) => `Doppel_${version}_darwin_x86_64.app.tar.gz`, updater: true },
   ],
   "linux-x64": [
-    { directory: "appimage", extension: ".AppImage", name: (version) => `ChatGPT-Account-Keeper_${version}_linux_x86_64.AppImage`, updater: true },
-    { directory: "deb", extension: ".deb", name: (version) => `ChatGPT-Account-Keeper_${version}_linux_x86_64.deb` },
-    { directory: "rpm", extension: ".rpm", name: (version) => `ChatGPT-Account-Keeper_${version}_linux_x86_64.rpm` },
+    { directory: "appimage", extension: ".AppImage", name: (version) => `Doppel_${version}_linux_x86_64.AppImage`, updater: true },
+    { directory: "deb", extension: ".deb", name: (version) => `Doppel_${version}_linux_x86_64.deb` },
+    { directory: "rpm", extension: ".rpm", name: (version) => `Doppel_${version}_linux_x86_64.rpm` },
   ],
 });
 

@@ -1,22 +1,25 @@
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use serde_json::json;
-use tokio::sync::Semaphore;
+use tokio::sync::{Notify, Semaphore};
+use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use super::api::{DoApiClient, DoApiDroplet, DEFAULT_DO_API_BASE};
 use super::artifacts::{default_clash_script_path, droplet_proxy_clients};
+use super::auto_down::{build_auto_down_state, PendingAutoDownTrigger};
 use super::cloud_init::build_preset_user_data;
 use super::model::*;
 use super::store::{resolve_do_profile_dir, RawDoAccountRow};
 use crate::dto::OperationDto;
 use crate::error::{codes, CoreError};
-use crate::runtime::{OperationDeclareOptions, OperationHandle, TrackedOutcome};
+use crate::runtime::{now_epoch_ms, OperationDeclareOptions, OperationHandle, TrackedOutcome};
 use crate::storage::repository::now_iso;
 use crate::KeeperCore;
 
@@ -46,9 +49,97 @@ fn scopes_overlap(a: &Option<HashSet<String>>, b: &Option<HashSet<String>>) -> b
 #[derive(Default)]
 pub struct DoPoolManager {
     active: Mutex<HashMap<String, ActiveDoTask>>,
+    pub(crate) auto_down_notify: Arc<Notify>,
+    pub(crate) auto_down_started: Arc<AtomicBool>,
+    pub(crate) auto_down_generation: Arc<AtomicU64>,
+    auto_down_draining: Arc<AtomicBool>,
+    pub(crate) auto_down_pending: Mutex<Option<PendingAutoDownTrigger>>,
+    auto_down_task: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl DoPoolManager {
+    pub(crate) fn notify_auto_down(&self) {
+        self.auto_down_notify.notify_one();
+    }
+
+    pub(crate) fn is_auto_down_draining(&self) -> bool {
+        self.auto_down_draining.load(Ordering::SeqCst)
+    }
+
+    pub fn set_auto_down_draining(&self, draining: bool) {
+        self.auto_down_draining.store(draining, Ordering::SeqCst);
+        self.auto_down_notify.notify_waiters();
+    }
+
+    pub(crate) fn is_auto_down_waiting_retry(&self) -> bool {
+        if self.is_auto_down_draining() {
+            return false;
+        }
+        self.auto_down_pending
+            .lock()
+            .map(|g| g.is_some())
+            .unwrap_or(false)
+    }
+
+    pub(crate) fn set_auto_down_pending(&self, next: Option<PendingAutoDownTrigger>) -> bool {
+        if let Ok(mut guard) = self.auto_down_pending.lock() {
+            let prev_some = guard.is_some();
+            let next_some = next.is_some();
+            *guard = next;
+            return prev_some != next_some;
+        }
+        false
+    }
+
+    pub(crate) fn peek_auto_down_pending(&self) -> Option<PendingAutoDownTrigger> {
+        self.auto_down_pending.lock().ok().and_then(|g| g.clone())
+    }
+
+    pub(crate) fn clear_auto_down_pending(&self) -> bool {
+        self.set_auto_down_pending(None)
+    }
+
+    pub(crate) fn reconcile_auto_down_pending(
+        &self,
+        fixed_times_enabled: bool,
+        fixed_times: &[String],
+        countdown_target_at: Option<&str>,
+    ) -> bool {
+        if let Ok(mut guard) = self.auto_down_pending.lock() {
+            let prev_some = guard.is_some();
+            if let Some(pending) = guard.as_mut() {
+                if !pending.reconcile(fixed_times_enabled, fixed_times, countdown_target_at) {
+                    *guard = None;
+                }
+            }
+            return prev_some != guard.is_some();
+        }
+        false
+    }
+
+    pub(crate) fn set_auto_down_task(&self, handle: JoinHandle<()>) {
+        if let Ok(mut guard) = self.auto_down_task.lock() {
+            if let Some(prev) = guard.replace(handle) {
+                prev.abort();
+            }
+        }
+    }
+
+    pub fn stop_auto_down(&self) {
+        self.auto_down_draining.store(true, Ordering::SeqCst);
+        self.auto_down_generation.fetch_add(1, Ordering::SeqCst);
+        if let Ok(mut guard) = self.auto_down_pending.lock() {
+            *guard = None;
+        }
+        if let Ok(mut guard) = self.auto_down_task.lock() {
+            if let Some(handle) = guard.take() {
+                handle.abort();
+            }
+        }
+        self.auto_down_started.store(false, Ordering::SeqCst);
+        self.auto_down_notify.notify_waiters();
+    }
+
     pub fn cancel_all(&self) {
         if let Ok(map) = self.active.lock() {
             for task in map.values() {
@@ -163,6 +254,7 @@ struct ScopedDoLease<'a> {
 impl Drop for ScopedDoLease<'_> {
     fn drop(&mut self) {
         self.manager.release(&self.lease_key);
+        self.manager.notify_auto_down();
     }
 }
 
@@ -174,8 +266,15 @@ struct ActiveLease {
 impl Drop for ActiveLease {
     fn drop(&mut self) {
         self.core.do_pool.release(&self.lease_key);
+        self.core.do_pool.notify_auto_down();
         self.core.emit_event("doPool.changed", json!({}));
     }
+}
+
+pub(crate) struct ScheduledDownMeta {
+    pub trigger_kind: String,
+    pub trigger_label: String,
+    pub clear_countdown_target: Option<String>,
 }
 
 pub(crate) struct DoLogCollector {
@@ -317,7 +416,7 @@ fn account_scope_from_ids(ids: &[String]) -> Option<HashSet<String>> {
 }
 
 impl KeeperCore {
-    fn emit_do_pool_changed(&self) {
+    pub(crate) fn emit_do_pool_changed(&self) {
         self.emit_event("doPool.changed", json!({}));
     }
 
@@ -418,6 +517,7 @@ impl KeeperCore {
         let snapshots = repo.do_snapshots_all(active_key_fp.as_deref())?;
         let droplets = repo.do_droplets_all()?;
         let runs = repo.do_pool_runs()?;
+        let auto_down_raw = repo.do_pool_auto_down_raw()?;
         let proxy_nodes = repo.read_proxy_store()?.nodes;
         drop(repo);
 
@@ -504,6 +604,14 @@ impl KeeperCore {
             })
             .collect();
 
+        let tz = jiff::tz::TimeZone::system();
+        let auto_down = build_auto_down_state(
+            &auto_down_raw,
+            now_epoch_ms(),
+            &tz,
+            self.do_pool.is_auto_down_waiting_retry(),
+        );
+
         Ok(DoPoolState {
             settings,
             presets,
@@ -514,6 +622,7 @@ impl KeeperCore {
             active_actions: self.do_pool.active_actions(),
             default_clash_script_path: default_clash_script_path()
                 .map(|p| p.to_string_lossy().into_owned()),
+            auto_down,
         })
     }
 
@@ -862,6 +971,29 @@ impl KeeperCore {
         F: FnOnce(Arc<KeeperCore>, Arc<DoLogCollector>, CancellationToken) -> Fut + Send + 'static,
         Fut: Future<Output = Result<Option<String>, CoreError>> + Send + 'static,
     {
+        self.spawn_do_operation_with_meta(
+            action,
+            is_write,
+            scope_account_ids,
+            resource_id,
+            None,
+            work,
+        )
+    }
+
+    fn spawn_do_operation_with_meta<F, Fut>(
+        self: &Arc<Self>,
+        action: &'static str,
+        is_write: bool,
+        scope_account_ids: Option<HashSet<String>>,
+        resource_id: Option<String>,
+        scheduled_meta: Option<ScheduledDownMeta>,
+        work: F,
+    ) -> Result<OperationDto, CoreError>
+    where
+        F: FnOnce(Arc<KeeperCore>, Arc<DoLogCollector>, CancellationToken) -> Fut + Send + 'static,
+        Fut: Future<Output = Result<Option<String>, CoreError>> + Send + 'static,
+    {
         self.ensure_not_draining()?;
         let cancel = self.shutdown_cancel.child_token();
         let lease_key = format!("lease_{}", Uuid::new_v4().simple());
@@ -881,16 +1013,32 @@ impl KeeperCore {
         };
         let core = Arc::clone(self);
         let cancel_bg = cancel.clone();
+        let is_scheduled = scheduled_meta.is_some();
+        let scheduled_label = scheduled_meta.as_ref().map(|m| m.trigger_label.clone());
+        let (ready_tx, ready_rx) = if is_scheduled {
+            let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+            (Some(tx), Some(rx))
+        } else {
+            (None, None)
+        };
 
         let dto = self.operations().try_spawn_tracked(
             &format!("do-pool-{action}"),
             OperationDeclareOptions {
                 resource_id,
                 blocks_update: true,
+                effective_source: if is_scheduled {
+                    Some("scheduled".into())
+                } else {
+                    None
+                },
                 ..Default::default()
             },
             move |op| async move {
                 let _lease = lease;
+                if let Some(rx) = ready_rx {
+                    let _ = rx.await;
+                }
                 let run_id = op.id().to_string();
                 core.do_pool.bind_run_id(&lease_key_for_bg, run_id.clone());
                 if let Ok(repo) = core.lock_repo() {
@@ -926,6 +1074,12 @@ impl KeeperCore {
                     op,
                     secrets,
                 ));
+                if let Some(ref label) = scheduled_label {
+                    logger.log(
+                        &format!("⏰ 定时一键全删停费已自动触发（{label}）"),
+                        "info",
+                    );
+                }
 
                 let outcome = work(Arc::clone(&core), Arc::clone(&logger), cancel_bg).await;
                 let (status, summary, err_msg) = match &outcome {
@@ -943,6 +1097,13 @@ impl KeeperCore {
                         &logger.text(),
                         err_msg.as_deref(),
                     );
+                    if is_scheduled {
+                        let _ = repo.do_pool_update_auto_down_run_result(
+                            &run_id,
+                            status,
+                            summary.as_deref().or(err_msg.as_deref()),
+                        );
+                    }
                 }
                 core.emit_do_pool_changed();
                 outcome.map(|sum| {
@@ -956,6 +1117,22 @@ impl KeeperCore {
         )?;
         self.do_pool
             .bind_run_id(&lease_key_for_bind, dto.id.clone());
+        if let Some(meta) = scheduled_meta {
+            if let Ok(repo) = self.lock_repo() {
+                let _ = repo.do_pool_record_auto_down_trigger(
+                    &meta.trigger_kind,
+                    &meta.trigger_label,
+                    "running",
+                    Some("已触发定时一键全删停费，正在执行并将在完成后复核归零"),
+                    Some(&dto.id),
+                    meta.clear_countdown_target.as_deref(),
+                );
+            }
+            if let Some(tx) = ready_tx {
+                let _ = tx.send(());
+            }
+            self.emit_do_pool_changed();
+        }
         Ok(dto)
     }
 
@@ -2479,7 +2656,16 @@ impl KeeperCore {
         self: &Arc<Self>,
         input: DoPoolDownInput,
     ) -> Result<OperationDto, CoreError> {
-        self.do_pool_start_down_inner(input, None)
+        self.do_pool_start_down_inner(input, None, None)
+    }
+
+    pub(crate) fn do_pool_start_down_scheduled(
+        self: &Arc<Self>,
+        input: DoPoolDownInput,
+        meta: ScheduledDownMeta,
+        api_base_override: Option<String>,
+    ) -> Result<OperationDto, CoreError> {
+        self.do_pool_start_down_inner(input, api_base_override, Some(meta))
     }
 
     #[cfg(test)]
@@ -2488,13 +2674,14 @@ impl KeeperCore {
         input: DoPoolDownInput,
         api_base: String,
     ) -> Result<OperationDto, CoreError> {
-        self.do_pool_start_down_inner(input, Some(api_base))
+        self.do_pool_start_down_inner(input, Some(api_base), None)
     }
 
     fn do_pool_start_down_inner(
         self: &Arc<Self>,
         input: DoPoolDownInput,
         api_base_override: Option<String>,
+        scheduled_meta: Option<ScheduledDownMeta>,
     ) -> Result<OperationDto, CoreError> {
         // [B01] 入口严格校验 mode 与目标，绝不允许空目标退化为整池销毁
         self.validate_do_down_input(&input)?;
@@ -2516,11 +2703,12 @@ impl KeeperCore {
         } else {
             account_scope_from_ids(&input.account_ids)
         };
-        self.spawn_do_operation(
+        self.spawn_do_operation_with_meta(
             "down",
             true,
             scope,
             None,
+            scheduled_meta,
             move |core, logger, cancel| async move {
                 core.execute_do_down(input, &logger, &cancel, api_base_override.as_deref())
                     .await

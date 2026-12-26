@@ -241,6 +241,17 @@ export async function agentCall<M extends IpcMethod>(
         const input = params as IpcParams<"doPool.saveSettings">;
         return (await coreCommands.coreDoPoolSaveSettings(input.settings)) as IpcResult<M>;
       }
+      case "doPool.saveAutoDownSchedule": {
+        const input = params as IpcParams<"doPool.saveAutoDownSchedule">;
+        return (await coreCommands.coreDoPoolSaveAutoDownSchedule(input.input)) as IpcResult<M>;
+      }
+      case "doPool.startAutoDownCountdown": {
+        const input = params as IpcParams<"doPool.startAutoDownCountdown">;
+        return (await coreCommands.coreDoPoolStartAutoDownCountdown(input.input)) as IpcResult<M>;
+      }
+      case "doPool.cancelAutoDownCountdown": {
+        return (await coreCommands.coreDoPoolCancelAutoDownCountdown()) as IpcResult<M>;
+      }
       case "doPool.createPresetLocal": {
         const input = params as IpcParams<"doPool.createPresetLocal">;
         return (await coreCommands.coreDoPoolCreatePresetLocal(input.input)) as IpcResult<M>;

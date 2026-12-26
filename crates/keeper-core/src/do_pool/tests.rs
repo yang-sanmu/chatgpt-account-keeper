@@ -2520,3 +2520,523 @@ async fn do_pool_catalog_sync_fetch_and_size_override() {
     server.abort();
     std::fs::remove_dir_all(&root).ok();
 }
+
+#[test]
+fn auto_down_fixed_times_validation_and_next_occurrence() {
+    use super::auto_down::{build_auto_down_state, compute_next_fixed_occurrence};
+    use super::store::validate_and_normalize_fixed_times;
+
+    // 规范化：补零、去重、按时间升序排列
+    let normalized = validate_and_normalize_fixed_times(&[
+        "23:30".into(),
+        "2:05".into(),
+        "02:05".into(),
+        "12:00".into(),
+        "  ".into(),
+    ])
+    .unwrap();
+    assert_eq!(normalized, vec!["02:05", "12:00", "23:30"]);
+
+    // 拒绝非法时间格式与越界
+    for bad in ["24:00", "12:60", "9:5", "-1:00", "abc", "12:00:00"] {
+        assert!(
+            validate_and_normalize_fixed_times(&[bad.into()]).is_err(),
+            "应拒绝非法时间：{bad}"
+        );
+    }
+
+    // 超过 48 个上限应拒绝
+    let too_many: Vec<String> = (0..49)
+        .map(|i| format!("{:02}:{:02}", i / 60, i % 60))
+        .collect();
+    assert!(validate_and_normalize_fixed_times(&too_many).is_err());
+
+    // Asia/Shanghai (+08:00) 跨日与同日严格晚于语义
+    let shanghai = jiff::tz::TimeZone::get("Asia/Shanghai").unwrap();
+    let slots = vec!["02:00".into(), "14:30".into(), "23:30".into()];
+
+    // 2026-12-25 01:59:59+08:00 -> 2026-12-25 02:00:00+08:00
+    let t1: jiff::Timestamp = "2026-12-25T01:59:59+08:00".parse().unwrap();
+    let (ms1, slot1) =
+        compute_next_fixed_occurrence(&slots, t1.as_millisecond(), &shanghai).unwrap();
+    assert_eq!(slot1, "02:00");
+    assert_eq!(
+        ms1,
+        "2026-12-25T02:00:00+08:00"
+            .parse::<jiff::Timestamp>()
+            .unwrap()
+            .as_millisecond()
+    );
+
+    // 恰好在 23:30:00+08:00 -> 必须严格晚于，滚动到次日 02:00（防同分钟双触发）
+    let t2: jiff::Timestamp = "2026-12-25T23:30:00+08:00".parse().unwrap();
+    let (ms2, slot2) =
+        compute_next_fixed_occurrence(&slots, t2.as_millisecond(), &shanghai).unwrap();
+    assert_eq!(slot2, "02:00");
+    assert_eq!(
+        ms2,
+        "2026-12-26T02:00:00+08:00"
+            .parse::<jiff::Timestamp>()
+            .unwrap()
+            .as_millisecond()
+    );
+
+    // America/New_York 夏令时跳变（2026-03-08 02:30 不存在 -> 顺延到 03:30 EDT）
+    let ny = jiff::tz::TimeZone::get("America/New_York").unwrap();
+    let spring_before: jiff::Timestamp = "2026-03-08T01:00:00-05:00".parse().unwrap();
+    let (spring_ms, spring_slot) =
+        compute_next_fixed_occurrence(&["02:30".into()], spring_before.as_millisecond(), &ny)
+            .unwrap();
+    assert_eq!(spring_slot, "02:30");
+    assert_eq!(
+        spring_ms,
+        "2026-03-08T03:30:00-04:00"
+            .parse::<jiff::Timestamp>()
+            .unwrap()
+            .as_millisecond()
+    );
+
+    // America/New_York 秋季回拨（2026-11-01 01:30 出现两次 -> 首次触发后滚向次日，不双触发）
+    let fall_first: jiff::Timestamp = "2026-11-01T01:30:00-04:00".parse().unwrap();
+    let (fall_next_ms, _) =
+        compute_next_fixed_occurrence(&["01:30".into()], fall_first.as_millisecond(), &ny).unwrap();
+    assert_eq!(
+        fall_next_ms,
+        "2026-11-02T01:30:00-05:00"
+            .parse::<jiff::Timestamp>()
+            .unwrap()
+            .as_millisecond()
+    );
+
+    // 同时存在固定时间与更早的倒计时时，next_run_kind 应选较早者
+    let row = super::store::RawDoAutoDownRow {
+        fixed_times_enabled: true,
+        fixed_times: vec!["23:30".into()],
+        countdown_duration_minutes: Some(30),
+        countdown_target_at: Some("2026-12-25T14:30:00Z".into()), // 22:30+08:00
+        ..Default::default()
+    };
+    let now_for_state: jiff::Timestamp = "2026-12-25T22:00:00+08:00".parse().unwrap();
+    let st = build_auto_down_state(&row, now_for_state.as_millisecond(), &shanghai, false);
+    assert!(st.countdown_active);
+    assert_eq!(st.next_run_kind.as_deref(), Some("countdown"));
+    assert_eq!(st.next_fixed_slot.as_deref(), Some("23:30"));
+}
+
+#[test]
+fn auto_down_schedule_and_countdown_persist_and_recover_across_restart() {
+    let root = std::env::temp_dir().join(format!("do-auto-down-persist-{}", uuid::Uuid::new_v4()));
+    let paths = AppPaths::from_roots(
+        root.join("data"),
+        root.join("config"),
+        root.join("cache"),
+        root.join("state"),
+        true,
+        None,
+    );
+
+    // 1) 启用固定时间但空列表必须拒绝
+    let core1 = Arc::new(KeeperCore::open(&paths, Some("0.4.3".into())).unwrap());
+    assert!(core1
+        .do_pool_save_auto_down_schedule(DoPoolAutoDownScheduleInput {
+            fixed_times_enabled: true,
+            fixed_times: vec![],
+            include_temp_mothers: true,
+            remove_imported_proxies: true,
+        })
+        .is_err());
+
+    // 保存多个固定时间并开启 60 分钟倒计时
+    let saved = core1
+        .do_pool_save_auto_down_schedule(DoPoolAutoDownScheduleInput {
+            fixed_times_enabled: true,
+            fixed_times: vec!["23:00".into(), "02:30".into(), "14:00".into()],
+            include_temp_mothers: false,
+            remove_imported_proxies: true,
+        })
+        .unwrap();
+    assert_eq!(saved.fixed_times, vec!["02:30", "14:00", "23:00"]);
+    assert!(saved.next_fixed_at.is_some());
+
+    let cd = core1
+        .do_pool_start_auto_down_countdown(DoPoolAutoDownCountdownInput {
+            duration_minutes: 60,
+            include_temp_mothers: None,
+            remove_imported_proxies: None,
+        })
+        .unwrap();
+    assert!(cd.countdown_active);
+    assert!(!cd.include_temp_mothers); // 未显式传参时保留原选项
+    let saved_target = cd.countdown_target_at.clone().unwrap();
+    drop(core1);
+
+    // 2) 未过期倒计时与固定时间在重启后完整保留
+    let core2 = Arc::new(KeeperCore::open(&paths, Some("0.4.3".into())).unwrap());
+    let state2 = core2.do_pool_state().unwrap();
+    assert!(state2.auto_down.fixed_times_enabled);
+    assert_eq!(state2.auto_down.fixed_times, vec!["02:30", "14:00", "23:00"]);
+    assert!(state2.auto_down.countdown_active);
+    assert_eq!(
+        state2.auto_down.countdown_target_at.as_deref(),
+        Some(saved_target.as_str())
+    );
+
+    // 手动写入一个应用关闭前已过期的倒计时，模拟关机错过
+    {
+        let repo = core2.lock_repo().unwrap();
+        repo.connection()
+            .execute(
+                "UPDATE do_pool_auto_down SET countdown_target_at = '2020-01-01T00:00:00Z' WHERE singleton_id = 1",
+                [],
+            )
+            .unwrap();
+    }
+    drop(core2);
+
+    // 3) 重启恢复：过期倒计时必须被自动清除并记为 missed，绝不启动即误删
+    let core3 = Arc::new(KeeperCore::open(&paths, Some("0.4.3".into())).unwrap());
+    let state3 = core3.do_pool_state().unwrap();
+    assert!(!state3.auto_down.countdown_active);
+    assert!(state3.auto_down.countdown_target_at.is_none());
+    assert_eq!(state3.auto_down.last_status.as_deref(), Some("missed"));
+    assert!(state3
+        .auto_down
+        .last_summary
+        .as_deref()
+        .is_some_and(|s| s.contains("错过")));
+    // 固定时间仍保留
+    assert!(state3.auto_down.fixed_times_enabled);
+    assert_eq!(state3.auto_down.fixed_times.len(), 3);
+
+    drop(core3);
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[tokio::test]
+async fn auto_down_scheduler_waits_for_busy_lease_then_deletes_all_and_records_success() {
+    let (root, core) = temp_core("do-auto-down-live");
+
+    // 准备一个含 API Token 的 DO 账号及 1 台运行中实例缓存
+    core.do_account_save(DoAccountSave {
+        name: "do-auto-test".into(),
+        api_token: Some("dop_v1_auto_down_test_1234".into()),
+        enabled: true,
+        lifecycle_status: "active".into(),
+        region: "sgp1".into(),
+        snapshot_mode: "cloud_init".into(),
+        browser_engine: "chrome".into(),
+        timezone_mode: "auto".into(),
+        locale_mode: "auto".into(),
+        ..Default::default()
+    })
+    .unwrap();
+    let acc_id = core.do_pool_state().unwrap().accounts[0].id.clone();
+
+    {
+        let repo = core.lock_repo().unwrap();
+        let d = super::api::DoApiDroplet {
+            id: 5501,
+            name: "vpn-do-auto-001".into(),
+            status: "active".into(),
+            size_slug: "s-1vcpu-512mb-10gb".into(),
+            region: super::api::DoApiRegion {
+                slug: "sgp1".into(),
+            },
+            networks: super::api::DoApiNetworks {
+                v4: vec![super::api::DoApiNetworkV4 {
+                    ip_address: "203.0.113.55".into(),
+                    kind: "public".into(),
+                }],
+            },
+            tags: vec!["vpn-pool".into()],
+            created_at: Some("2026-12-25T10:00:00Z".into()),
+        };
+        repo.do_upsert_droplet(&acc_id, &d, false, None, true)
+            .unwrap();
+    }
+
+    // 轻量 Mock DO API：支持按 tag 查询与按 tag 一键删除
+    let deleted_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let delete_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let deleted_srv = Arc::clone(&deleted_flag);
+    let calls_srv = Arc::clone(&delete_calls);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let deleted = Arc::clone(&deleted_srv);
+            let calls = Arc::clone(&calls_srv);
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first = req.lines().next().unwrap_or("");
+                let is_pool_tag =
+                    first.contains("tag_name=vpn-pool") || first.contains("tag_name=vpn%2Dpool");
+                let (status, body) = if first.starts_with("DELETE /v2/droplets?") && is_pool_tag {
+                    deleted.store(true, std::sync::atomic::Ordering::SeqCst);
+                    calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    ("204 No Content", String::new())
+                } else if first.starts_with("GET /v2/droplets?") && is_pool_tag {
+                    if deleted.load(std::sync::atomic::Ordering::SeqCst) {
+                        ("200 OK", r#"{"droplets":[]}"#.to_string())
+                    } else {
+                        (
+                            "200 OK",
+                            serde_json::json!({
+                                "droplets": [{
+                                    "id": 5501,
+                                    "name": "vpn-do-auto-001",
+                                    "status": "active",
+                                    "size_slug": "s-1vcpu-512mb-10gb",
+                                    "region": { "slug": "sgp1" },
+                                    "networks": { "v4": [{ "ip_address": "203.0.113.55", "type": "public" }] },
+                                    "tags": ["vpn-pool"],
+                                    "created_at": "2026-12-25T10:00:00Z"
+                                }]
+                            })
+                            .to_string(),
+                        )
+                    }
+                } else {
+                    ("200 OK", r#"{"droplets":[]}"#.to_string())
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+    let api_base = format!("http://{addr}/v2");
+
+    // 1) 模拟此时正有一个写任务占用 DO 节点池锁
+    core.do_pool
+        .try_reserve(
+            "busy-up-lease".into(),
+            "up",
+            true,
+            None,
+            CancellationToken::new(),
+        )
+        .unwrap();
+
+    // 启动 60ms 后到点的倒计时
+    let target_ms = crate::runtime::now_epoch_ms() + 60;
+    core.do_pool_start_auto_down_countdown_at_ms_for_test(
+        30,
+        target_ms,
+        Some(false),
+        Some(false),
+        Some(api_base.clone()),
+    )
+    .unwrap();
+
+    // 应进入冲突等待态而非直接失败或丢弃
+    let mut saw_waiting = false;
+    for _ in 0..40 {
+        if core.do_pool_state().unwrap().auto_down.waiting_busy_retry {
+            saw_waiting = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert!(saw_waiting, "冲突占用期间应进入 waiting_busy_retry 等待态");
+    assert_eq!(
+        delete_calls.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "占用期间不应下发删除请求"
+    );
+
+    // 2) 释放占位租约并通知调度器 -> 应立即自动补执行全删停费
+    core.do_pool.release("busy-up-lease");
+    core.do_pool.notify_auto_down();
+
+    let mut succeeded = false;
+    for _ in 0..80 {
+        let st = core.do_pool_state().unwrap();
+        if !st.auto_down.countdown_active
+            && !st.auto_down.waiting_busy_retry
+            && st.auto_down.last_status.as_deref() == Some("succeeded")
+        {
+            succeeded = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    }
+    assert!(succeeded, "锁释放后定时停费应自动完成并记录 succeeded");
+    assert_eq!(delete_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    let final_state = core.do_pool_state().unwrap();
+    assert!(final_state.droplets.is_empty(), "实例缓存应已复核归零清除");
+    assert_eq!(
+        final_state.auto_down.last_trigger_kind.as_deref(),
+        Some("countdown")
+    );
+    assert_eq!(
+        final_state.auto_down.last_trigger_label.as_deref(),
+        Some("倒计时 30 分钟")
+    );
+    assert!(final_state.auto_down.last_run_id.is_some());
+    assert!(final_state
+        .runs
+        .iter()
+        .any(|r| r.action == "down" && r.log.contains("定时一键全删停费已自动触发")));
+
+    // 3) 冲突等待期间若用户主动取消倒计时，应立即终止补执行且不再发 DELETE
+    core.do_pool
+        .try_reserve(
+            "busy-up-lease-2".into(),
+            "up",
+            true,
+            None,
+            CancellationToken::new(),
+        )
+        .unwrap();
+    core.do_pool_start_auto_down_countdown_at_ms_for_test(
+        15,
+        crate::runtime::now_epoch_ms() + 40,
+        Some(false),
+        Some(false),
+        Some(api_base),
+    )
+    .unwrap();
+    for _ in 0..40 {
+        if core.do_pool_state().unwrap().auto_down.waiting_busy_retry {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    core.do_pool_cancel_auto_down_countdown().unwrap();
+    core.do_pool.release("busy-up-lease-2");
+    core.do_pool.notify_auto_down();
+    tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+    assert_eq!(
+        delete_calls.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "已取消的倒计时绝不应在锁释放后再次触发删除"
+    );
+    assert!(!core.do_pool_state().unwrap().auto_down.waiting_busy_retry);
+
+    core.do_pool.stop_auto_down();
+    server.abort();
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn auto_down_pending_reconcile_partial_cancel_slot_removal_and_draining_safety() {
+    use super::auto_down::{attempt_dispatch_trigger, DispatchOutcome, PendingAutoDownTrigger};
+
+    let (root, core) = temp_core("do-auto-down-reconcile");
+    core.do_account_save(DoAccountSave {
+        name: "do-reconcile".into(),
+        api_token: Some("dop_v1_reconcile_test_9999".into()),
+        enabled: true,
+        lifecycle_status: "active".into(),
+        region: "sgp1".into(),
+        snapshot_mode: "cloud_init".into(),
+        browser_engine: "chrome".into(),
+        timezone_mode: "auto".into(),
+        locale_mode: "auto".into(),
+        ..Default::default()
+    })
+    .unwrap();
+
+    // 1) 配置固定时间 02:00 和 23:00，并模拟 23:00 冲突等待重试中
+    core.do_pool_save_auto_down_schedule(DoPoolAutoDownScheduleInput {
+        fixed_times_enabled: true,
+        fixed_times: vec!["02:00".into(), "23:00".into()],
+        include_temp_mothers: true,
+        remove_imported_proxies: true,
+    })
+    .unwrap();
+    core.do_pool.set_auto_down_pending(Some(PendingAutoDownTrigger {
+        fixed_slot: Some("23:00".into()),
+        countdown_target_iso: None,
+        countdown_duration_minutes: None,
+        include_temp_mothers: true,
+        remove_imported_proxies: true,
+        first_attempt: std::time::Instant::now(),
+    }));
+    assert!(core.do_pool_state().unwrap().auto_down.waiting_busy_retry);
+
+    // 仅删除 23:00（仍保留 02:00 启用）-> 必须同步清除 23:00 的待重试项，不残留误触发
+    let after_remove = core
+        .do_pool_save_auto_down_schedule(DoPoolAutoDownScheduleInput {
+            fixed_times_enabled: true,
+            fixed_times: vec!["02:00".into()],
+            include_temp_mothers: true,
+            remove_imported_proxies: true,
+        })
+        .unwrap();
+    assert!(!after_remove.waiting_busy_retry);
+    assert!(core.do_pool.peek_auto_down_pending().is_none());
+
+    // 2) 合并触发（固定时间 02:00 + 倒计时）：仅取消倒计时时，应降级保留 02:00 而不整条丢弃
+    let cd = core
+        .do_pool_start_auto_down_countdown(DoPoolAutoDownCountdownInput {
+            duration_minutes: 45,
+            include_temp_mothers: None,
+            remove_imported_proxies: None,
+        })
+        .unwrap();
+    let cd_target = cd.countdown_target_at.clone().unwrap();
+    core.do_pool.set_auto_down_pending(Some(PendingAutoDownTrigger {
+        fixed_slot: Some("02:00".into()),
+        countdown_target_iso: Some(cd_target.clone()),
+        countdown_duration_minutes: Some(45),
+        include_temp_mothers: true,
+        remove_imported_proxies: true,
+        first_attempt: std::time::Instant::now(),
+    }));
+    let after_cancel_cd = core.do_pool_cancel_auto_down_countdown().unwrap();
+    assert!(
+        after_cancel_cd.waiting_busy_retry,
+        "仅取消倒计时时仍应保留合并触发中的固定时间待重试项"
+    );
+    let kept = core.do_pool.peek_auto_down_pending().unwrap();
+    assert_eq!(kept.fixed_slot.as_deref(), Some("02:00"));
+    assert!(kept.countdown_target_iso.is_none());
+    assert_eq!(kept.label(), "固定时间 02:00");
+    core.do_pool.clear_auto_down_pending();
+
+    // 3) 排空期（draining）遇到派发必须返回 Draining，不得写库标失败，也不得清掉倒计时
+    let cd2 = core
+        .do_pool_start_auto_down_countdown(DoPoolAutoDownCountdownInput {
+            duration_minutes: 30,
+            include_temp_mothers: None,
+            remove_imported_proxies: None,
+        })
+        .unwrap();
+    let cd2_target = cd2.countdown_target_at.clone().unwrap();
+    core.do_pool.set_auto_down_draining(true);
+    let trig = PendingAutoDownTrigger {
+        fixed_slot: None,
+        countdown_target_iso: Some(cd2_target.clone()),
+        countdown_duration_minutes: Some(30),
+        include_temp_mothers: true,
+        remove_imported_proxies: true,
+        first_attempt: std::time::Instant::now(),
+    };
+    assert!(matches!(
+        attempt_dispatch_trigger(&core, &trig, None),
+        DispatchOutcome::Draining
+    ));
+    core.do_pool.set_auto_down_draining(false);
+    let st_after = core.do_pool_state().unwrap().auto_down;
+    assert!(st_after.countdown_active, "排空拦截绝不能清除待执行倒计时");
+    assert_eq!(
+        st_after.countdown_target_at.as_deref(),
+        Some(cd2_target.as_str())
+    );
+    assert!(
+        st_after.last_status.is_none(),
+        "排空拦截绝不能在数据库伪造失败记录"
+    );
+
+    std::fs::remove_dir_all(&root).ok();
+}

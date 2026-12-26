@@ -2524,6 +2524,7 @@ impl KeeperCore {
         self.profile_maintenance.pause();
         self.temporary_windows.set_draining(true);
         self.do_browsers.set_draining(true);
+        self.do_pool.set_auto_down_draining(true);
         self.icloud.set_draining(true);
         self.queue.cancel_all_queued("准备安装更新，排队任务已取消");
 
@@ -2595,6 +2596,7 @@ impl KeeperCore {
             self.icloud.set_draining(false);
             self.temporary_windows.set_draining(false);
             self.do_browsers.set_draining(false);
+            self.do_pool.set_auto_down_draining(false);
             self.profile_maintenance.resume();
             self.operations.resume_admission();
             self.queue.resume_admission();
@@ -2643,6 +2645,7 @@ impl KeeperCore {
         self.queue.stop_listeners();
         self.status_monitor.stop();
         self.scheduler.drain(preserve_scheduler);
+        self.do_pool.stop_auto_down();
         self.profile_maintenance.stop();
         self.browser_runs.cancel_all_rechecks();
 
@@ -2727,6 +2730,7 @@ impl KeeperCore {
         self.profile_maintenance.stop();
         self.browser_runs.cancel_all_rechecks();
         self.icloud.cancel_all_sync();
+        self.do_pool.stop_auto_down();
         self.do_pool.cancel_all();
         self.login.cancel_all();
         if let Ok(mut guard) = self.account_query_cancel.lock() {

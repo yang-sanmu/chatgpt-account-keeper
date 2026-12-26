@@ -7,7 +7,7 @@ use sha2::{Digest, Sha256};
 
 use crate::error::{codes, CoreError};
 
-pub const SCHEMA_VERSION: u32 = 24;
+pub const SCHEMA_VERSION: u32 = 25;
 
 /// 开发期某版曾将 `link_revision` 列直接写进 v14。仅兼容这一条已知校验和。
 pub const V14_WITH_LINK_REVISION_CHECKSUM: &str =
@@ -155,6 +155,11 @@ pub const MIGRATIONS: &[MigrationDef] = &[
         version: 24,
         name: "do-account-catalog",
         sql: include_str!("../../migrations/v24.sql"),
+    },
+    MigrationDef {
+        version: 25,
+        name: "do-pool-auto-down-schedule",
+        sql: include_str!("../../migrations/v25.sql"),
     },
 ];
 
@@ -704,5 +709,51 @@ mod tests {
             )
             .unwrap();
         assert_eq!(catalog_json, None);
+    }
+
+    #[test]
+    fn v24_database_upgrades_to_v25_with_do_pool_auto_down_table() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+        conn.execute_batch(MIGRATION_LEDGER_SQL).unwrap();
+
+        for migration in MIGRATIONS.iter().filter(|m| m.version <= 24) {
+            conn.execute_batch(migration.sql).unwrap();
+            let checksum = sha256_hex(migration.sql);
+            conn.execute(
+                "INSERT INTO schema_migrations VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    migration.version,
+                    migration.name,
+                    checksum,
+                    "2026-12-25T00:00:00Z",
+                    "0.4.2"
+                ],
+            )
+            .unwrap();
+        }
+        conn.pragma_update(None, "user_version", 24u32).unwrap();
+
+        apply_migrations(&mut conn, "2026-12-25T15:00:00Z", Some("0.4.3")).unwrap();
+        assert_eq!(get_schema_version(&conn).unwrap(), SCHEMA_VERSION);
+
+        conn.execute(
+            "INSERT INTO do_pool_auto_down(singleton_id, fixed_times_enabled, fixed_times_json, updated_at)
+             VALUES (1, 1, '[\"02:00\",\"23:30\"]', '2026-12-25T15:00:00Z')",
+            [],
+        )
+        .unwrap();
+        let (enabled, times_json, inc_tmp, rm_proxies): (i64, String, i64, i64) = conn
+            .query_row(
+                "SELECT fixed_times_enabled, fixed_times_json, include_temp_mothers, remove_imported_proxies
+                 FROM do_pool_auto_down WHERE singleton_id = 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(enabled, 1);
+        assert_eq!(times_json, "[\"02:00\",\"23:30\"]");
+        assert_eq!(inc_tmp, 1);
+        assert_eq!(rm_proxies, 1);
     }
 }

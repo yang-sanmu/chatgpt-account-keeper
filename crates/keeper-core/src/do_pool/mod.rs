@@ -1,5 +1,6 @@
 pub(crate) mod api;
 mod artifacts;
+pub(crate) mod auto_down;
 mod browser;
 mod cloud_init;
 pub(crate) mod crypto;

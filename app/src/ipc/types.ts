@@ -1452,6 +1452,9 @@ export interface IpcMethodContracts {
   "vps.manual": { params: { config: Core.VpsConfig }; result: string };
   "doPool.state": { params: Record<string, never>; result: Core.DoPoolState };
   "doPool.saveSettings": { params: { settings: Core.DoPoolSettings }; result: Core.DoPoolSettings };
+  "doPool.saveAutoDownSchedule": { params: { input: Core.DoPoolAutoDownScheduleInput }; result: Core.DoPoolAutoDownState };
+  "doPool.startAutoDownCountdown": { params: { input: Core.DoPoolAutoDownCountdownInput }; result: Core.DoPoolAutoDownState };
+  "doPool.cancelAutoDownCountdown": { params: Record<string, never>; result: Core.DoPoolAutoDownState };
   "doPool.createPresetLocal": { params: { input: Core.DoPoolPresetCreateLocal }; result: Core.DoPoolPreset };
   "doPool.clonePresetFromVps": { params: { input: Core.DoPoolPresetCloneVps }; result: Core.DoPoolPreset };
   "doPool.importPresetManual": { params: { input: Core.DoPoolPresetImportManual }; result: Core.DoPoolPreset };

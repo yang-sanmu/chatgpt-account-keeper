@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
 use rusqlite::{params, OptionalExtension};
@@ -6,12 +6,14 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 
 use super::api::{DoApiAccount, DoApiDroplet, DoApiSnapshot};
+use super::auto_down::format_duration_minutes_cn;
 use super::crypto::{
     compute_preset_key_fingerprint, generate_local_preset_material,
     validate_and_normalize_manual_material, validate_base_image,
 };
 use super::model::*;
 use crate::error::CoreError;
+use crate::runtime::{now_epoch_ms, parse_iso_epoch_ms};
 use crate::storage::repository::{now_iso, KeeperRepository};
 use crate::storage::sealing::SealingBox;
 
@@ -132,6 +134,87 @@ fn encode_json<T: serde::Serialize>(val: &T) -> Result<String, CoreError> {
     serde_json::to_string(val).map_err(|_| CoreError::internal("DO 节点池数据序列化失败"))
 }
 
+pub(crate) const MAX_AUTO_DOWN_FIXED_TIMES: usize = 48;
+
+pub(crate) fn validate_and_normalize_fixed_times(raw: &[String]) -> Result<Vec<String>, CoreError> {
+    let mut set = BTreeSet::new();
+    for item in raw {
+        let trimmed = item.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Some((h_str, m_str)) = trimmed.split_once(':') else {
+            return Err(CoreError::validation(format!(
+                "固定时间格式无效（应为 HH:MM）：{trimmed}"
+            )));
+        };
+        if !(1..=2).contains(&h_str.len())
+            || m_str.len() != 2
+            || !h_str.bytes().all(|b| b.is_ascii_digit())
+            || !m_str.bytes().all(|b| b.is_ascii_digit())
+        {
+            return Err(CoreError::validation(format!(
+                "固定时间格式无效（应为 24 小时制 HH:MM）：{trimmed}"
+            )));
+        }
+        let hour: u8 = h_str
+            .parse()
+            .map_err(|_| CoreError::validation(format!("固定时间小时无效：{trimmed}")))?;
+        let minute: u8 = m_str
+            .parse()
+            .map_err(|_| CoreError::validation(format!("固定时间分钟无效：{trimmed}")))?;
+        if hour > 23 || minute > 59 {
+            return Err(CoreError::validation(format!(
+                "固定时间超出有效范围（00:00–23:59）：{trimmed}"
+            )));
+        }
+        set.insert(format!("{hour:02}:{minute:02}"));
+    }
+    if set.len() > MAX_AUTO_DOWN_FIXED_TIMES {
+        return Err(CoreError::validation(format!(
+            "固定时间最多设置 {MAX_AUTO_DOWN_FIXED_TIMES} 个"
+        )));
+    }
+    Ok(set.into_iter().collect())
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct RawDoAutoDownRow {
+    pub fixed_times_enabled: bool,
+    pub fixed_times: Vec<String>,
+    pub countdown_duration_minutes: Option<u32>,
+    pub countdown_target_at: Option<String>,
+    pub include_temp_mothers: bool,
+    pub remove_imported_proxies: bool,
+    pub last_triggered_at: Option<String>,
+    pub last_trigger_kind: Option<String>,
+    pub last_trigger_label: Option<String>,
+    pub last_status: Option<String>,
+    pub last_summary: Option<String>,
+    pub last_run_id: Option<String>,
+    pub updated_at: String,
+}
+
+impl Default for RawDoAutoDownRow {
+    fn default() -> Self {
+        Self {
+            fixed_times_enabled: false,
+            fixed_times: Vec::new(),
+            countdown_duration_minutes: None,
+            countdown_target_at: None,
+            include_temp_mothers: true,
+            remove_imported_proxies: true,
+            last_triggered_at: None,
+            last_trigger_kind: None,
+            last_trigger_label: None,
+            last_status: None,
+            last_summary: None,
+            last_run_id: None,
+            updated_at: String::new(),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct RawDoAccountRow {
     pub id: String,
@@ -169,11 +252,227 @@ pub(crate) struct RawDoAccountRow {
 
 impl KeeperRepository {
     pub(crate) fn do_pool_recover(&self) -> Result<(), CoreError> {
+        let now = now_iso();
         self.connection().execute(
             "UPDATE do_pool_runs SET status='cancelled', finished_at=?1, error_message='应用重启，任务已中断' WHERE status='running'",
-            [now_iso()],
+            [&now],
         )?;
+        self.connection().execute(
+            "UPDATE do_pool_auto_down
+             SET last_status='cancelled',
+                 last_summary='应用重启，定时停费任务已中断',
+                 updated_at=?1
+             WHERE singleton_id = 1 AND last_status = 'running'",
+            [&now],
+        )?;
+        let row = self.do_pool_auto_down_raw()?;
+        if let Some(ref target_iso) = row.countdown_target_at {
+            let now_ms = now_epoch_ms();
+            let expired = parse_iso_epoch_ms(target_iso).is_none_or(|ms| ms <= now_ms);
+            if expired {
+                let label = row
+                    .countdown_duration_minutes
+                    .map(|m| format!("倒计时 {}", format_duration_minutes_cn(m)))
+                    .unwrap_or_else(|| "倒计时停费".into());
+                self.connection().execute(
+                    "UPDATE do_pool_auto_down
+                     SET countdown_target_at = NULL,
+                         last_triggered_at = ?1,
+                         last_trigger_kind = 'countdown',
+                         last_trigger_label = ?2,
+                         last_status = 'missed',
+                         last_summary = '应用未运行期间错过原定倒计时停费，已自动取消以避免意外删机',
+                         last_run_id = NULL,
+                         updated_at = ?1
+                     WHERE singleton_id = 1 AND countdown_target_at = ?3",
+                    params![now, label, target_iso],
+                )?;
+            }
+        }
         Ok(())
+    }
+
+    pub(crate) fn do_pool_auto_down_raw(&self) -> Result<RawDoAutoDownRow, CoreError> {
+        let row = self
+            .connection()
+            .query_row(
+                "SELECT fixed_times_enabled, fixed_times_json, countdown_duration_minutes,
+                        countdown_target_at, include_temp_mothers, remove_imported_proxies,
+                        last_triggered_at, last_trigger_kind, last_trigger_label,
+                        last_status, last_summary, last_run_id, updated_at
+                 FROM do_pool_auto_down WHERE singleton_id = 1",
+                [],
+                |r| {
+                    let times_raw: String = r.get(1)?;
+                    let times: Vec<String> = serde_json::from_str(&times_raw).unwrap_or_default();
+                    let normalized = validate_and_normalize_fixed_times(&times).unwrap_or_default();
+                    Ok(RawDoAutoDownRow {
+                        fixed_times_enabled: r.get::<_, i64>(0)? != 0,
+                        fixed_times: normalized,
+                        countdown_duration_minutes: r.get(2)?,
+                        countdown_target_at: r.get(3)?,
+                        include_temp_mothers: r.get::<_, i64>(4)? != 0,
+                        remove_imported_proxies: r.get::<_, i64>(5)? != 0,
+                        last_triggered_at: r.get(6)?,
+                        last_trigger_kind: r.get(7)?,
+                        last_trigger_label: r.get(8)?,
+                        last_status: r.get(9)?,
+                        last_summary: r.get(10)?,
+                        last_run_id: r.get(11)?,
+                        updated_at: r.get(12)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(row.unwrap_or_default())
+    }
+
+    pub(crate) fn do_pool_save_auto_down_schedule(
+        &self,
+        input: DoPoolAutoDownScheduleInput,
+    ) -> Result<RawDoAutoDownRow, CoreError> {
+        let normalized_times = validate_and_normalize_fixed_times(&input.fixed_times)?;
+        if input.fixed_times_enabled && normalized_times.is_empty() {
+            return Err(CoreError::validation(
+                "启用固定时间自动停费前，请至少添加一个执行时间",
+            ));
+        }
+        let times_json = encode_json(&normalized_times)?;
+        let now = now_iso();
+        self.connection().execute(
+            "INSERT INTO do_pool_auto_down(
+                singleton_id, fixed_times_enabled, fixed_times_json,
+                include_temp_mothers, remove_imported_proxies, updated_at
+             ) VALUES (1, ?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(singleton_id) DO UPDATE SET
+                fixed_times_enabled = excluded.fixed_times_enabled,
+                fixed_times_json = excluded.fixed_times_json,
+                include_temp_mothers = excluded.include_temp_mothers,
+                remove_imported_proxies = excluded.remove_imported_proxies,
+                updated_at = excluded.updated_at",
+            params![
+                input.fixed_times_enabled as i64,
+                times_json,
+                input.include_temp_mothers as i64,
+                input.remove_imported_proxies as i64,
+                now,
+            ],
+        )?;
+        self.do_pool_auto_down_raw()
+    }
+
+    pub(crate) fn do_pool_start_auto_down_countdown(
+        &self,
+        duration_minutes: u32,
+        target_at_iso: &str,
+        include_temp_mothers: Option<bool>,
+        remove_imported_proxies: Option<bool>,
+    ) -> Result<RawDoAutoDownRow, CoreError> {
+        if !(1..=10_080).contains(&duration_minutes) {
+            return Err(CoreError::validation(
+                "倒计时时长需在 1 分钟至 7 天（10080 分钟）之间",
+            ));
+        }
+        let prev = self.do_pool_auto_down_raw()?;
+        let inc_tmp = include_temp_mothers.unwrap_or(prev.include_temp_mothers);
+        let rm_proxies = remove_imported_proxies.unwrap_or(prev.remove_imported_proxies);
+        let now = now_iso();
+        self.connection().execute(
+            "INSERT INTO do_pool_auto_down(
+                singleton_id, fixed_times_enabled, fixed_times_json,
+                countdown_duration_minutes, countdown_target_at,
+                include_temp_mothers, remove_imported_proxies, updated_at
+             ) VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(singleton_id) DO UPDATE SET
+                countdown_duration_minutes = excluded.countdown_duration_minutes,
+                countdown_target_at = excluded.countdown_target_at,
+                include_temp_mothers = excluded.include_temp_mothers,
+                remove_imported_proxies = excluded.remove_imported_proxies,
+                updated_at = excluded.updated_at",
+            params![
+                prev.fixed_times_enabled as i64,
+                encode_json(&prev.fixed_times)?,
+                duration_minutes,
+                target_at_iso,
+                inc_tmp as i64,
+                rm_proxies as i64,
+                now,
+            ],
+        )?;
+        self.do_pool_auto_down_raw()
+    }
+
+    pub(crate) fn do_pool_cancel_auto_down_countdown(&self) -> Result<RawDoAutoDownRow, CoreError> {
+        let prev = self.do_pool_auto_down_raw()?;
+        if prev.countdown_target_at.is_none() {
+            return Ok(prev);
+        }
+        let now = now_iso();
+        self.connection().execute(
+            "UPDATE do_pool_auto_down
+             SET countdown_target_at = NULL,
+                 updated_at = ?1
+             WHERE singleton_id = 1",
+            [&now],
+        )?;
+        self.do_pool_auto_down_raw()
+    }
+
+    pub(crate) fn do_pool_record_auto_down_trigger(
+        &self,
+        trigger_kind: &str,
+        trigger_label: &str,
+        status: &str,
+        summary: Option<&str>,
+        run_id: Option<&str>,
+        clear_countdown_target: Option<&str>,
+    ) -> Result<(), CoreError> {
+        let now = now_iso();
+        let tx = self.connection().unchecked_transaction()?;
+        tx.execute(
+            "INSERT INTO do_pool_auto_down(
+                singleton_id, fixed_times_enabled, fixed_times_json,
+                include_temp_mothers, remove_imported_proxies,
+                last_triggered_at, last_trigger_kind, last_trigger_label,
+                last_status, last_summary, last_run_id, updated_at
+             ) VALUES (1, 0, '[]', 1, 1, ?1, ?2, ?3, ?4, ?5, ?6, ?1)
+             ON CONFLICT(singleton_id) DO UPDATE SET
+                last_triggered_at = excluded.last_triggered_at,
+                last_trigger_kind = excluded.last_trigger_kind,
+                last_trigger_label = excluded.last_trigger_label,
+                last_status = excluded.last_status,
+                last_summary = excluded.last_summary,
+                last_run_id = excluded.last_run_id,
+                updated_at = excluded.updated_at",
+            params![now, trigger_kind, trigger_label, status, summary, run_id],
+        )?;
+        if let Some(expected_target) = clear_countdown_target {
+            tx.execute(
+                "UPDATE do_pool_auto_down
+                 SET countdown_target_at = NULL, updated_at = ?1
+                 WHERE singleton_id = 1 AND countdown_target_at = ?2",
+                params![now, expected_target],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub(crate) fn do_pool_update_auto_down_run_result(
+        &self,
+        run_id: &str,
+        status: &str,
+        summary: Option<&str>,
+    ) -> Result<bool, CoreError> {
+        let updated = self.connection().execute(
+            "UPDATE do_pool_auto_down
+             SET last_status = ?2,
+                 last_summary = ?3,
+                 updated_at = ?4
+             WHERE singleton_id = 1 AND last_run_id = ?1",
+            params![run_id, status, summary, now_iso()],
+        )?;
+        Ok(updated > 0)
     }
 
     pub(crate) fn do_pool_settings(&self) -> Result<DoPoolSettings, CoreError> {

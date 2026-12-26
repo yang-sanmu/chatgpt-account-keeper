@@ -278,6 +278,76 @@ pub struct DoPoolRun {
     pub finished_at: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+#[serde(rename_all = "camelCase")]
+pub struct DoPoolAutoDownState {
+    pub fixed_times_enabled: bool,
+    pub fixed_times: Vec<String>,
+    pub countdown_active: bool,
+    pub countdown_duration_minutes: Option<u32>,
+    pub countdown_target_at: Option<String>,
+    pub include_temp_mothers: bool,
+    pub remove_imported_proxies: bool,
+    pub next_fixed_at: Option<String>,
+    pub next_fixed_slot: Option<String>,
+    pub next_run_at: Option<String>,
+    pub next_run_kind: Option<String>,
+    pub waiting_busy_retry: bool,
+    pub last_triggered_at: Option<String>,
+    pub last_trigger_kind: Option<String>,
+    pub last_trigger_label: Option<String>,
+    pub last_status: Option<String>,
+    pub last_summary: Option<String>,
+    pub last_run_id: Option<String>,
+    pub updated_at: String,
+}
+
+impl Default for DoPoolAutoDownState {
+    fn default() -> Self {
+        Self {
+            fixed_times_enabled: false,
+            fixed_times: Vec::new(),
+            countdown_active: false,
+            countdown_duration_minutes: None,
+            countdown_target_at: None,
+            include_temp_mothers: true,
+            remove_imported_proxies: true,
+            next_fixed_at: None,
+            next_fixed_slot: None,
+            next_run_at: None,
+            next_run_kind: None,
+            waiting_busy_retry: false,
+            last_triggered_at: None,
+            last_trigger_kind: None,
+            last_trigger_label: None,
+            last_status: None,
+            last_summary: None,
+            last_run_id: None,
+            updated_at: String::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+#[serde(rename_all = "camelCase")]
+pub struct DoPoolAutoDownScheduleInput {
+    pub fixed_times_enabled: bool,
+    pub fixed_times: Vec<String>,
+    pub include_temp_mothers: bool,
+    pub remove_imported_proxies: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+#[serde(rename_all = "camelCase")]
+pub struct DoPoolAutoDownCountdownInput {
+    pub duration_minutes: u32,
+    pub include_temp_mothers: Option<bool>,
+    pub remove_imported_proxies: Option<bool>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[cfg_attr(feature = "specta", derive(specta::Type))]
 #[serde(rename_all = "camelCase")]
@@ -290,6 +360,7 @@ pub struct DoPoolState {
     pub runs: Vec<DoPoolRun>,
     pub active_actions: Vec<String>,
     pub default_clash_script_path: Option<String>,
+    pub auto_down: DoPoolAutoDownState,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

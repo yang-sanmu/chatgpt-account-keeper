@@ -132,6 +132,27 @@ const sampleState: DoPoolState = {
   runs: [],
   activeActions: [],
   defaultClashScriptPath: "C:\\Users\\Test\\Script.js",
+  autoDown: {
+    fixedTimesEnabled: false,
+    fixedTimes: [],
+    countdownActive: false,
+    countdownDurationMinutes: null,
+    countdownTargetAt: null,
+    includeTempMothers: true,
+    removeImportedProxies: true,
+    nextFixedAt: null,
+    nextFixedSlot: null,
+    nextRunAt: null,
+    nextRunKind: null,
+    waitingBusyRetry: false,
+    lastTriggeredAt: null,
+    lastTriggerKind: null,
+    lastTriggerLabel: null,
+    lastStatus: null,
+    lastSummary: null,
+    lastRunId: null,
+    updatedAt: "2026-12-21T00:00:00Z",
+  },
 };
 
 const sampleArtifacts: DoPoolArtifacts = {
@@ -641,5 +662,159 @@ describe("DoPoolPage", () => {
         screen.queryByText(/已按该账号实时同步/),
       ).not.toBeInTheDocument();
     });
+  });
+
+  it("configures multiple fixed auto-down times, starts countdown, shows live banner, and cancels countdown", async () => {
+    const futureIso = new Date(Date.now() + 90 * 60_000).toISOString();
+    let currentState: DoPoolState = sampleState;
+    mockAgentCall.mockImplementation(async (method: string, params?: Record<string, unknown>) => {
+      if (method === "doPool.state") return currentState;
+      if (method === "doPool.saveAutoDownSchedule") {
+        const input = (params as { input: { fixedTimesEnabled: boolean; fixedTimes: string[]; includeTempMothers: boolean; removeImportedProxies: boolean } }).input;
+        const nextAutoDown = {
+          ...currentState.autoDown,
+          ...input,
+          nextFixedAt: input.fixedTimesEnabled ? futureIso : null,
+          nextFixedSlot: input.fixedTimes[0] ?? null,
+        };
+        currentState = { ...currentState, autoDown: nextAutoDown };
+        return nextAutoDown;
+      }
+      if (method === "doPool.startAutoDownCountdown") {
+        const input = (params as { input: { durationMinutes: number; includeTempMothers: boolean | null; removeImportedProxies: boolean | null } }).input;
+        const nextAutoDown = {
+          ...currentState.autoDown,
+          countdownActive: true,
+          countdownDurationMinutes: input.durationMinutes,
+          countdownTargetAt: futureIso,
+          includeTempMothers: input.includeTempMothers ?? currentState.autoDown.includeTempMothers,
+          removeImportedProxies: input.removeImportedProxies ?? currentState.autoDown.removeImportedProxies,
+        };
+        currentState = { ...currentState, autoDown: nextAutoDown };
+        return nextAutoDown;
+      }
+      if (method === "doPool.cancelAutoDownCountdown") {
+        const nextAutoDown = {
+          ...currentState.autoDown,
+          countdownActive: false,
+          countdownTargetAt: null,
+        };
+        currentState = { ...currentState, autoDown: nextAutoDown };
+        return nextAutoDown;
+      }
+      return null;
+    });
+
+    const user = userEvent.setup();
+    render(<DoPoolPage />);
+    await screen.findByText("do-sgp");
+
+    // 打开定时停费弹窗
+    await user.click(screen.getByRole("button", { name: /定时停费/ }));
+    expect(await screen.findByText("定时一键全删停费")).toBeInTheDocument();
+
+    // 添加多个固定时间点（常用快捷 02:00 / 23:00 + 输入框按回车添加 18:45），再移除 23:00 验证增删与排序
+    await user.click(screen.getByRole("button", { name: "02:00" }));
+    await user.click(screen.getByRole("button", { name: "23:00" }));
+    const timeInput = screen.getByLabelText("固定停费时间");
+    await user.clear(timeInput);
+    await user.type(timeInput, "18:45{Enter}");
+    await user.click(screen.getByRole("button", { name: "删除固定时间 23:00" }));
+    await user.click(screen.getByRole("button", { name: "保存固定时间与选项" }));
+
+    await waitFor(() => {
+      expect(mockAgentCall).toHaveBeenCalledWith("doPool.saveAutoDownSchedule", {
+        input: {
+          fixedTimesEnabled: true,
+          fixedTimes: ["02:00", "18:45"],
+          includeTempMothers: true,
+          removeImportedProxies: true,
+        },
+      });
+    });
+
+    // 校验 0 小时 0 分钟非法倒计时禁用按钮
+    const hoursInput = screen.getByLabelText("倒计时小时");
+    const minsInput = screen.getByLabelText("倒计时分钟");
+    await user.clear(hoursInput);
+    await user.type(hoursInput, "0");
+    await user.clear(minsInput);
+    await user.type(minsInput, "0");
+    expect(screen.getByRole("button", { name: "开启倒计时" })).toBeDisabled();
+
+    // 点击快捷时长「2 小时」并开启倒计时
+    await user.click(screen.getByRole("button", { name: "2 小时" }));
+    await user.click(screen.getByRole("button", { name: "开启倒计时" }));
+    await waitFor(() => {
+      expect(mockAgentCall).toHaveBeenCalledWith("doPool.startAutoDownCountdown", {
+        input: {
+          durationMinutes: 120,
+          includeTempMothers: true,
+          removeImportedProxies: true,
+        },
+      });
+    });
+
+    // 关闭弹窗后，主页面显示倒计时与固定时间双开横幅，且支持直接取消倒计时
+    const closeBtns = screen.getAllByRole("button", { name: "关闭" });
+    await user.click(closeBtns[closeBtns.length - 1]!);
+    expect(await screen.findByText(/倒计时停费：还剩/)).toBeInTheDocument();
+    expect(screen.getByText(/每日定时停费：02:00 \/ 18:45/)).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "取消倒计时" }));
+    await waitFor(() => {
+      expect(mockAgentCall).toHaveBeenCalledWith("doPool.cancelAutoDownCountdown", {});
+    });
+    await waitFor(() => {
+      expect(screen.queryByText(/倒计时停费：还剩/)).not.toBeInTheDocument();
+    });
+    expect(screen.getByText(/每日定时停费：02:00 \/ 18:45/)).toBeInTheDocument();
+  });
+
+  it("highlights failed auto-down when droplets are still running and jumps to logs from dialog", async () => {
+    mockAgentCall.mockImplementation(async (method: string) => {
+      if (method === "doPool.state") {
+        return {
+          ...sampleState,
+          runs: [
+            {
+              id: "op_autodown_fail_1",
+              action: "down",
+              status: "failed",
+              summary: null,
+              log: "⏰ 定时一键全删停费已自动触发（固定时间 02:00）\n✗ 销毁失败",
+              error: "代理不可用",
+              startedAt: "2026-12-25T18:00:00Z",
+              finishedAt: "2026-12-25T18:00:02Z",
+            },
+          ],
+          autoDown: {
+            ...sampleState.autoDown,
+            lastTriggeredAt: "2026-12-25T18:00:00Z",
+            lastTriggerKind: "fixed_time",
+            lastTriggerLabel: "固定时间 02:00",
+            lastStatus: "failed",
+            lastSummary: "定时停费启动失败：代理不可用",
+            lastRunId: "op_autodown_fail_1",
+          },
+        };
+      }
+      return null;
+    });
+
+    const user = userEvent.setup();
+    render(<DoPoolPage />);
+    expect(await screen.findByText("上次失败")).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: /定时停费/ }));
+    expect(await screen.findByText("执行失败")).toBeInTheDocument();
+    expect(screen.getByText("定时停费启动失败：代理不可用")).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: /查看日志/ }));
+    expect(screen.queryByText("定时一键全删停费")).not.toBeInTheDocument();
+    expect(screen.getByRole("tab", { name: /任务日志/ })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
   });
 });

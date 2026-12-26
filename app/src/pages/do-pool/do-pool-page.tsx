@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   Camera,
   ChevronDown,
+  Clock,
   Cloud,
   Download,
   ExternalLink,
@@ -17,6 +18,7 @@ import {
   Settings2,
   Square,
   Terminal,
+  Timer,
   Trash2,
   Upload,
 } from "lucide-react";
@@ -46,6 +48,11 @@ import {
   DoUpDialog,
 } from "./do-actions-dialogs";
 import { DoArtifactsDrawer } from "./do-artifacts-drawer";
+import {
+  AutoDownCountdownText,
+  DoAutoDownDialog,
+  LocalTargetTimeText,
+} from "./do-auto-down-dialog";
 import {
   checkRegionSizeCompatibility,
   estimatePoolCost,
@@ -87,6 +94,8 @@ export function DoPoolPage() {
   const [buildSnapOpen, setBuildSnapOpen] = useState(false);
   const [importJsonOpen, setImportJsonOpen] = useState(false);
   const [artifactsOpen, setArtifactsOpen] = useState(false);
+  const [autoDownOpen, setAutoDownOpen] = useState(false);
+  const [cancellingCountdown, setCancellingCountdown] = useState(false);
   const [downConfirm, setDownConfirm] = useState<{
     mode: "all" | "selected";
     targets: { accountId: string; dropletId: string }[];
@@ -153,6 +162,25 @@ export function DoPoolPage() {
   const snapshots = state?.snapshots ?? [];
   const presets = state?.presets ?? [];
   const runs = state?.runs ?? [];
+  const autoDown = state?.autoDown ?? null;
+  const hasAutoDownFixed = Boolean(
+    autoDown?.fixedTimesEnabled && autoDown.fixedTimes.length > 0,
+  );
+  const hasAutoDownCountdown = Boolean(
+    autoDown?.countdownActive && autoDown.countdownTargetAt,
+  );
+  const hasAutoDownActive =
+    hasAutoDownFixed || hasAutoDownCountdown || Boolean(autoDown?.waitingBusyRetry);
+  const autoDownLastAttention =
+    !hasAutoDownActive &&
+    droplets.length > 0 &&
+    (autoDown?.lastStatus === "failed" || autoDown?.lastStatus === "missed")
+      ? autoDown.lastStatus
+      : null;
+  const hasTokenAccounts = useMemo(
+    () => accounts.some((a) => a.hasApiToken),
+    [accounts],
+  );
 
   const editAccount = useMemo(
     () =>
@@ -422,6 +450,35 @@ export function DoPoolPage() {
           一键全删停费 (Down)
         </Button>
         <Button
+          variant={hasAutoDownActive ? "secondary" : "outline"}
+          disabled={!state}
+          onClick={() => setAutoDownOpen(true)}
+        >
+          <Timer className="size-4" />
+          定时停费
+          {hasAutoDownActive ? (
+            <Badge
+              variant={hasAutoDownCountdown || autoDown?.waitingBusyRetry ? "warn" : "accent"}
+              className="ml-0.5 px-1.5 py-0 text-[10px]"
+            >
+              {autoDown?.waitingBusyRetry
+                ? "待执行"
+                : hasAutoDownCountdown && hasAutoDownFixed
+                  ? "双开"
+                  : hasAutoDownCountdown
+                    ? "倒计时"
+                    : `${autoDown?.fixedTimes.length ?? 0} 点`}
+            </Badge>
+          ) : autoDownLastAttention ? (
+            <Badge
+              variant={autoDownLastAttention === "failed" ? "danger" : "warn"}
+              className="ml-0.5 px-1.5 py-0 text-[10px]"
+            >
+              {autoDownLastAttention === "failed" ? "上次失败" : "上次错过"}
+            </Badge>
+          ) : null}
+        </Button>
+        <Button
           variant="outline"
           disabled={!state}
           onClick={() => setArtifactsOpen(true)}
@@ -508,6 +565,81 @@ export function DoPoolPage() {
           <Button size="sm" variant="outline" onClick={() => setBuildSnapOpen(true)}>
             立即重建快照
           </Button>
+        </div>
+      )}
+
+      {hasAutoDownActive && autoDown && (
+        <div
+          className={
+            hasAutoDownCountdown || autoDown.waitingBusyRetry
+              ? "mb-3 flex flex-wrap items-center justify-between gap-2 rounded-control border border-warn/30 bg-warn-soft px-3 py-2 text-xs text-warn"
+              : "mb-3 flex flex-wrap items-center justify-between gap-2 rounded-control border border-accent/30 bg-accent-soft px-3 py-2 text-xs text-accent"
+          }
+        >
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 min-w-0">
+            {autoDown.waitingBusyRetry ? (
+              <span className="flex items-center gap-1.5 font-medium">
+                <Loader2 className="size-3.5 animate-spin shrink-0" />
+                定时停费已到点，等待当前 DO 任务完成后立即执行一键全删停费…
+              </span>
+            ) : null}
+            {hasAutoDownCountdown && autoDown.countdownTargetAt && (
+              <span className="flex items-center gap-1.5 tabular">
+                <Timer className="size-3.5 shrink-0" />
+                <span>倒计时停费：还剩</span>
+                <AutoDownCountdownText targetAt={autoDown.countdownTargetAt} />
+                <span className="text-secondary">
+                  （<LocalTargetTimeText iso={autoDown.countdownTargetAt} />）
+                </span>
+              </span>
+            )}
+            {hasAutoDownFixed && (
+              <span className="flex items-center gap-1.5 tabular">
+                <Clock className="size-3.5 shrink-0" />
+                <span>
+                  每日定时停费：{autoDown.fixedTimes.join(" / ")}
+                  {autoDown.nextFixedAt ? (
+                    <>
+                      （下次{" "}
+                      <LocalTargetTimeText
+                        iso={autoDown.nextFixedAt}
+                        showSeconds={false}
+                      />
+                      ）
+                    </>
+                  ) : null}
+                </span>
+              </span>
+            )}
+          </div>
+          <div className="flex items-center gap-1.5 shrink-0">
+            {hasAutoDownCountdown && (
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={cancellingCountdown}
+                onClick={() => {
+                  setCancellingCountdown(true);
+                  void agentCall("doPool.cancelAutoDownCountdown", {})
+                    .then(async () => {
+                      notify.info("已取消倒计时停费");
+                      await refresh();
+                    })
+                    .catch((error) => notify.error("取消倒计时失败", error))
+                    .finally(() => setCancellingCountdown(false));
+                }}
+              >
+                {cancellingCountdown ? "取消中…" : "取消倒计时"}
+              </Button>
+            )}
+            <Button
+              size="sm"
+              variant="ghost"
+              onClick={() => setAutoDownOpen(true)}
+            >
+              管理定时
+            </Button>
+          </div>
         </div>
       )}
 
@@ -1241,6 +1373,20 @@ export function DoPoolPage() {
           dataVersion={artifactsDataVersion}
           defaultClashPath={state.defaultClashScriptPath}
           onClose={() => setArtifactsOpen(false)}
+        />
+      )}
+
+      {autoDownOpen && state && (
+        <DoAutoDownDialog
+          autoDown={state.autoDown}
+          defaultTag={state.settings.defaultTag}
+          hasTokenAccounts={hasTokenAccounts}
+          onClose={() => setAutoDownOpen(false)}
+          onChanged={() => void refresh()}
+          onViewLogs={() => {
+            setAutoDownOpen(false);
+            setTab("logs");
+          }}
         />
       )}
 

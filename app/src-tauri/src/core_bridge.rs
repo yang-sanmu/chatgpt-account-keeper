@@ -15,7 +15,8 @@ use keeper_core::browser::{
 };
 use keeper_core::do_pool::{
     DoAccountBrowserOpenInput, DoAccountCatalog, DoAccountRemoveInput, DoAccountSave,
-    DoPoolArtifacts, DoPoolBuildSnapshotsInput, DoPoolClashSyncInput, DoPoolClashSyncPreview,
+    DoPoolArtifacts, DoPoolAutoDownCountdownInput, DoPoolAutoDownScheduleInput,
+    DoPoolAutoDownState, DoPoolBuildSnapshotsInput, DoPoolClashSyncInput, DoPoolClashSyncPreview,
     DoPoolDownInput, DoPoolExportBundleInput, DoPoolFetchCatalogInput, DoPoolImportJsonInput,
     DoPoolImportJsonResult, DoPoolImportProxiesInput, DoPoolJsonExportInput, DoPoolPreset,
     DoPoolPresetCloneVps, DoPoolPresetCreateLocal, DoPoolPresetImportManual,
@@ -179,6 +180,7 @@ impl CoreState {
         tauri::async_runtime::spawn(async move {
             if let Some(core_ref) = weak_core.upgrade() {
                 core_ref.start_background_services();
+                core_ref.start_do_pool_auto_down_scheduler();
                 state.sync_tray_scheduler(&app, core_ref.scheduler_state().running);
             } else {
                 return;
@@ -1075,6 +1077,44 @@ pub async fn core_do_pool_save_settings(
 ) -> Result<DoPoolSettings, ApiError> {
     let core = state.require_core()?;
     core.do_pool_save_settings(settings).map_err(ApiError::from)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn core_do_pool_save_auto_down_schedule(
+    app: AppHandle,
+    state: State<'_, Arc<CoreState>>,
+    input: DoPoolAutoDownScheduleInput,
+) -> Result<DoPoolAutoDownState, ApiError> {
+    let core = state.require_core()?;
+    state.ensure_event_forwarder(&app, &core);
+    core.do_pool_save_auto_down_schedule(input)
+        .map_err(ApiError::from)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn core_do_pool_start_auto_down_countdown(
+    app: AppHandle,
+    state: State<'_, Arc<CoreState>>,
+    input: DoPoolAutoDownCountdownInput,
+) -> Result<DoPoolAutoDownState, ApiError> {
+    let core = state.require_core()?;
+    state.ensure_event_forwarder(&app, &core);
+    core.do_pool_start_auto_down_countdown(input)
+        .map_err(ApiError::from)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn core_do_pool_cancel_auto_down_countdown(
+    app: AppHandle,
+    state: State<'_, Arc<CoreState>>,
+) -> Result<DoPoolAutoDownState, ApiError> {
+    let core = state.require_core()?;
+    state.ensure_event_forwarder(&app, &core);
+    core.do_pool_cancel_auto_down_countdown()
+        .map_err(ApiError::from)
 }
 
 #[tauri::command]
@@ -4233,6 +4273,9 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
             core_vps_manual,
             core_do_pool_state,
             core_do_pool_save_settings,
+            core_do_pool_save_auto_down_schedule,
+            core_do_pool_start_auto_down_countdown,
+            core_do_pool_cancel_auto_down_countdown,
             core_do_pool_create_preset_local,
             core_do_pool_clone_preset_from_vps,
             core_do_pool_import_preset_manual,

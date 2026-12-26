@@ -37,6 +37,9 @@ export const commands = {
 	coreVpsManual: (config: VpsConfig, options?: InvokeOptions) => __TAURI_INVOKE<string>("core_vps_manual", { config }, options),
 	coreDoPoolState: (options?: InvokeOptions) => __TAURI_INVOKE<DoPoolState>("core_do_pool_state", undefined, options),
 	coreDoPoolSaveSettings: (settings: DoPoolSettings, options?: InvokeOptions) => __TAURI_INVOKE<DoPoolSettings>("core_do_pool_save_settings", { settings }, options),
+	coreDoPoolSaveAutoDownSchedule: (input: DoPoolAutoDownScheduleInput, options?: InvokeOptions) => __TAURI_INVOKE<DoPoolAutoDownState>("core_do_pool_save_auto_down_schedule", { input }, options),
+	coreDoPoolStartAutoDownCountdown: (input: DoPoolAutoDownCountdownInput, options?: InvokeOptions) => __TAURI_INVOKE<DoPoolAutoDownState>("core_do_pool_start_auto_down_countdown", { input }, options),
+	coreDoPoolCancelAutoDownCountdown: (options?: InvokeOptions) => __TAURI_INVOKE<DoPoolAutoDownState>("core_do_pool_cancel_auto_down_countdown", undefined, options),
 	coreDoPoolCreatePresetLocal: (input: DoPoolPresetCreateLocal, options?: InvokeOptions) => __TAURI_INVOKE<DoPoolPreset>("core_do_pool_create_preset_local", { input }, options),
 	coreDoPoolClonePresetFromVps: (input: DoPoolPresetCloneVps, options?: InvokeOptions) => __TAURI_INVOKE<DoPoolPreset>("core_do_pool_clone_preset_from_vps", { input }, options),
 	coreDoPoolImportPresetManual: (input: DoPoolPresetImportManual, options?: InvokeOptions) => __TAURI_INVOKE<DoPoolPreset>("core_do_pool_import_preset_manual", { input }, options),
@@ -709,6 +712,41 @@ export type DoPoolArtifacts = {
 	files: DoPoolFile[],
 };
 
+export type DoPoolAutoDownCountdownInput = {
+	durationMinutes: number,
+	includeTempMothers: boolean | null,
+	removeImportedProxies: boolean | null,
+};
+
+export type DoPoolAutoDownScheduleInput = {
+	fixedTimesEnabled: boolean,
+	fixedTimes: string[],
+	includeTempMothers: boolean,
+	removeImportedProxies: boolean,
+};
+
+export type DoPoolAutoDownState = {
+	fixedTimesEnabled: boolean,
+	fixedTimes: string[],
+	countdownActive: boolean,
+	countdownDurationMinutes: number | null,
+	countdownTargetAt: string | null,
+	includeTempMothers: boolean,
+	removeImportedProxies: boolean,
+	nextFixedAt: string | null,
+	nextFixedSlot: string | null,
+	nextRunAt: string | null,
+	nextRunKind: string | null,
+	waitingBusyRetry: boolean,
+	lastTriggeredAt: string | null,
+	lastTriggerKind: string | null,
+	lastTriggerLabel: string | null,
+	lastStatus: string | null,
+	lastSummary: string | null,
+	lastRunId: string | null,
+	updatedAt: string,
+};
+
 export type DoPoolBuildSnapshotsInput = {
 	accountIds: string[],
 	force: boolean,
@@ -884,6 +922,7 @@ export type DoPoolState = {
 	runs: DoPoolRun[],
 	activeActions: string[],
 	defaultClashScriptPath: string | null,
+	autoDown: DoPoolAutoDownState,
 };
 
 export type DoPoolSyncInput = {

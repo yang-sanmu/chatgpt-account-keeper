@@ -371,6 +371,10 @@ const CORE_COMMAND_TO_METHOD: Record<
     method: "icloud.saveConfig",
     toParams: (args) => (args?.input ?? {}) as Record<string, unknown>,
   },
+  core_icloud_save_global_config: {
+    method: "icloud.saveGlobalConfig",
+    toParams: (args) => (args?.input ?? {}) as Record<string, unknown>,
+  },
   core_icloud_open: {
     method: "icloud.open",
     toParams: (args) => (args?.input ?? {}) as Record<string, unknown>,

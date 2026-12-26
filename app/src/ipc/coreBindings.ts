@@ -143,6 +143,7 @@ export const commands = {
 	coreIcloudRenameAccount: (input: IcloudAccountRenameInput, options?: InvokeOptions) => __TAURI_INVOKE<IcloudOverviewDto>("core_icloud_rename_account", { input }, options),
 	coreIcloudRemoveAccount: (input: IcloudAccountRemoveInput, options?: InvokeOptions) => __TAURI_INVOKE<IcloudOverviewDto>("core_icloud_remove_account", { input }, options),
 	coreIcloudSaveConfig: (input: IcloudSaveConfigInput, options?: InvokeOptions) => __TAURI_INVOKE<IcloudOverviewDto>("core_icloud_save_config", { input }, options),
+	coreIcloudSaveGlobalConfig: (input: IcloudSaveGlobalConfigInput, options?: InvokeOptions) => __TAURI_INVOKE<IcloudOverviewDto>("core_icloud_save_global_config", { input }, options),
 	coreIcloudOpen: (input: IcloudAccountTargetInput, options?: InvokeOptions) => __TAURI_INVOKE<OperationDto>("core_icloud_open", { input }, options),
 	coreIcloudClose: (input: IcloudAccountTargetInput, options?: InvokeOptions) => __TAURI_INVOKE<OperationDto>("core_icloud_close", { input }, options),
 	coreIcloudSync: (input: IcloudAccountTargetInput, options?: InvokeOptions) => __TAURI_INVOKE<OperationDto>("core_icloud_sync", { input }, options),
@@ -1100,11 +1101,21 @@ export type IcloudConfigDto = {
 	mode?: string | null,
 	batchSize?: number | null,
 	intervalMinutes: number,
+	maxEmailCount?: number | null,
+	overrides?: IcloudConfigOverridesDto | null,
 	label: string,
 	note: string,
 	networkMode: string,
 	proxyId?: string | null,
 	site?: string | null,
+};
+
+export type IcloudConfigOverridesDto = {
+	mode?: string | null,
+	batchSize?: number | null,
+	intervalMinutes?: number | null,
+	/**  None = 沿用全局；Some(0) = 单独设为不限制；Some(n) = 单独设为上限 n。 */
+	maxEmailCount?: number | null,
 };
 
 export type IcloudDeleteInput = {
@@ -1123,6 +1134,13 @@ export type IcloudEmailDto = {
 	createdAt: string,
 };
 
+export type IcloudGlobalConfigDto = {
+	mode: string,
+	batchSize: number,
+	intervalMinutes: number,
+	maxEmailCount?: number | null,
+};
+
 export type IcloudHistoryEntryDto = {
 	at: string,
 	action: string,
@@ -1138,6 +1156,7 @@ export type IcloudLocalUpdateInput = {
 
 export type IcloudOverviewDto = {
 	accounts: IcloudAccountStateDto[],
+	globalConfig?: IcloudGlobalConfigDto,
 };
 
 export type IcloudPlanDeleteGroupDto = {
@@ -1159,6 +1178,11 @@ export type IcloudPlanDeletePreviewDto = {
 export type IcloudSaveConfigInput = {
 	accountId: string,
 	config: JsonValue,
+};
+
+export type IcloudSaveGlobalConfigInput = {
+	config: JsonValue,
+	applyToAllAccounts?: boolean | null,
 };
 
 export type IcloudUpdateLocalItem = {

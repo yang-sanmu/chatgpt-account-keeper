@@ -749,7 +749,7 @@ it("shows scheduled auto-reconcile time when uncertain state has nextRunAt", asy
   expect(screen.getByText(/自动同步核对，期间不会重复创建/)).toBeInTheDocument();
 });
 
-it("restores a valid batchSize when switching away from batch mode after clearing the input", async () => {
+it("clearing batchSize falls back to inheriting global without sending an invalid zero", async () => {
   const user = userEvent.setup();
   let submitted: Record<string, unknown> | undefined;
   tauri.onMethod("icloud.saveConfig", params => {
@@ -765,9 +765,16 @@ it("restores a valid batchSize when switching away from batch mode after clearin
   await user.click(screen.getByRole("switch", { name: "自动申请 · 持续申请" }));
   await user.click(screen.getByRole("button", { name: "保存设置" }));
   await waitFor(() =>
-    expect(submitted).toMatchObject({
+    expect(submitted).toEqual({
       accountId: "icloud_primary",
-      config: { enabled: true, mode: "until_limit", batchSize: 5, intervalMinutes: 60 },
+      config: {
+        enabled: true,
+        mode: "until_limit",
+        intervalMinutes: 60,
+        label: "G",
+        note: "",
+        networkMode: "direct",
+      },
     })
   );
 });
@@ -2048,4 +2055,511 @@ it("renders mixed deleting and cooldown counts while some accounts keep deleting
   expect(screen.getByText("冷却等待 1 个")).toBeInTheDocument();
   expect(screen.getByRole("tab", { name: /默认 iCloud/ })).toHaveTextContent("冷却中");
   expect(screen.getByRole("tab", { name: /备用 iCloud/ })).toHaveTextContent("删除中");
+});
+
+// -----------------------------------------------------------------------------
+// 全局配置、单账号邮箱上限与布局按钮归位测试
+// -----------------------------------------------------------------------------
+
+it("keeps global actions in page header and consolidates single-account actions inside account panel", async () => {
+  const user = userEvent.setup();
+  useKeeperStore.setState({
+    icloud: {
+      accounts: [structuredClone(initial), makeSecondAccount()],
+      globalConfig: {
+        mode: "batch",
+        batchSize: 5,
+        intervalMinutes: 60,
+        maxEmailCount: 750,
+      },
+    },
+  });
+
+  render(<IcloudPage />);
+
+  // 全局顶栏固定提供刷新状态、全局配置、添加账号；账号切换栏不再混放添加账号
+  const header = screen.getByRole("heading", { name: "iCloud 隐私邮箱" }).parentElement!.parentElement!;
+  expect(within(header).getByRole("button", { name: "刷新状态" })).toBeInTheDocument();
+  expect(within(header).getByRole("button", { name: "全局配置" })).toBeInTheDocument();
+  expect(within(header).getByRole("button", { name: "添加账号" })).toBeInTheDocument();
+
+  const tablist = screen.getByRole("tablist", { name: "iCloud 账号切换栏" });
+  expect(within(tablist.parentElement!).queryByRole("button", { name: "添加账号" })).not.toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "查看或修改全局申请配置" })).toHaveTextContent(
+    "全局默认：每轮 5 个 · 间隔 60 分钟 · 上限 750 个"
+  );
+
+  // 切入单账号视图：全局顶栏仍只放全局按钮，单账号操作统一收拢在单账号面板工具栏内
+  await openAccountTab(user, "默认 iCloud");
+  expect(within(header).getByRole("button", { name: "全局配置" })).toBeInTheDocument();
+  expect(within(header).getByRole("button", { name: "添加账号" })).toBeInTheDocument();
+  expect(within(header).queryByRole("button", { name: "申请 1 个" })).not.toBeInTheDocument();
+  expect(within(header).queryByRole("button", { name: "同步列表" })).not.toBeInTheDocument();
+
+  const accountPanel = screen.getByRole("region", { name: "账号详情：默认 iCloud" });
+  const toolbar = within(accountPanel).getByRole("toolbar", { name: "单账号操作栏" });
+  expect(within(toolbar).getByRole("button", { name: "打开 iCloud / 登录" })).toBeInTheDocument();
+  expect(within(toolbar).getByRole("button", { name: "关闭浏览器" })).toBeInTheDocument();
+  expect(within(toolbar).getByRole("button", { name: "同步列表" })).toBeInTheDocument();
+  expect(within(toolbar).getByRole("button", { name: "申请设置" })).toBeInTheDocument();
+  expect(within(toolbar).getByRole("button", { name: "申请 1 个" })).toBeInTheDocument();
+  expect(within(toolbar).getByRole("button", { name: "立即执行一轮" })).toBeInTheDocument();
+});
+
+it("saves global config and supports applying global defaults to all accounts with confirmation", async () => {
+  const user = userEvent.setup();
+  const calls: Record<string, unknown>[] = [];
+  useKeeperStore.setState({
+    icloud: {
+      accounts: [
+        {
+          ...structuredClone(initial),
+          config: {
+            ...structuredClone(initial.config),
+            mode: "single",
+            batchSize: 5,
+            intervalMinutes: 15,
+            maxEmailCount: null,
+            overrides: { mode: "single", intervalMinutes: 15 },
+          },
+        },
+      ],
+      globalConfig: {
+        mode: "until_limit",
+        batchSize: 5,
+        intervalMinutes: 61,
+        maxEmailCount: null,
+      },
+    },
+  });
+
+  tauri.onMethod("icloud.saveGlobalConfig", params => {
+    calls.push(params);
+    const overview = useKeeperStore.getState().icloud!;
+    const nextGlobal = params.config as NonNullable<IcloudOverviewState["globalConfig"]>;
+    return {
+      accounts: overview.accounts.map(acc =>
+        params.applyToAllAccounts
+          ? {
+              ...acc,
+              config: {
+                ...acc.config,
+                mode: nextGlobal.mode,
+                batchSize: nextGlobal.batchSize,
+                intervalMinutes: nextGlobal.intervalMinutes,
+                maxEmailCount: nextGlobal.maxEmailCount,
+                overrides: {},
+              },
+            }
+          : acc
+      ),
+      globalConfig: nextGlobal,
+    };
+  });
+
+  render(<IcloudPage />);
+
+  // 1. 打开全局配置并保存
+  await user.click(screen.getByRole("button", { name: "全局配置" }));
+  const dialog = screen.getByRole("dialog");
+  await user.selectOptions(within(dialog).getByLabelText("默认申请模式"), "batch");
+  const batchInput = within(dialog).getByLabelText("默认每轮申请数量");
+  await user.clear(batchInput);
+  await user.type(batchInput, "4");
+  const intervalInput = within(dialog).getByLabelText("默认轮次间隔（分钟）");
+  await user.clear(intervalInput);
+  await user.type(intervalInput, "45");
+  const capInput = within(dialog).getByLabelText("默认单账号邮箱上限");
+  await user.type(capInput, "750");
+  await user.click(within(dialog).getByRole("button", { name: "保存全局配置" }));
+
+  await waitFor(() =>
+    expect(calls[0]).toEqual({
+      config: {
+        mode: "batch",
+        batchSize: 4,
+        intervalMinutes: 45,
+        maxEmailCount: 750,
+      },
+      applyToAllAccounts: false,
+    })
+  );
+
+  // 2. 再次打开并选择「保存并应用到全部账号」，需经过二次确认
+  await user.click(screen.getByRole("button", { name: "全局配置" }));
+  await user.click(screen.getByRole("button", { name: "保存并应用到全部账号" }));
+  const confirm = screen.getByRole("alertdialog");
+  expect(confirm).toHaveTextContent("将全部 1 个账号");
+  await user.click(within(confirm).getByRole("button", { name: "确认应用到全部账号" }));
+
+  await waitFor(() =>
+    expect(calls[1]).toEqual({
+      config: {
+        mode: "batch",
+        batchSize: 4,
+        intervalMinutes: 45,
+        maxEmailCount: 750,
+      },
+      applyToAllAccounts: true,
+    })
+  );
+  expect(primary().config.overrides).toEqual({});
+  expect(primary().config.maxEmailCount).toBe(750);
+});
+
+it("supports field-level global inheritance, custom cap override, unlimited override (0) and resetting to global", async () => {
+  const user = userEvent.setup();
+  const savedCalls: Record<string, unknown>[] = [];
+  const inheritingAccount: IcloudAccountState = {
+    ...structuredClone(initial),
+    config: {
+      enabled: true,
+      mode: "batch",
+      batchSize: 5,
+      intervalMinutes: 60,
+      maxEmailCount: 750,
+      overrides: {},
+      label: "G",
+      note: "",
+      networkMode: "direct",
+      site: "cn",
+    },
+  };
+  useKeeperStore.setState({
+    icloud: {
+      accounts: [inheritingAccount],
+      globalConfig: {
+        mode: "batch",
+        batchSize: 5,
+        intervalMinutes: 60,
+        maxEmailCount: 750,
+      },
+    },
+  });
+
+  tauri.onMethod("icloud.saveConfig", params => {
+    savedCalls.push(params);
+    const p = params as { accountId: string; config: Record<string, unknown> };
+    const overview = useKeeperStore.getState().icloud!;
+    const global = overview.globalConfig!;
+    return {
+      ...overview,
+      accounts: overview.accounts.map(acc => {
+        if (acc.accountId !== p.accountId) return acc;
+        const prevOv = acc.config.overrides ?? {};
+        const nextOv = { ...prevOv };
+        if ("maxEmailCount" in p.config) {
+          if (p.config.maxEmailCount === null) delete nextOv.maxEmailCount;
+          else nextOv.maxEmailCount = p.config.maxEmailCount as number;
+        }
+        const effectiveMax =
+          nextOv.maxEmailCount === undefined
+            ? global.maxEmailCount
+            : nextOv.maxEmailCount === 0
+            ? null
+            : nextOv.maxEmailCount;
+        return {
+          ...acc,
+          config: {
+            ...acc.config,
+            maxEmailCount: effectiveMax,
+            overrides: nextOv,
+          },
+        };
+      }),
+    };
+  });
+
+  render(<IcloudPage />);
+  expect(screen.getByText("沿用全局")).toBeInTheDocument();
+
+  // 1. 仅单独覆盖单账号邮箱上限为 500，其余字段保持沿用全局（不发送 mode/batchSize/intervalMinutes）
+  await user.click(screen.getByRole("button", { name: "设置" }));
+  const dialog = screen.getByRole("dialog");
+  expect(within(dialog).getByLabelText("申请模式")).toHaveValue("__global__");
+  await user.type(within(dialog).getByLabelText("单账号邮箱上限"), "500");
+  await user.click(within(dialog).getByRole("button", { name: "保存设置" }));
+
+  await waitFor(() =>
+    expect(savedCalls[0]).toEqual({
+      accountId: "icloud_primary",
+      config: {
+        enabled: true,
+        maxEmailCount: 500,
+        label: "G",
+        note: "",
+        networkMode: "direct",
+      },
+    })
+  );
+  expect(screen.getByText("单独策略")).toBeInTheDocument();
+
+  // 2. 全部恢复沿用全局：发送 maxEmailCount: null 清除覆盖
+  await user.click(screen.getByRole("button", { name: "设置" }));
+  await user.click(screen.getByRole("button", { name: "全部恢复沿用全局" }));
+  await user.click(screen.getByRole("button", { name: "保存设置" }));
+
+  await waitFor(() =>
+    expect(savedCalls[1]).toEqual({
+      accountId: "icloud_primary",
+      config: {
+        enabled: true,
+        maxEmailCount: null,
+        label: "G",
+        note: "",
+        networkMode: "direct",
+      },
+    })
+  );
+  expect(screen.getByText("沿用全局")).toBeInTheDocument();
+
+  // 3. 在全局设有 750 上限时，点击「设为不限制」提交 maxEmailCount: 0
+  await user.click(screen.getByRole("button", { name: "设置" }));
+  await user.click(screen.getByRole("button", { name: "设为不限制" }));
+  await user.click(screen.getByRole("button", { name: "保存设置" }));
+
+  await waitFor(() =>
+    expect(savedCalls[2]).toEqual({
+      accountId: "icloud_primary",
+      config: {
+        enabled: true,
+        maxEmailCount: 0,
+        label: "G",
+        note: "",
+        networkMode: "direct",
+      },
+    })
+  );
+});
+
+it("displays cap_reached badge, cloud quota progress and disables create/runNow when cap is reached", async () => {
+  const user = userEvent.setup();
+  const cappedAccount: IcloudAccountState = {
+    ...structuredClone(initial),
+    status: "cap_reached",
+    nextRunAt: null,
+    config: {
+      enabled: true,
+      mode: "batch",
+      batchSize: 5,
+      intervalMinutes: 60,
+      maxEmailCount: 2,
+      overrides: {},
+      label: "G",
+      note: "",
+      networkMode: "direct",
+      site: "cn",
+    },
+    emails: [
+      ...structuredClone(initial.emails),
+      {
+        id: "missing-1",
+        email: "missing@example.com",
+        label: "G",
+        cloudNote: "",
+        localNote: "",
+        usage: "used",
+        remoteState: "missing",
+        createdAt: "2026-10-21T09:00:00Z",
+      },
+    ],
+  };
+  useKeeperStore.setState({
+    icloud: {
+      accounts: [cappedAccount],
+      globalConfig: {
+        mode: "batch",
+        batchSize: 5,
+        intervalMinutes: 60,
+        maxEmailCount: 2,
+      },
+    },
+  });
+
+  render(<IcloudPage />);
+
+  // 总览标签与卡片均展示已达上限与云端现存 2 / 2（missing 不计入）
+  expect(screen.getByRole("tab", { name: /默认 iCloud/ })).toHaveTextContent("已达上限");
+  const card = screen.getByRole("region", { name: "默认 iCloud" });
+  expect(within(card).getByText("云端 2 / 2")).toBeInTheDocument();
+  expect(within(card).getByText("下次自动申请：已达上限（暂不排期）")).toBeInTheDocument();
+  expect(within(card).getByRole("button", { name: "立即执行" })).toBeDisabled();
+  expect(within(card).getByRole("button", { name: "同步" })).toBeEnabled();
+
+  // 切入单账号视图：禁用申请 1 个与立即执行一轮，显示上限提示横幅，同步与批量删除仍可用
+  await openAccountTab(user, "默认 iCloud");
+  expect(screen.getByRole("button", { name: "申请 1 个" })).toBeDisabled();
+  expect(screen.getByRole("button", { name: "立即执行一轮" })).toBeDisabled();
+  expect(screen.getByRole("button", { name: "同步列表" })).toBeEnabled();
+  expect(screen.getByRole("button", { name: "批量删除" })).toBeEnabled();
+  expect(screen.getByRole("progressbar", { name: "单账号邮箱上限进度" })).toHaveAttribute(
+    "aria-valuenow",
+    "100"
+  );
+  expect(
+    screen.getByText(/当前云端已有 2 个邮箱，已达到单账号邮箱上限（2 个），自动申请已暂停/)
+  ).toBeInTheDocument();
+});
+
+it("clears hidden batchSize validation errors when switching mode away from batch in both dialogs", async () => {
+  const user = userEvent.setup();
+  const globalCalls: Record<string, unknown>[] = [];
+  const accountCalls: Record<string, unknown>[] = [];
+
+  const inheritingAcc: IcloudAccountState = {
+    ...structuredClone(initial),
+    config: {
+      enabled: true,
+      mode: "until_limit",
+      batchSize: 5,
+      intervalMinutes: 61,
+      maxEmailCount: null,
+      overrides: {},
+      label: "G",
+      note: "",
+      networkMode: "direct",
+      site: "cn",
+    },
+  };
+  useKeeperStore.setState({
+    icloud: {
+      accounts: [inheritingAcc],
+      globalConfig: {
+        mode: "until_limit",
+        batchSize: 5,
+        intervalMinutes: 61,
+        maxEmailCount: null,
+      },
+    },
+  });
+
+  tauri.onMethod("icloud.saveGlobalConfig", params => {
+    globalCalls.push(params);
+    const overview = useKeeperStore.getState().icloud!;
+    return {
+      ...overview,
+      globalConfig: params.config as NonNullable<IcloudOverviewState["globalConfig"]>,
+    };
+  });
+  tauri.onMethod("icloud.saveConfig", params => {
+    accountCalls.push(params);
+    return useKeeperStore.getState().icloud!;
+  });
+
+  render(<IcloudPage />);
+
+  // 1. 全局配置弹窗：切到 batch 输入非法 9 后再切回 until_limit，应自动清除隐藏字段报错并允许保存
+  await user.click(screen.getByRole("button", { name: "全局配置" }));
+  const globalDialog = screen.getByRole("dialog");
+  await user.selectOptions(within(globalDialog).getByLabelText("默认申请模式"), "batch");
+  const gBatch = within(globalDialog).getByLabelText("默认每轮申请数量");
+  await user.clear(gBatch);
+  await user.type(gBatch, "9");
+  expect(within(globalDialog).getByRole("alert")).toHaveTextContent("每轮申请数量需为 1 到 5");
+  expect(within(globalDialog).getByRole("button", { name: "保存全局配置" })).toBeDisabled();
+
+  await user.selectOptions(within(globalDialog).getByLabelText("默认申请模式"), "until_limit");
+  expect(within(globalDialog).queryByRole("alert")).not.toBeInTheDocument();
+  await user.click(within(globalDialog).getByRole("button", { name: "保存全局配置" }));
+  await waitFor(() =>
+    expect(globalCalls[0]).toEqual({
+      config: {
+        mode: "until_limit",
+        batchSize: 5,
+        intervalMinutes: 61,
+        maxEmailCount: null,
+      },
+      applyToAllAccounts: false,
+    })
+  );
+
+  // 2. 单账号配置弹窗：切到 batch 输入非法 9 后切回 single，不应死锁保存按钮
+  await user.click(screen.getByRole("button", { name: "设置" }));
+  const accDialog = screen.getByRole("dialog");
+  await user.selectOptions(within(accDialog).getByLabelText("申请模式"), "batch");
+  const aBatch = within(accDialog).getByLabelText("每轮申请数量");
+  await user.type(aBatch, "9");
+  expect(within(accDialog).getByRole("alert")).toHaveTextContent("每轮申请数量需为 1 到 5");
+  expect(within(accDialog).getByRole("button", { name: "保存设置" })).toBeDisabled();
+
+  await user.selectOptions(within(accDialog).getByLabelText("申请模式"), "single");
+  expect(within(accDialog).queryByRole("alert")).not.toBeInTheDocument();
+  await user.click(within(accDialog).getByRole("button", { name: "保存设置" }));
+  await waitFor(() =>
+    expect(accountCalls[0]).toEqual({
+      accountId: "icloud_primary",
+      config: {
+        enabled: true,
+        mode: "single",
+        label: "G",
+        note: "",
+        networkMode: "direct",
+      },
+    })
+  );
+});
+
+it("prioritizes needs_login over cached cap and adapts cap copy when auto-apply is disabled", async () => {
+  const user = userEvent.setup();
+  const needsLoginAtCap: IcloudAccountState = {
+    ...structuredClone(initial),
+    status: "needs_login",
+    nextRunAt: null,
+    config: {
+      enabled: true,
+      mode: "batch",
+      batchSize: 5,
+      intervalMinutes: 60,
+      maxEmailCount: 2,
+      overrides: {},
+      label: "G",
+      note: "",
+      networkMode: "direct",
+      site: "cn",
+    },
+  };
+  const disabledAtCap = makeSecondAccount({
+    status: "cap_reached",
+    nextRunAt: null,
+    config: {
+      enabled: false,
+      mode: "batch",
+      batchSize: 5,
+      intervalMinutes: 60,
+      maxEmailCount: 2,
+      overrides: {},
+      label: "Backup",
+      note: "",
+      networkMode: "direct",
+      site: "cn",
+    },
+  });
+  useKeeperStore.setState({
+    icloud: {
+      accounts: [needsLoginAtCap, disabledAtCap],
+      globalConfig: {
+        mode: "batch",
+        batchSize: 5,
+        intervalMinutes: 60,
+        maxEmailCount: 2,
+      },
+    },
+  });
+
+  render(<IcloudPage />);
+
+  // 1. needs_login 账号即使本地缓存已达上限 2，仍优先展示等待登录与需登录角标
+  expect(screen.getByRole("tab", { name: /默认 iCloud/ })).toHaveTextContent("需登录");
+  const loginCard = screen.getByRole("region", { name: "默认 iCloud" });
+  expect(within(loginCard).getByText("下次自动申请：等待登录")).toBeInTheDocument();
+  await openAccountTab(user, "默认 iCloud");
+  expect(screen.getByRole("alert")).toHaveTextContent("iCloud 尚未登录或登录已失效");
+  expect(screen.queryByText(/自动申请已暂停/)).not.toBeInTheDocument();
+
+  // 2. enabled=false 的已达上限账号展示“未开启（已达上限）”与非自动恢复文案
+  await openAccountTab(user, "备用 iCloud");
+  expect(screen.getByText("下次自动申请：未开启（已达上限）")).toBeInTheDocument();
+  expect(
+    screen.getByText(/已达到单账号邮箱上限（2 个），已停止继续申请。删除部分邮箱使其低于上限或调高上限后可继续申请。/)
+  ).toBeInTheDocument();
 });

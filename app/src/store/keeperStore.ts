@@ -76,8 +76,9 @@ import type {
   Group,
   HistoryAccount,
   IcloudAccountState,
-  IcloudConfig,
+  IcloudConfigSavePayload,
   IcloudDeletePlan,
+  IcloudGlobalConfig,
   IcloudLocalParams,
   IcloudOverviewState,
   IcloudSite,
@@ -334,7 +335,11 @@ interface KeeperActions {
   addIcloudAccount: (displayName: string, site?: IcloudSite, proxyId?: string) => Promise<IcloudAccountState>;
   renameIcloudAccount: (accountId: string, displayName: string) => Promise<IcloudOverviewState>;
   removeIcloudAccount: (accountId: string, purgeProfile?: boolean) => Promise<IcloudOverviewState>;
-  saveIcloudConfig: (accountId: string, config: IcloudConfig) => Promise<IcloudOverviewState>;
+  saveIcloudConfig: (accountId: string, config: IcloudConfigSavePayload) => Promise<IcloudOverviewState>;
+  saveIcloudGlobalConfig: (
+    config: IcloudGlobalConfig,
+    options?: { applyToAllAccounts?: boolean }
+  ) => Promise<IcloudOverviewState>;
   stopIcloudAccount: (accountId: string) => Promise<IcloudOverviewState>;
   acknowledgeIcloudAccount: (accountId: string) => Promise<IcloudOverviewState>;
   updateIcloudLocal: (params: IcloudLocalParams) => Promise<IcloudOverviewState>;
@@ -871,7 +876,12 @@ export const useKeeperStore = create<KeeperStore>()((set, get) => {
             // 等待期间账号可能已删除或被更新的全量快照替换。
             const accounts = state.icloud?.accounts;
             if (!accounts?.includes(previous)) return state;
-            return { icloud: { accounts: accounts.map((a) => a === previous ? updated : a) } };
+            return {
+              icloud: {
+                ...state.icloud,
+                accounts: accounts.map((a) => (a === previous ? updated : a)),
+              },
+            };
           });
         } catch {
           if (generation !== icloudRefreshGeneration) return;
@@ -935,7 +945,13 @@ export const useKeeperStore = create<KeeperStore>()((set, get) => {
 
       case "icloud.changed": {
         if (isIcloudOverview(envelope.payload)) {
-          set({ icloud: envelope.payload });
+          const payload = envelope.payload;
+          set((state) => ({
+            icloud:
+              payload.globalConfig !== undefined
+                ? payload
+                : { ...payload, globalConfig: state.icloud?.globalConfig },
+          }));
         }
         break;
       }
@@ -1784,7 +1800,7 @@ export const useKeeperStore = create<KeeperStore>()((set, get) => {
         const nextAccounts = [...existing, created].sort(
           (a, b) => a.sortOrder - b.sortOrder || a.accountId.localeCompare(b.accountId)
         );
-        return { icloud: { accounts: nextAccounts } };
+        return { icloud: { ...state.icloud, accounts: nextAccounts } };
       });
       return created;
     },
@@ -1816,6 +1832,21 @@ export const useKeeperStore = create<KeeperStore>()((set, get) => {
       const value = await agentCall(
         "icloud.saveConfig",
         { accountId, config },
+        await newCommandId()
+      );
+      if (isIcloudOverview(value)) set({ icloud: value });
+      return value;
+    },
+
+    saveIcloudGlobalConfig: async (config, options) => {
+      const value = await agentCall(
+        "icloud.saveGlobalConfig",
+        {
+          config,
+          ...(options?.applyToAllAccounts !== undefined
+            ? { applyToAllAccounts: options.applyToAllAccounts }
+            : {}),
+        },
         await newCommandId()
       );
       if (isIcloudOverview(value)) set({ icloud: value });

@@ -49,6 +49,7 @@ import {
   type IcloudLocalUpdateInput as CoreIcloudLocalUpdateInput,
   type IcloudPlanDeleteInput as CoreIcloudPlanDeleteInput,
   type IcloudSaveConfigInput as CoreIcloudSaveConfigInput,
+  type IcloudSaveGlobalConfigInput as CoreIcloudSaveGlobalConfigInput,
   type ImportCustomProxyInput as CoreImportCustomProxyInput,
   type LoginStartInput as CoreLoginStartInput,
   type MailSettingsPatch as CoreMailSettingsPatch,
@@ -626,6 +627,10 @@ export async function agentCall<M extends IpcMethod>(
       case "icloud.saveConfig":
         return (await coreCommands.coreIcloudSaveConfig(
           raw as unknown as CoreIcloudSaveConfigInput
+        )) as unknown as IpcResult<M>;
+      case "icloud.saveGlobalConfig":
+        return (await coreCommands.coreIcloudSaveGlobalConfig(
+          raw as unknown as CoreIcloudSaveGlobalConfigInput
         )) as unknown as IpcResult<M>;
       case "icloud.open":
         return (await coreCommands.coreIcloudOpen(

@@ -27,20 +27,22 @@ use crate::browser::icloud::browser::{
     IcloudListSnapshot, ICLOUD_PROFILE_ROOT, ICLOUD_RESOURCE_PREFIX,
 };
 use crate::browser::icloud::model::{
-    iso_to_ms, merge_icloud_emails_with_created, ms_to_iso, next_allowed_create, now_ms,
-    validate_delete_emails, validate_icloud_config, validate_icloud_display_name,
-    validate_icloud_proxy_id, validate_icloud_site, IcloudError, IcloudStoredConfig,
-    IcloudStoredData, PendingCreateIntent, PendingDeleteIntent, HOUR_MS,
+    count_cloud_emails, is_email_cap_reached, iso_to_ms, merge_icloud_emails_with_created,
+    ms_to_iso, next_allowed_create_with_mode, now_ms, validate_delete_emails,
+    validate_icloud_config, validate_icloud_display_name, validate_icloud_global_config,
+    validate_icloud_proxy_id, validate_icloud_site, IcloudEffectiveConfig, IcloudError,
+    IcloudGlobalConfig, IcloudStoredConfig, IcloudStoredData, PendingCreateIntent,
+    PendingDeleteIntent, HOUR_MS, MAX_ICLOUD_EMAIL_CAP,
 };
 use crate::browser::launcher::BrowserLauncher;
 use crate::browser::runs::BrowserRunRegistry;
 use crate::dto::{
-    IcloudAccountStateDto, IcloudHistoryEntryDto, IcloudLocalUpdateInput, IcloudOverviewDto,
-    IcloudPlanDeleteGroupDto, IcloudPlanDeletePreviewDto,
+    IcloudAccountStateDto, IcloudGlobalConfigDto, IcloudHistoryEntryDto, IcloudLocalUpdateInput,
+    IcloudOverviewDto, IcloudPlanDeleteGroupDto, IcloudPlanDeletePreviewDto,
 };
 use crate::error::{codes, CoreError};
 use crate::events::CoreEvent;
-use crate::storage::repository::{IcloudAccountRow, KeeperRepository};
+use crate::storage::repository::{IcloudAccountRow, IcloudGlobalConfigRow, KeeperRepository};
 
 /// 自动申请单轮内允许连续出现“提交后经同步仍未在云端出现”的最大次数（超过后温和结束本轮，不中断调度）。
 const MAX_CONSECUTIVE_UNCONFIRMED_CREATES: usize = 2;
@@ -108,6 +110,7 @@ pub struct IcloudAccountWorkerOptions {
     pub events_tx: broadcast::Sender<CoreEvent>,
     pub data_dir: PathBuf,
     pub endpoints: IcloudEndpointConfig,
+    pub global_config: Option<Arc<Mutex<IcloudGlobalConfig>>>,
     pub background_semaphore: Option<Arc<Semaphore>>,
     pub on_changed: Option<ChangedCallbackFn>,
     pub clock: Option<ClockFn>,
@@ -241,6 +244,7 @@ pub struct IcloudAccountWorker {
     browser_runs: Arc<BrowserRunRegistry>,
     events_tx: broadcast::Sender<CoreEvent>,
     on_changed: Option<ChangedCallbackFn>,
+    global_config: Arc<Mutex<IcloudGlobalConfig>>,
     background_semaphore: Arc<Semaphore>,
     clock: ClockFn,
     browser_factory: BrowserFactoryFn,
@@ -269,6 +273,9 @@ impl IcloudAccountWorker {
         let created_at = options.created_at;
 
         let clock: ClockFn = options.clock.unwrap_or_else(|| Arc::new(now_ms));
+        let global_config = options
+            .global_config
+            .unwrap_or_else(|| Arc::new(Mutex::new(IcloudGlobalConfig::default())));
         let background_semaphore = options
             .background_semaphore
             .unwrap_or_else(|| Arc::new(Semaphore::new(DEFAULT_BACKGROUND_CONCURRENCY)));
@@ -293,8 +300,9 @@ impl IcloudAccountWorker {
         let mut data = options
             .initial_data
             .unwrap_or_else(|| load_account_stored_data(&options.repo, &account_id));
-        let cfg = data.parsed_config();
-        data.set_config(&cfg);
+        let stored_cfg = data.parsed_config();
+        data.set_config(&stored_cfg);
+        let cfg = stored_cfg.resolve(&global_config.lock().unwrap());
         let now = (clock)();
         let was_waiting_login = is_needs_login(&data);
         clear_expired_cooldown(&mut data, now);
@@ -329,12 +337,13 @@ impl IcloudAccountWorker {
                 data.next_run_at = None;
                 data.last_message = format!("上次创建结果待核对：{}，请先同步列表", pc.email);
             }
-        } else if matches!(data.status.as_str(), "running" | "deleting" | "paused") {
-            data.status = if data.cooldown_until.unwrap_or(0) > now {
-                "cooldown".into()
-            } else {
-                "idle".into()
-            };
+        } else if matches!(
+            data.status.as_str(),
+            "running" | "deleting" | "paused" | "idle" | "cooldown" | "cap_reached"
+        ) {
+            if !was_waiting_login {
+                data.status = resolve_resting_status(&data, &cfg, now);
+            }
         }
 
         if !can_auto_schedule(&data, &cfg) && !can_auto_reconcile(&data, &cfg) {
@@ -365,6 +374,7 @@ impl IcloudAccountWorker {
             browser_runs: options.browser_runs,
             events_tx: options.events_tx,
             on_changed: options.on_changed,
+            global_config,
             background_semaphore,
             clock,
             browser_factory,
@@ -488,12 +498,13 @@ impl IcloudAccountWorker {
                         _ = mgr.cancel.cancelled() => break,
                     }
                 }
+                let global = mgr.current_global_config();
                 let next_wait = {
                     let st = match mgr.state.lock() {
                         Ok(g) => g,
                         Err(_) => break,
                     };
-                    let cfg = st.data.parsed_config();
+                    let cfg = st.data.effective_config(&global);
                     if can_auto_schedule(&st.data, &cfg) || can_auto_reconcile(&st.data, &cfg) {
                         let target = st
                             .data
@@ -552,6 +563,10 @@ impl IcloudAccountWorker {
         (self.clock)()
     }
 
+    fn current_global_config(&self) -> IcloudGlobalConfig {
+        self.global_config.lock().unwrap().clone()
+    }
+
     pub fn is_active(&self) -> bool {
         self.is_busy() || self.is_browser_open()
     }
@@ -559,9 +574,10 @@ impl IcloudAccountWorker {
     pub fn state(&self) -> IcloudAccountStateDto {
         let now = self.now();
         let browser_open = self.is_browser_open();
+        let global = self.current_global_config();
         let guard = self.state.lock().unwrap();
         let d = &guard.data;
-        let cfg = d.parsed_config();
+        let cfg = d.effective_config(&global);
         let cooldown_until = d.cooldown_until.filter(|&c| c > now);
         let next_run_at = if can_auto_schedule(d, &cfg) || can_auto_reconcile(d, &cfg) {
             ms_to_iso(d.next_run_at)
@@ -603,6 +619,7 @@ impl IcloudAccountWorker {
         }
         let overview = IcloudOverviewDto {
             accounts: vec![self.state()],
+            global_config: self.current_global_config().to_dto(),
         };
         if let Ok(payload) = serde_json::to_value(&overview) {
             let _ = self
@@ -696,20 +713,22 @@ impl IcloudAccountWorker {
     pub fn save_config(&self, raw_input: &Value) -> Result<IcloudAccountStateDto, CoreError> {
         let _busy_guard = self.try_acquire_busy_silent()?;
         let now = self.now();
+        let global = self.current_global_config();
         {
             let mut guard = self.state.lock().unwrap();
             let prev_snapshot = guard.data.clone();
-            let prev_cfg = guard.data.parsed_config();
-            let next_cfg = validate_icloud_config(raw_input, Some(&prev_cfg))?;
-            let proxy_changed = next_cfg.proxy_id != prev_cfg.proxy_id;
-            if (proxy_changed || next_cfg.network_mode != prev_cfg.network_mode)
+            let prev_stored = guard.data.parsed_config();
+            let next_stored = validate_icloud_config(raw_input, Some(&prev_stored))?;
+            let next_cfg = next_stored.resolve(&global);
+            let proxy_changed = next_stored.proxy_id != prev_stored.proxy_id;
+            if (proxy_changed || next_stored.network_mode != prev_stored.network_mode)
                 && self.is_browser_open()
             {
                 return Err(CoreError::validation(
                     "请先关闭 iCloud 浏览器，再修改网络模式或出口节点",
                 ));
             }
-            if next_cfg.site != prev_cfg.site && self.is_browser_open() {
+            if next_stored.site != prev_stored.site && self.is_browser_open() {
                 return Err(CoreError::validation(
                     "请先关闭 iCloud 浏览器，再修改访问站点",
                 ));
@@ -720,23 +739,23 @@ impl IcloudAccountWorker {
                 .lock()
                 .map_err(|_| CoreError::internal("存储锁已损坏，无法保存 iCloud 配置"))?;
             if proxy_changed {
-                if let Some(id) = next_cfg.proxy_id.as_deref() {
+                if let Some(id) = next_stored.proxy_id.as_deref() {
                     repo.validate_proxy_node_available(id)?;
                 }
             }
-            let was_enabled = prev_cfg.enabled;
+            let was_enabled = prev_stored.enabled;
             clear_expired_cooldown(&mut guard.data, now);
-            guard.data.set_config(&next_cfg);
-            if next_cfg.enabled
-                && !is_needs_login(&guard.data)
-                && !has_pending_reconcile(&guard.data)
-            {
-                guard.data.status = if guard.data.cooldown_until.unwrap_or(0) > now {
-                    "cooldown".into()
-                } else {
-                    "idle".into()
-                };
-                guard.data.failures = 0;
+            guard.data.set_config(&next_stored);
+            if !is_needs_login(&guard.data) && !has_pending_reconcile(&guard.data) {
+                if next_cfg.enabled {
+                    guard.data.status = resolve_resting_status(&guard.data, &next_cfg, now);
+                    guard.data.failures = 0;
+                } else if matches!(
+                    guard.data.status.as_str(),
+                    "idle" | "cooldown" | "cap_reached"
+                ) {
+                    guard.data.status = resolve_resting_status(&guard.data, &next_cfg, now);
+                }
             }
             guard.data.next_run_at = if can_auto_schedule(&guard.data, &next_cfg) {
                 Some(compute_next_schedule_at(&guard.data, &next_cfg, now))
@@ -778,6 +797,108 @@ impl IcloudAccountWorker {
         self.emit_changed();
         self.schedule_notify.notify_one();
         Ok(self.state())
+    }
+
+    /// 全局配置变更或一键重置沿用全局后，重算当前账号的上限状态与排期并落盘。
+    fn sync_with_global_config(
+        &self,
+        prev_global: &IcloudGlobalConfig,
+        next_global: &IcloudGlobalConfig,
+        reset_overrides: bool,
+    ) -> Result<(), CoreError> {
+        if self.cancel.is_cancelled() {
+            return Ok(());
+        }
+        let now = self.now();
+        let mut notify_scheduler = false;
+        {
+            let mut guard = self.state.lock().unwrap();
+            if self.cancel.is_cancelled() {
+                return Ok(());
+            }
+            let prev_snapshot = guard.data.clone();
+            let mut stored_cfg = guard.data.parsed_config();
+            let prev_eff = stored_cfg.resolve(prev_global);
+            let cleared_overrides = if reset_overrides {
+                stored_cfg.clear_strategy_overrides()
+            } else {
+                false
+            };
+            if reset_overrides {
+                guard.data.set_config(&stored_cfg);
+            }
+            let next_eff = stored_cfg.resolve(next_global);
+            let mut dirty = reset_overrides && (cleared_overrides || prev_snapshot.version < 2);
+
+            clear_expired_cooldown(&mut guard.data, now);
+            let active_now = self.busy.load(Ordering::SeqCst)
+                || matches!(guard.data.status.as_str(), "running" | "deleting");
+            if !active_now
+                && !is_needs_login(&guard.data)
+                && !has_pending_reconcile(&guard.data)
+                && matches!(
+                    guard.data.status.as_str(),
+                    "idle" | "cooldown" | "cap_reached"
+                )
+            {
+                let next_status = resolve_resting_status(&guard.data, &next_eff, now);
+                if guard.data.status != next_status {
+                    if guard.data.status == "cap_reached" {
+                        notify_scheduler = true;
+                    }
+                    guard.data.status = next_status;
+                    dirty = true;
+                }
+            }
+            if !active_now {
+                let next_run_at = if can_auto_schedule(&guard.data, &next_eff) {
+                    let schedule_params_changed = prev_eff.interval_minutes
+                        != next_eff.interval_minutes
+                        || prev_eff.mode != next_eff.mode;
+                    if guard.data.next_run_at.is_none() || schedule_params_changed {
+                        Some(compute_next_schedule_at(&guard.data, &next_eff, now))
+                    } else {
+                        guard.data.next_run_at
+                    }
+                } else if can_auto_reconcile(&guard.data, &next_eff) {
+                    guard.data.next_run_at
+                } else {
+                    None
+                };
+                if guard.data.next_run_at != next_run_at {
+                    guard.data.next_run_at = next_run_at;
+                    dirty = true;
+                    notify_scheduler = true;
+                }
+            }
+            if cleared_overrides {
+                record_history(
+                    &mut guard.data,
+                    now,
+                    "settings",
+                    "ok",
+                    "已重置为沿用全局申请配置",
+                );
+                dirty = true;
+                notify_scheduler = true;
+            }
+            if dirty {
+                if self.cancel.is_cancelled() {
+                    guard.data = prev_snapshot;
+                    return Ok(());
+                }
+                if let Err(err) =
+                    save_account_stored_data(&self.repo, &self.account_id, &guard.data, now)
+                {
+                    guard.data = prev_snapshot;
+                    return Err(err.into());
+                }
+            }
+        }
+        if notify_scheduler {
+            self.schedule_notify.notify_one();
+        }
+        Ok(())
     }
 
     pub fn stop(&self) -> Result<IcloudAccountStateDto, CoreError> {
@@ -974,6 +1095,7 @@ impl IcloudAccountWorker {
     pub fn acknowledge(&self) -> Result<IcloudAccountStateDto, CoreError> {
         let _busy_guard = self.try_acquire_busy_silent()?;
         let now = self.now();
+        let global = self.current_global_config();
         {
             let mut guard = self.state.lock().unwrap();
             let prev_snapshot = guard.data.clone();
@@ -982,20 +1104,17 @@ impl IcloudAccountWorker {
             }
             clear_expired_cooldown(&mut guard.data, now);
             guard.data.pending_create = None;
-            guard.data.status = if guard.data.account_key.is_none() {
-                "not_logged_in".into()
-            } else if guard.data.cooldown_until.unwrap_or(0) > now {
-                "cooldown".into()
-            } else {
-                "idle".into()
-            };
-            let cfg = guard.data.parsed_config();
+            let cfg = guard.data.effective_config(&global);
+            guard.data.status = resolve_resting_status(&guard.data, &cfg, now);
             guard.data.next_run_at = if can_auto_schedule(&guard.data, &cfg) {
                 Some(compute_next_schedule_at(&guard.data, &cfg, now))
             } else {
                 None
             };
-            let msg = if cfg.enabled {
+            let msg = if cfg.enabled && is_email_cap_reached(&guard.data.emails, cfg.max_email_count)
+            {
+                "已手动确认待核对结果，当前已达单账号邮箱上限，暂不自动申请"
+            } else if cfg.enabled {
                 "已手动确认待核对结果，自动申请将在设定间隔后继续"
             } else {
                 "已手动确认待核对结果，自动申请保持关闭"
@@ -1017,6 +1136,7 @@ impl IcloudAccountWorker {
     fn apply_list_to_data(
         d: &mut IcloudStoredData,
         list: &IcloudListSnapshot,
+        global: &IcloudGlobalConfig,
         now: i64,
         is_busy: bool,
     ) -> Result<(), IcloudError> {
@@ -1107,19 +1227,27 @@ impl IcloudAccountWorker {
         }
 
         clear_expired_cooldown(d, now);
-        if !has_pending_reconcile(d) && was_blocked {
-            d.status = if !was_waiting_login && d.cooldown_until.unwrap_or(0) > now {
-                "cooldown".into()
-            } else {
-                "idle".into()
-            };
-            d.failures = 0;
-        }
-        let mut cfg = d.parsed_config();
+        let mut stored_cfg = d.parsed_config();
         if let Some(ref detected_site) = list.detected_site {
-            if matches!(detected_site.as_str(), "cn" | "global") && cfg.site != *detected_site {
-                cfg.site = detected_site.clone();
-                d.set_config(&cfg);
+            if matches!(detected_site.as_str(), "cn" | "global") && stored_cfg.site != *detected_site
+            {
+                stored_cfg.site = detected_site.clone();
+                d.set_config(&stored_cfg);
+            }
+        }
+        let cfg = stored_cfg.resolve(global);
+        if !has_pending_reconcile(d) {
+            if was_blocked {
+                d.status = if is_email_cap_reached(&d.emails, cfg.max_email_count) {
+                    "cap_reached".into()
+                } else if !was_waiting_login && d.cooldown_until.unwrap_or(0) > now {
+                    "cooldown".into()
+                } else {
+                    "idle".into()
+                };
+                d.failures = 0;
+            } else if !is_busy && matches!(d.status.as_str(), "idle" | "cooldown" | "cap_reached") {
+                d.status = resolve_resting_status(d, &cfg, now);
             }
         }
         if !is_busy && !has_pending_reconcile(d) && (was_waiting_login || migrated_site_key) {
@@ -1138,7 +1266,10 @@ impl IcloudAccountWorker {
             };
             record_history(d, now, "sync", "ok", &msg);
         }
-        if can_auto_schedule(d, &cfg) && (was_blocked || (!is_busy && d.next_run_at.is_none())) {
+        if !can_auto_schedule(d, &cfg) && !can_auto_reconcile(d, &cfg) {
+            d.next_run_at = None;
+        } else if can_auto_schedule(d, &cfg) && (was_blocked || (!is_busy && d.next_run_at.is_none()))
+        {
             d.next_run_at = Some(compute_next_schedule_at(d, &cfg, now));
         } else if !is_busy
             && has_pending_reconcile(d)
@@ -1173,10 +1304,12 @@ impl IcloudAccountWorker {
         }
         let now = self.now();
         let is_busy = self.busy.load(Ordering::SeqCst);
+        let global = self.current_global_config();
         {
             let mut guard = self.state.lock().unwrap();
             let prev_snapshot = guard.data.clone();
-            if let Err(err) = Self::apply_list_to_data(&mut guard.data, list, now, is_busy) {
+            if let Err(err) = Self::apply_list_to_data(&mut guard.data, list, &global, now, is_busy)
+            {
                 guard.data = prev_snapshot;
                 return Err(err);
             }
@@ -1194,9 +1327,11 @@ impl IcloudAccountWorker {
 
     fn record_failure(&self, action: &str, err: &IcloudError) {
         let now = self.now();
+        let global = self.current_global_config();
         let mut guard = self.state.lock().unwrap();
         let d = &mut guard.data;
-        let cfg = d.parsed_config();
+        let stored_cfg = d.parsed_config();
+        let cfg = stored_cfg.resolve(&global);
         let was_waiting_login = is_needs_login(d);
         let kind = err.kind.as_str();
 
@@ -1210,11 +1345,12 @@ impl IcloudAccountWorker {
 
         if let Some(ref pd) = d.pending_delete.clone() {
             d.status = "uncertain".into();
-            let mut eff_cfg = cfg;
+            let mut eff_stored = stored_cfg;
             if kind == "account" {
-                eff_cfg.enabled = false;
-                d.set_config(&eff_cfg);
+                eff_stored.enabled = false;
+                d.set_config(&eff_stored);
             }
+            let eff_cfg = eff_stored.resolve(&global);
             let auto_retry =
                 eff_cfg.enabled && !was_waiting_login && !matches!(kind, "auth" | "account");
             if auto_retry {
@@ -1255,11 +1391,12 @@ impl IcloudAccountWorker {
 
         if let Some(ref pc) = d.pending_create.clone() {
             d.status = "uncertain".into();
-            let mut eff_cfg = cfg;
+            let mut eff_stored = stored_cfg;
             if kind == "account" {
-                eff_cfg.enabled = false;
-                d.set_config(&eff_cfg);
+                eff_stored.enabled = false;
+                d.set_config(&eff_stored);
             }
+            let eff_cfg = eff_stored.resolve(&global);
             let auto_retry =
                 eff_cfg.enabled && !was_waiting_login && !matches!(kind, "auth" | "account");
             if auto_retry {
@@ -1298,10 +1435,21 @@ impl IcloudAccountWorker {
         }
 
         match kind {
-            "rate_limit" | "limit" => {
-                d.status = "cooldown".into();
+            "cap_reached" => {
+                if d.status != "paused" {
+                    d.status = "cap_reached".into();
+                }
                 d.failures = 0;
-                d.next_run_at = if cfg.enabled {
+                d.next_run_at = None;
+            }
+            "rate_limit" | "limit" => {
+                d.status = if is_email_cap_reached(&d.emails, cfg.max_email_count) {
+                    "cap_reached".into()
+                } else {
+                    "cooldown".into()
+                };
+                d.failures = 0;
+                d.next_run_at = if can_auto_schedule(d, &cfg) {
                     Some(
                         d.cooldown_until
                             .unwrap_or(now + HOUR_MS)
@@ -1313,9 +1461,9 @@ impl IcloudAccountWorker {
             }
             "account" => {
                 d.status = "needs_login".into();
-                let mut next_cfg = cfg;
-                next_cfg.enabled = false;
-                d.set_config(&next_cfg);
+                let mut next_stored = stored_cfg;
+                next_stored.enabled = false;
+                d.set_config(&next_stored);
                 d.next_run_at = None;
                 d.failures = 0;
             }
@@ -1326,11 +1474,7 @@ impl IcloudAccountWorker {
             }
             _ => {
                 // 包含 format / timeout / service 等所有非鉴权异常：一律按退避自动重试，绝不因单次异常永久停掉调度
-                d.status = if d.cooldown_until.unwrap_or(0) > now {
-                    "cooldown".into()
-                } else {
-                    "idle".into()
-                };
+                d.status = resolve_resting_status(d, &cfg, now);
                 if action == "create" {
                     d.failures = d.failures.saturating_add(1);
                     let shift = d.failures.saturating_sub(1).min(4);
@@ -1628,17 +1772,31 @@ impl IcloudAccountWorker {
                 let list = browser.sync().await?;
                 drop(_sync_flag);
                 let now = self.now();
+                let global = self.current_global_config();
                 {
                     let mut st = self.state.lock().unwrap();
                     let prev_snapshot = st.data.clone();
-                    if let Err(err) = Self::apply_list_to_data(&mut st.data, &list, now, true) {
+                    if let Err(err) =
+                        Self::apply_list_to_data(&mut st.data, &list, &global, now, true)
+                    {
                         st.data = prev_snapshot;
                         return Err(err);
                     }
                     let d = &mut st.data;
-                    let resolved = reconcile_pending_after_sync(d, list.emails.len(), now);
+                    let resolved = reconcile_pending_after_sync(d, list.emails.len(), &global, now);
                     d.failures = 0;
+                    let cfg = d.effective_config(&global);
                     if !resolved {
+                        if !has_pending_reconcile(d)
+                            && matches!(d.status.as_str(), "idle" | "cooldown" | "cap_reached")
+                        {
+                            d.status = resolve_resting_status(d, &cfg, now);
+                            if !can_auto_schedule(d, &cfg) {
+                                d.next_run_at = None;
+                            } else if d.next_run_at.is_none() {
+                                d.next_run_at = Some(compute_next_schedule_at(d, &cfg, now));
+                            }
+                        }
                         let msg = format!("已同步 {} 个 iCloud 邮箱", list.emails.len());
                         record_history(d, now, "sync", "ok", &msg);
                     }
@@ -1685,9 +1843,10 @@ impl IcloudAccountWorker {
         if self.busy.load(Ordering::SeqCst) {
             return Err(busy_error());
         }
+        let global = self.current_global_config();
         {
             let st = self.state.lock().unwrap();
-            let cfg = st.data.parsed_config();
+            let cfg = st.data.effective_config(&global);
             if !cfg.enabled {
                 return Err(CoreError::validation("请先保存设置并开启自动申请"));
             }
@@ -1700,6 +1859,14 @@ impl IcloudAccountWorker {
                 return Err(CoreError::validation(
                     "请先同步列表核对上次删除结果，再执行自动申请",
                 ));
+            }
+            if let Some(cap) = cfg.max_email_count {
+                let current_count = count_cloud_emails(&st.data.emails);
+                if current_count >= cap as usize {
+                    return Err(CoreError::validation(format!(
+                        "当前云端已有 {current_count} 个邮箱，已达到单账号邮箱上限（{cap}），无法继续申请；请先删除部分邮箱或调高上限（如已在云端删除请先同步列表）"
+                    )));
+                }
             }
         }
         if self.manual_open.load(Ordering::SeqCst) {
@@ -1714,6 +1881,21 @@ impl IcloudAccountWorker {
         self: &Arc<Self>,
         operation_id: Option<String>,
     ) -> Result<Value, CoreError> {
+        if !self.stopping.load(Ordering::SeqCst) && !self.busy.load(Ordering::SeqCst) {
+            let global = self.current_global_config();
+            let st = self.state.lock().unwrap();
+            if st.data.pending_delete.is_none() && !is_needs_login(&st.data) {
+                let cfg = st.data.effective_config(&global);
+                if let Some(cap) = cfg.max_email_count {
+                    let current_count = count_cloud_emails(&st.data.emails);
+                    if current_count >= cap as usize {
+                        return Err(CoreError::validation(format!(
+                            "当前云端已有 {current_count} 个邮箱，已达到单账号邮箱上限（{cap}），无法继续申请；请先删除部分邮箱或调高上限（如已在云端删除请先同步列表）"
+                        )));
+                    }
+                }
+            }
+        }
         self.create_inner(operation_id, false, false).await
     }
 
@@ -1723,9 +1905,10 @@ impl IcloudAccountWorker {
             return;
         }
         let now = self.now();
+        let global = self.current_global_config();
         let should_precheck = {
             let mut st = self.state.lock().unwrap();
-            let cfg = st.data.parsed_config();
+            let cfg = st.data.effective_config(&global);
             if !can_auto_schedule(&st.data, &cfg) && !can_auto_reconcile(&st.data, &cfg) {
                 false
             } else {
@@ -1755,9 +1938,10 @@ impl IcloudAccountWorker {
             if self.stopping.load(Ordering::SeqCst) || self.cancel.is_cancelled() {
                 return;
             }
+            let global_live = self.current_global_config();
             let still_eligible = {
                 let st = self.state.lock().unwrap();
-                let cfg = st.data.parsed_config();
+                let cfg = st.data.effective_config(&global_live);
                 can_auto_schedule(&st.data, &cfg) || can_auto_reconcile(&st.data, &cfg)
             };
             if !still_eligible {
@@ -1778,11 +1962,12 @@ impl IcloudAccountWorker {
             return;
         }
 
-        // 拿到许可后重新校验状态，防止等待期间账号已停用、打开手动窗口或被移除
+        // 拿到许可后重新校验状态，防止等待期间账号已停用、达到上限、打开手动窗口或被移除
         let now = self.now();
+        let global_after = self.current_global_config();
         let (should_run, has_pending, next_run_at) = {
             let mut st = self.state.lock().unwrap();
-            let cfg = st.data.parsed_config();
+            let cfg = st.data.effective_config(&global_after);
             if !can_auto_schedule(&st.data, &cfg) && !can_auto_reconcile(&st.data, &cfg) {
                 return;
             }
@@ -1836,17 +2021,51 @@ impl IcloudAccountWorker {
 
         let res: Result<Value, IcloudError> = async {
             let now = self.now();
-            let cfg = {
+            let global_initial = self.current_global_config();
+            let (stored_cfg, cfg) = {
                 let mut st = self.state.lock().unwrap();
                 if st.data.pending_delete.is_some() {
                     return Err(IcloudError::new("validation", "删除结果待核对，请先同步列表"));
                 }
-                let cfg = st.data.parsed_config();
+                let stored_cfg = st.data.parsed_config();
+                let cfg = stored_cfg.resolve(&global_initial);
                 if automatic && !cfg.enabled {
                     return Ok(json!({ "ok": true }));
                 }
+                if !is_needs_login(&st.data) {
+                    if let Some(cap) = cfg.max_email_count {
+                        let current_count = count_cloud_emails(&st.data.emails);
+                        if current_count >= cap as usize {
+                            let prev_status = st.data.status.clone();
+                            if st.data.status != "paused" {
+                                st.data.status = "cap_reached".into();
+                            }
+                            st.data.next_run_at = None;
+                            if automatic {
+                                if prev_status != "cap_reached" && st.data.status == "cap_reached" {
+                                    record_history(
+                                        &mut st.data,
+                                        now,
+                                        "round",
+                                        "ok",
+                                        &format!(
+                                            "当前云端已有 {current_count} 个邮箱，已达到单账号邮箱上限（{cap}），自动申请已暂停"
+                                        ),
+                                    );
+                                }
+                                return Ok(json!({ "ok": true, "count": 0, "capReached": true }));
+                            }
+                            return Err(IcloudError::new(
+                                "cap_reached",
+                                format!(
+                                    "当前云端已有 {current_count} 个邮箱，已达到单账号邮箱上限（{cap}），无法继续申请"
+                                ),
+                            ));
+                        }
+                    }
+                }
                 clear_expired_cooldown(&mut st.data, now);
-                let allowed_at = next_allowed_create(&st.data, now);
+                let allowed_at = next_allowed_create_with_mode(&st.data, &cfg.mode, now);
                 if !immediate && allowed_at > now {
                     if automatic {
                         deferred = true;
@@ -1871,7 +2090,7 @@ impl IcloudAccountWorker {
                     };
                     record_history(&mut st.data, now, "round", "started", msg);
                 }
-                cfg
+                (stored_cfg, cfg)
             };
             if automatic {
                 self.persist_and_emit();
@@ -1879,13 +2098,6 @@ impl IcloudAccountWorker {
 
             let (browser, owned) = self.acquire_browser(operation_id).await?;
             let work: Result<Value, IcloudError> = async {
-                let target = if !automatic || cfg.mode == "single" {
-                    1usize
-                } else if cfg.mode == "batch" {
-                    cfg.batch_size as usize
-                } else {
-                    usize::MAX
-                };
                 let prev_pending = self.state.lock().unwrap().data.pending_create.clone();
                 let mut list = browser.sync().await?;
                 self.accept_list(&list)?;
@@ -1926,21 +2138,84 @@ impl IcloudAccountWorker {
                     }
                 }
 
+                // 同步后依据云端实时邮箱总数与单账号邮箱上限计算本轮实际可申请上限（如上限 750、已有 747、每轮 5 -> 本轮最多申请 3 个）
+                let global_synced = self.current_global_config();
+                let (initial_cloud_count, live_cfg_start) = {
+                    let st = self.state.lock().unwrap();
+                    (
+                        count_cloud_emails(&st.data.emails),
+                        st.data.effective_config(&global_synced),
+                    )
+                };
+                let base_target = if !automatic || live_cfg_start.mode == "single" {
+                    1usize
+                } else if live_cfg_start.mode == "batch" {
+                    live_cfg_start.batch_size as usize
+                } else {
+                    usize::MAX
+                };
+                let target = match live_cfg_start.max_email_count {
+                    Some(cap) => base_target.min((cap as usize).saturating_sub(initial_cloud_count)),
+                    None => base_target,
+                };
+                if target == 0 {
+                    let cap = live_cfg_start.max_email_count.unwrap_or(0);
+                    if !automatic {
+                        return Err(IcloudError::new(
+                            "cap_reached",
+                            format!(
+                                "同步后云端已有 {initial_cloud_count} 个邮箱，已达到单账号邮箱上限（{cap}），无法继续申请"
+                            ),
+                        ));
+                    }
+                    let cap_now = self.now();
+                    {
+                        let mut st = self.state.lock().unwrap();
+                        st.data.status = "cap_reached".into();
+                        st.data.failures = 0;
+                        st.data.next_run_at = None;
+                        let suffix = if live_cfg_start.enabled {
+                            "，自动申请已暂停，删除邮箱回落后自动恢复"
+                        } else {
+                            ""
+                        };
+                        record_history(
+                            &mut st.data,
+                            cap_now,
+                            "round",
+                            "ok",
+                            &format!(
+                                "同步后云端已有 {initial_cloud_count} 个邮箱，已达单账号邮箱上限（{cap}）{suffix}"
+                            ),
+                        );
+                    }
+                    return Ok(json!({
+                        "ok": true,
+                        "count": 0,
+                        "capReached": true,
+                    }));
+                }
+
                 let mut last_email: Option<String> = None;
                 let mut consecutive_unconfirmed: usize = 0;
                 let mut unconfirmed_total: usize = 0;
                 let loop_res: Result<(), IcloudError> = async {
                     while count < target {
                         let loop_now = self.now();
-                        {
+                        let loop_global = self.current_global_config();
+                        let (loop_stored, loop_cfg) = {
                             let st = self.state.lock().unwrap();
-                            if self.stopping.load(Ordering::SeqCst)
-                                || (automatic && !st.data.parsed_config().enabled)
-                            {
+                            let s = st.data.parsed_config();
+                            let e = s.resolve(&loop_global);
+                            if self.stopping.load(Ordering::SeqCst) || (automatic && !e.enabled) {
+                                break;
+                            }
+                            if is_email_cap_reached(&st.data.emails, e.max_email_count) {
                                 break;
                             }
                             if !immediate {
-                                let allowed_at = next_allowed_create(&st.data, loop_now);
+                                let allowed_at =
+                                    next_allowed_create_with_mode(&st.data, &e.mode, loop_now);
                                 if allowed_at > loop_now {
                                     return Err(IcloudError::with_retry_at(
                                         "rate_limit",
@@ -1948,7 +2223,7 @@ impl IcloudAccountWorker {
                                         Some(allowed_at),
                                     ));
                                 }
-                                if cfg.mode != "until_limit" {
+                                if e.mode != "until_limit" {
                                     let mut recent: Vec<i64> = list
                                         .emails
                                         .iter()
@@ -1966,7 +2241,8 @@ impl IcloudAccountWorker {
                                     }
                                 }
                             }
-                        }
+                            (s, e)
+                        };
 
                         {
                             let mut st = self.state.lock().unwrap();
@@ -2013,7 +2289,7 @@ impl IcloudAccountWorker {
                             });
 
                         let mut creation_error: Option<IcloudError> = None;
-                        match browser.create(cfg.clone(), before_submit).await {
+                        match browser.create(loop_stored, before_submit).await {
                             Ok(created_email) => {
                                 *candidate_slot.lock().unwrap() = Some(created_email);
                                 if let Some(ref mut pc) =
@@ -2219,7 +2495,7 @@ impl IcloudAccountWorker {
                             let mut st = self.state.lock().unwrap();
                             st.data.failures = 0;
                             st.data.cooldown_until = None;
-                            if automatic && cfg.mode != "single" {
+                            if automatic && loop_cfg.mode != "single" {
                                 let suffix = if target == usize::MAX {
                                     String::new()
                                 } else {
@@ -2240,6 +2516,8 @@ impl IcloudAccountWorker {
                 }
                 .await;
 
+                let _ = (&stored_cfg, &cfg);
+
                 if let Err(err) = loop_res {
                     let has_pending = self.state.lock().unwrap().data.pending_create.is_some();
                     if automatic
@@ -2248,26 +2526,44 @@ impl IcloudAccountWorker {
                     {
                         self.record_failure("create", &err);
                         let now_end = self.now();
+                        let global_end = self.current_global_config();
                         {
                             let mut st = self.state.lock().unwrap();
-                            let enabled_now = st.data.parsed_config().enabled;
-                            let suffix = if enabled_now {
-                                "，冷却后自动继续"
-                            } else {
-                                "，自动申请已停止"
-                            };
+                            let cur_cfg = st.data.effective_config(&global_end);
+                            let hit_cap = is_email_cap_reached(&st.data.emails, cur_cfg.max_email_count);
                             let unconf_note = if unconfirmed_total > 0 {
                                 format!("（另有 {unconfirmed_total} 次提交未在云端确认，已记入待观察）")
                             } else {
                                 String::new()
                             };
-                            record_history(
-                                &mut st.data,
-                                now_end,
-                                "round",
-                                "cooldown",
-                                &format!("本轮已申请 {count} 个邮箱{unconf_note}，已达到申请限额{suffix}"),
-                            );
+                            if hit_cap {
+                                let cur_cloud = count_cloud_emails(&st.data.emails);
+                                let cap = cur_cfg.max_email_count.unwrap_or(0);
+                                st.data.status = "cap_reached".into();
+                                st.data.next_run_at = None;
+                                record_history(
+                                    &mut st.data,
+                                    now_end,
+                                    "round",
+                                    "ok",
+                                    &format!(
+                                        "本轮已申请 {count} 个邮箱{unconf_note}，当前已达单账号邮箱上限（{cur_cloud} / {cap}），自动申请已暂停"
+                                    ),
+                                );
+                            } else {
+                                let suffix = if cur_cfg.enabled {
+                                    "，冷却后自动继续"
+                                } else {
+                                    "，自动申请已停止"
+                                };
+                                record_history(
+                                    &mut st.data,
+                                    now_end,
+                                    "round",
+                                    "cooldown",
+                                    &format!("本轮已申请 {count} 个邮箱{unconf_note}，已达到申请限额{suffix}"),
+                                );
+                            }
                         }
                         return Ok(json!({
                             "ok": true,
@@ -2280,27 +2576,52 @@ impl IcloudAccountWorker {
                 }
 
                 let now_end = self.now();
+                let global_end = self.current_global_config();
+                let cap_reached_now;
                 {
                     let mut st = self.state.lock().unwrap();
-                    let cur_cfg = st.data.parsed_config();
-                    st.data.status = "idle".into();
+                    let cur_cfg = st.data.effective_config(&global_end);
+                    let cur_cloud = count_cloud_emails(&st.data.emails);
+                    cap_reached_now = is_email_cap_reached(&st.data.emails, cur_cfg.max_email_count);
+                    st.data.status = if cap_reached_now {
+                        "cap_reached".into()
+                    } else {
+                        "idle".into()
+                    };
                     st.data.failures = 0;
                     st.data.cooldown_until = None;
-                    st.data.next_run_at = if cur_cfg.enabled {
+                    st.data.next_run_at = if !cap_reached_now && cur_cfg.enabled {
                         Some(now_end + i64::from(cur_cfg.interval_minutes) * 60_000)
                     } else {
                         None
                     };
-                    if automatic && (cur_cfg.mode != "single" || unconfirmed_total > 0) {
+                    let unconf_note = if unconfirmed_total > 0 {
+                        format!("（另有 {unconfirmed_total} 次提交未在云端确认，已记入待观察）")
+                    } else {
+                        String::new()
+                    };
+                    if cap_reached_now {
+                        let cap = cur_cfg.max_email_count.unwrap_or(0);
+                        let suffix = if cur_cfg.enabled {
+                            "，自动申请已暂停，删除邮箱回落后自动恢复"
+                        } else {
+                            ""
+                        };
+                        let action = if automatic { "round" } else { "create" };
+                        record_history(
+                            &mut st.data,
+                            now_end,
+                            action,
+                            "ok",
+                            &format!(
+                                "已申请 {count} 个邮箱{unconf_note}，当前已达单账号邮箱上限（{cur_cloud} / {cap}）{suffix}"
+                            ),
+                        );
+                    } else if automatic && (cur_cfg.mode != "single" || unconfirmed_total > 0) {
                         let suffix = if cur_cfg.enabled {
                             ""
                         } else {
                             "，自动申请已停止"
-                        };
-                        let unconf_note = if unconfirmed_total > 0 {
-                            format!("（另有 {unconfirmed_total} 次提交未在云端确认，已记入待观察）")
-                        } else {
-                            String::new()
                         };
                         record_history(
                             &mut st.data,
@@ -2315,6 +2636,7 @@ impl IcloudAccountWorker {
                     "ok": true,
                     "email": last_email,
                     "count": count,
+                    "capReached": cap_reached_now,
                     "unconfirmed": unconfirmed_total,
                 }))
             }
@@ -2335,10 +2657,16 @@ impl IcloudAccountWorker {
         }
         {
             let now_done = self.now();
+            let global_done = self.current_global_config();
             let mut st = self.state.lock().unwrap();
-            if !deferred && st.data.pending_create.is_none() {
-                let cfg = st.data.parsed_config();
-                if immediate && count == 0 {
+            if !deferred && !has_pending_reconcile(&st.data) {
+                let cfg = st.data.effective_config(&global_done);
+                if is_email_cap_reached(&st.data.emails, cfg.max_email_count) {
+                    if !is_needs_login(&st.data) && st.data.status != "paused" {
+                        st.data.status = "cap_reached".into();
+                    }
+                    st.data.next_run_at = None;
+                } else if immediate && count == 0 {
                     st.data.cooldown_until = prev_cooldown;
                     st.data.attempts = prev_attempts;
                     st.data.next_run_at = if can_auto_schedule(&st.data, &cfg) {
@@ -2470,15 +2798,16 @@ impl IcloudAccountWorker {
         drop(_sync_flag);
 
         let now = self.now();
+        let global = self.current_global_config();
         {
             let mut st = self.state.lock().unwrap();
             let prev_snapshot = st.data.clone();
-            if let Err(err) = Self::apply_list_to_data(&mut st.data, &list, now, true) {
+            if let Err(err) = Self::apply_list_to_data(&mut st.data, &list, &global, now, true) {
                 st.data = prev_snapshot;
                 return Err(err);
             }
             st.data.filter_out_recent_deleted(&mut list.emails);
-            reconcile_pending_after_sync(&mut st.data, list.emails.len(), now);
+            reconcile_pending_after_sync(&mut st.data, list.emails.len(), &global, now);
             st.data.status = "deleting".into();
             if let Some(total_count) = record_start_count {
                 record_history(
@@ -3027,13 +3356,18 @@ impl IcloudAccountWorker {
                     addresses.len()
                 );
                 let now = self.now();
+                let global = self.current_global_config();
                 {
                     let mut st = self.state.lock().unwrap();
-                    st.data.status = if st.data.cooldown_until.unwrap_or(0) > now {
-                        "cooldown".into()
-                    } else {
-                        "idle".into()
-                    };
+                    let cfg = st.data.effective_config(&global);
+                    st.data.status = resolve_resting_status(&st.data, &cfg, now);
+                    if can_auto_schedule(&st.data, &cfg) && st.data.next_run_at.is_none() {
+                        st.data.next_run_at = Some(compute_next_schedule_at(&st.data, &cfg, now));
+                    } else if !can_auto_schedule(&st.data, &cfg)
+                        && !can_auto_reconcile(&st.data, &cfg)
+                    {
+                        st.data.next_run_at = None;
+                    }
                     st.data.failures = 0;
                     record_history(&mut st.data, now, "delete", "cancelled", &cancel_msg);
                 }
@@ -3979,15 +4313,19 @@ impl IcloudAccountWorker {
                     .collect();
 
                 let now_done = self.now();
+                let global_done = self.current_global_config();
                 {
                     let mut st = self.state.lock().unwrap();
-                    st.data.status = if has_pending_reconcile(&st.data) {
-                        "uncertain".into()
-                    } else if st.data.cooldown_until.unwrap_or(0) > now_done {
-                        "cooldown".into()
-                    } else {
-                        "idle".into()
-                    };
+                    let cfg = st.data.effective_config(&global_done);
+                    st.data.status = resolve_resting_status(&st.data, &cfg, now_done);
+                    if can_auto_schedule(&st.data, &cfg) && st.data.next_run_at.is_none() {
+                        st.data.next_run_at =
+                            Some(compute_next_schedule_at(&st.data, &cfg, now_done));
+                    } else if !can_auto_schedule(&st.data, &cfg)
+                        && !can_auto_reconcile(&st.data, &cfg)
+                    {
+                        st.data.next_run_at = None;
+                    }
                     st.data.failures = 0;
                 }
 
@@ -4077,15 +4415,17 @@ impl IcloudAccountWorker {
         .await;
 
         {
+            let now_final = self.now();
+            let global_final = self.current_global_config();
             let mut st = self.state.lock().unwrap();
+            let cfg = st.data.effective_config(&global_final);
             if st.data.status == "deleting" {
-                st.data.status = if has_pending_reconcile(&st.data) {
-                    "uncertain".into()
-                } else if st.data.cooldown_until.unwrap_or(0) > self.now() {
-                    "cooldown".into()
-                } else {
-                    "idle".into()
-                };
+                st.data.status = resolve_resting_status(&st.data, &cfg, now_final);
+            }
+            if can_auto_schedule(&st.data, &cfg) && st.data.next_run_at.is_none() {
+                st.data.next_run_at = Some(compute_next_schedule_at(&st.data, &cfg, now_final));
+            } else if !can_auto_schedule(&st.data, &cfg) && !can_auto_reconcile(&st.data, &cfg) {
+                st.data.next_run_at = None;
             }
             st.active_delete = None;
         }
@@ -4330,6 +4670,7 @@ pub struct IcloudMultiManager {
     browser_factory: AccountBrowserFactoryFn,
     background_semaphore: Arc<Semaphore>,
     delete_concurrency: usize,
+    global_config: Arc<Mutex<IcloudGlobalConfig>>,
     workers: Arc<Mutex<BTreeMap<String, Arc<IcloudAccountWorker>>>>,
     // 桌面端可能在没有 Tokio 上下文的同步线程新增账号，调度统一使用后台服务的运行时。
     scheduler_handle: OnceLock<Handle>,
@@ -4368,14 +4709,34 @@ impl IcloudMultiManager {
             });
 
         let now = (clock)();
-        let rows = match options.repo.lock() {
+        let (rows, loaded_global) = match options.repo.lock() {
             Ok(repo) => {
                 let _ = repo.migrate_legacy_icloud_state_if_needed(now);
-                repo.list_icloud_accounts().unwrap_or_default()
+                let rows = repo.list_icloud_accounts().unwrap_or_default();
+                let loaded_global = repo
+                    .get_icloud_global_config()
+                    .ok()
+                    .flatten()
+                    .map(|row| IcloudGlobalConfig {
+                        mode: if matches!(row.mode.as_str(), "single" | "batch" | "until_limit") {
+                            row.mode
+                        } else {
+                            IcloudGlobalConfig::default().mode
+                        },
+                        batch_size: row.batch_size.clamp(1, 5),
+                        interval_minutes: row.interval_minutes.clamp(1, 1440),
+                        max_email_count: row
+                            .max_email_count
+                            .filter(|&v| v >= 1)
+                            .map(|v| v.min(MAX_ICLOUD_EMAIL_CAP)),
+                    })
+                    .unwrap_or_default();
+                (rows, loaded_global)
             }
-            Err(_) => Vec::new(),
+            Err(_) => (Vec::new(), IcloudGlobalConfig::default()),
         };
 
+        let global_config = Arc::new(Mutex::new(loaded_global));
         let workers: Arc<Mutex<BTreeMap<String, Arc<IcloudAccountWorker>>>> =
             Arc::new(Mutex::new(BTreeMap::new()));
         let mgr = Arc::new(Self {
@@ -4389,6 +4750,7 @@ impl IcloudMultiManager {
             browser_factory,
             background_semaphore,
             delete_concurrency,
+            global_config,
             workers,
             scheduler_handle: OnceLock::new(),
             draining: Arc::new(AtomicBool::new(false)),
@@ -4438,6 +4800,7 @@ impl IcloudMultiManager {
             events_tx: self.events_tx.clone(),
             data_dir: self.data_dir.clone(),
             endpoints: self.endpoints.clone(),
+            global_config: Some(Arc::clone(&self.global_config)),
             background_semaphore: Some(Arc::clone(&self.background_semaphore)),
             on_changed: Some(on_changed),
             clock: Some(Arc::clone(&self.clock)),
@@ -4473,8 +4836,54 @@ impl IcloudMultiManager {
         (self.clock)()
     }
 
+    pub fn global_config(&self) -> IcloudGlobalConfigDto {
+        self.global_config.lock().unwrap().to_dto()
+    }
+
     pub fn overview(&self) -> IcloudOverviewDto {
-        build_overview(&self.workers)
+        build_overview(&self.workers, &self.global_config)
+    }
+
+    /// 保存全局 iCloud 申请配置；若 `apply_to_all_accounts` 为 true，则同时清空所有账号的策略覆盖，使全部账号沿用全局。
+    pub fn save_global_config(
+        &self,
+        raw_input: &Value,
+        apply_to_all_accounts: bool,
+    ) -> Result<IcloudOverviewDto, CoreError> {
+        self.ensure_not_draining()?;
+        let prev_global = self.global_config.lock().unwrap().clone();
+        let next_global = validate_icloud_global_config(raw_input, Some(&prev_global))?;
+        let now = self.now();
+        {
+            let repo = self
+                .repo
+                .lock()
+                .map_err(|_| CoreError::internal("存储锁已损坏，无法保存 iCloud 全局配置"))?;
+            repo.save_icloud_global_config(&IcloudGlobalConfigRow {
+                mode: next_global.mode.clone(),
+                batch_size: next_global.batch_size,
+                interval_minutes: next_global.interval_minutes,
+                max_email_count: next_global.max_email_count,
+                updated_at: now,
+            })?;
+        }
+        *self.global_config.lock().unwrap() = next_global.clone();
+
+        let mut first_err: Option<CoreError> = None;
+        for worker in self.sorted_workers() {
+            if let Err(err) =
+                worker.sync_with_global_config(&prev_global, &next_global, apply_to_all_accounts)
+            {
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+            }
+        }
+        self.emit_changed();
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+        Ok(self.overview())
     }
 
     pub fn account_state(&self, account_id: &str) -> Result<IcloudAccountStateDto, CoreError> {
@@ -6273,12 +6682,17 @@ fn sorted_workers_snapshot(
 
 fn build_overview(
     workers: &Arc<Mutex<BTreeMap<String, Arc<IcloudAccountWorker>>>>,
+    global_config: &Arc<Mutex<IcloudGlobalConfig>>,
 ) -> IcloudOverviewDto {
     let accounts = sorted_workers_snapshot(workers)
         .into_iter()
         .map(|w| w.state())
         .collect();
-    IcloudOverviewDto { accounts }
+    let global_config = global_config.lock().unwrap().to_dto();
+    IcloudOverviewDto {
+        accounts,
+        global_config,
+    }
 }
 
 fn is_reparse_or_symlink(meta: &std::fs::Metadata) -> bool {
@@ -6348,18 +6762,43 @@ fn clear_expired_cooldown(data: &mut IcloudStoredData, now: i64) {
     }
 }
 
-fn can_auto_reconcile(data: &IcloudStoredData, cfg: &IcloudStoredConfig) -> bool {
+fn resolve_resting_status(
+    data: &IcloudStoredData,
+    cfg: &IcloudEffectiveConfig,
+    now: i64,
+) -> String {
+    if data.account_key.is_none() {
+        "not_logged_in".into()
+    } else if has_pending_reconcile(data) {
+        "uncertain".into()
+    } else if is_email_cap_reached(&data.emails, cfg.max_email_count) {
+        "cap_reached".into()
+    } else if data.cooldown_until.unwrap_or(0) > now {
+        "cooldown".into()
+    } else {
+        "idle".into()
+    }
+}
+
+fn can_auto_reconcile(data: &IcloudStoredData, cfg: &IcloudEffectiveConfig) -> bool {
     cfg.enabled
         && !is_needs_login(data)
         && has_pending_reconcile(data)
         && data.next_run_at.is_some()
 }
 
-fn can_auto_schedule(data: &IcloudStoredData, cfg: &IcloudStoredConfig) -> bool {
-    cfg.enabled && !is_needs_login(data) && !has_pending_reconcile(data)
+fn can_auto_schedule(data: &IcloudStoredData, cfg: &IcloudEffectiveConfig) -> bool {
+    cfg.enabled
+        && !is_needs_login(data)
+        && !has_pending_reconcile(data)
+        && !is_email_cap_reached(&data.emails, cfg.max_email_count)
 }
 
-fn compute_next_reconcile_at(data: &IcloudStoredData, cfg: &IcloudStoredConfig, now: i64) -> i64 {
+fn compute_next_reconcile_at(
+    data: &IcloudStoredData,
+    cfg: &IcloudEffectiveConfig,
+    now: i64,
+) -> i64 {
     let shift = data.failures.max(1).saturating_sub(1).min(3);
     let retry_minutes = (5u32 << shift).min(cfg.interval_minutes);
     data.cooldown_until
@@ -6367,8 +6806,13 @@ fn compute_next_reconcile_at(data: &IcloudStoredData, cfg: &IcloudStoredConfig, 
         .max(now + i64::from(retry_minutes) * 60_000)
 }
 
-fn compute_next_schedule_at(data: &IcloudStoredData, cfg: &IcloudStoredConfig, now: i64) -> i64 {
-    (now + i64::from(cfg.interval_minutes) * 60_000).max(next_allowed_create(data, now))
+fn compute_next_schedule_at(
+    data: &IcloudStoredData,
+    cfg: &IcloudEffectiveConfig,
+    now: i64,
+) -> i64 {
+    (now + i64::from(cfg.interval_minutes) * 60_000)
+        .max(next_allowed_create_with_mode(data, &cfg.mode, now))
 }
 
 fn remember_cooldown(data: &mut IcloudStoredData, err: &IcloudError, now: i64) {
@@ -6529,7 +6973,12 @@ async fn acquire_delete_slot_permit(
     }
 }
 
-fn reconcile_pending_after_sync(d: &mut IcloudStoredData, remote_count: usize, now: i64) -> bool {
+fn reconcile_pending_after_sync(
+    d: &mut IcloudStoredData,
+    remote_count: usize,
+    global: &IcloudGlobalConfig,
+    now: i64,
+) -> bool {
     let mut resolved = false;
     if let Some(remaining) = d.pending_delete.take() {
         let msg = format!("邮箱仍在云端：{}，可重新发起删除", remaining.email);
@@ -6547,14 +6996,12 @@ fn reconcile_pending_after_sync(d: &mut IcloudStoredData, remote_count: usize, n
         resolved = true;
     }
     if resolved {
-        d.status = if d.cooldown_until.unwrap_or(0) > now {
-            "cooldown".into()
-        } else {
-            "idle".into()
-        };
-        let cfg = d.parsed_config();
+        let cfg = d.effective_config(global);
+        d.status = resolve_resting_status(d, &cfg, now);
         if can_auto_schedule(d, &cfg) {
             d.next_run_at = Some(compute_next_schedule_at(d, &cfg, now));
+        } else {
+            d.next_run_at = None;
         }
     }
     resolved
@@ -6908,6 +7355,7 @@ mod tests {
             events_tx,
             data_dir: dir,
             endpoints: IcloudEndpointConfig::default(),
+            global_config: None,
             background_semaphore: None,
             on_changed: None,
             clock: Some(clock),
@@ -7212,6 +7660,7 @@ mod tests {
             events_tx,
             data_dir: dir,
             endpoints: IcloudEndpointConfig::default(),
+            global_config: None,
             background_semaphore: None,
             on_changed: None,
             clock: Some(clock),
@@ -7671,6 +8120,7 @@ mod tests {
             events_tx,
             data_dir: dir.clone(),
             endpoints: IcloudEndpointConfig::default(),
+            global_config: None,
             background_semaphore: None,
             on_changed: None,
             clock: Some(clock),
@@ -9359,6 +9809,7 @@ mod tests {
             events_tx: tx_s,
             data_dir: dir_s.clone(),
             endpoints: IcloudEndpointConfig::default(),
+            global_config: None,
             background_semaphore: None,
             on_changed: None,
             clock: Some(clock_standalone),
@@ -10866,6 +11317,427 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["keep@icloud.com"],
             "冷却核对发现已删时必须同步清理本地记录，绝不留下 missing 幽灵项"
+        );
+
+        h.multi.shutdown().await;
+        let _ = std::fs::remove_dir_all(&h.dir);
+    }
+
+    #[tokio::test]
+    async fn global_config_inheritance_overrides_and_apply_to_all_accounts() {
+        let now_val = 1_799_400_000_000i64;
+        let now = Arc::new(AtomicI64::new(now_val));
+        let repo = Arc::new(Mutex::new(
+            KeeperRepository::open_in_memory(Some("global-config-test")).unwrap(),
+        ));
+        let h = make_multi_harness(Arc::clone(&repo), Arc::clone(&now), None);
+
+        // 1. 保存全局配置：batch / 4 个 / 45 分钟 / 上限 750
+        let overview = h
+            .multi
+            .save_global_config(
+                &json!({
+                    "mode": "batch",
+                    "batchSize": 4,
+                    "intervalMinutes": 45,
+                    "maxEmailCount": 750
+                }),
+                false,
+            )
+            .unwrap();
+        assert_eq!(overview.global_config.mode, "batch");
+        assert_eq!(overview.global_config.batch_size, 4);
+        assert_eq!(overview.global_config.interval_minutes, 45);
+        assert_eq!(overview.global_config.max_email_count, Some(750));
+
+        // 2. 新增两个账号，默认均完全沿用全局
+        let acc_a = h.multi.add_account("账号 A").unwrap();
+        let acc_b = h.multi.add_account_with_site("账号 B", Some("global")).unwrap();
+        assert_eq!(acc_a.config.mode.as_deref(), Some("batch"));
+        assert_eq!(acc_a.config.batch_size, Some(4));
+        assert_eq!(acc_a.config.interval_minutes, 45);
+        assert_eq!(acc_a.config.max_email_count, Some(750));
+        assert_eq!(acc_a.config.overrides, Some(Default::default()));
+
+        // 3. 账号 A 单独覆盖间隔为 90 分钟、上限为不限制（0）
+        h.multi
+            .save_config(
+                &acc_a.account_id,
+                &json!({
+                    "enabled": true,
+                    "intervalMinutes": 90,
+                    "maxEmailCount": 0,
+                    "label": "LabelA",
+                    "note": "NoteA",
+                    "networkMode": "direct"
+                }),
+            )
+            .unwrap();
+        let state_a = h.multi.account_state(&acc_a.account_id).unwrap();
+        assert_eq!(state_a.config.mode.as_deref(), Some("batch"));
+        assert_eq!(state_a.config.batch_size, Some(4));
+        assert_eq!(state_a.config.interval_minutes, 90);
+        assert_eq!(state_a.config.max_email_count, None);
+        let ov_a = state_a.config.overrides.unwrap();
+        assert_eq!(ov_a.mode, None);
+        assert_eq!(ov_a.batch_size, None);
+        assert_eq!(ov_a.interval_minutes, Some(90));
+        assert_eq!(ov_a.max_email_count, Some(0));
+
+        // 4. 修改全局配置（不应用到全部账号）：B 跟随变化，A 未覆盖字段跟随、已覆盖字段保持不变
+        h.multi
+            .save_global_config(
+                &json!({
+                    "mode": "batch",
+                    "batchSize": 5,
+                    "intervalMinutes": 60,
+                    "maxEmailCount": 500
+                }),
+                false,
+            )
+            .unwrap();
+        let state_a2 = h.multi.account_state(&acc_a.account_id).unwrap();
+        let state_b2 = h.multi.account_state(&acc_b.account_id).unwrap();
+        assert_eq!(state_a2.config.batch_size, Some(5));
+        assert_eq!(state_a2.config.interval_minutes, 90);
+        assert_eq!(state_a2.config.max_email_count, None);
+        assert_eq!(state_b2.config.batch_size, Some(5));
+        assert_eq!(state_b2.config.interval_minutes, 60);
+        assert_eq!(state_b2.config.max_email_count, Some(500));
+
+        // 5. 一键应用到全部账号：清空 A 的策略覆盖，同时保留 A 的 label/note 和 B 的 site
+        let after_apply = h
+            .multi
+            .save_global_config(
+                &json!({
+                    "mode": "single",
+                    "batchSize": 3,
+                    "intervalMinutes": 30,
+                    "maxEmailCount": 700
+                }),
+                true,
+            )
+            .unwrap();
+        let final_a = after_apply
+            .accounts
+            .iter()
+            .find(|a| a.account_id == acc_a.account_id)
+            .unwrap();
+        let final_b = after_apply
+            .accounts
+            .iter()
+            .find(|a| a.account_id == acc_b.account_id)
+            .unwrap();
+        assert_eq!(final_a.config.mode.as_deref(), Some("single"));
+        assert_eq!(final_a.config.interval_minutes, 30);
+        assert_eq!(final_a.config.max_email_count, Some(700));
+        assert_eq!(final_a.config.overrides, Some(Default::default()));
+        assert_eq!(final_a.config.label, "LabelA");
+        assert_eq!(final_a.config.note, "NoteA");
+        assert_eq!(final_b.config.site.as_deref(), Some("global"));
+
+        // 6. 重建管理器验证全局配置从 SQLite 持久恢复
+        h.multi.shutdown().await;
+        let h2 = make_multi_harness(Arc::clone(&repo), Arc::clone(&now), None);
+        let reloaded = h2.multi.overview();
+        assert_eq!(reloaded.global_config.mode, "single");
+        assert_eq!(reloaded.global_config.batch_size, 3);
+        assert_eq!(reloaded.global_config.interval_minutes, 30);
+        assert_eq!(reloaded.global_config.max_email_count, Some(700));
+        h2.multi.shutdown().await;
+        let _ = std::fs::remove_dir_all(&h.dir);
+        let _ = std::fs::remove_dir_all(&h2.dir);
+    }
+
+    #[tokio::test]
+    async fn max_email_count_truncates_batch_blocks_manual_and_resumes_after_delete_or_raise() {
+        let now_val = 1_799_500_000_000i64;
+        let now = Arc::new(AtomicI64::new(now_val));
+        let repo = Arc::new(Mutex::new(
+            KeeperRepository::open_in_memory(Some("max-email-cap-test")).unwrap(),
+        ));
+        let h = make_multi_harness(Arc::clone(&repo), Arc::clone(&now), None);
+
+        // 全局设置：每轮 5 个、间隔 60 分钟、单账号邮箱上限 10 个
+        h.multi
+            .save_global_config(
+                &json!({
+                    "mode": "batch",
+                    "batchSize": 5,
+                    "intervalMinutes": 60,
+                    "maxEmailCount": 10
+                }),
+                false,
+            )
+            .unwrap();
+
+        let acc = h.multi.add_account("上限测试号").unwrap();
+        let mk_email = |id: &str, email: &str, remote_state: &str| IcloudEmailDto {
+            id: id.into(),
+            email: email.into(),
+            label: "G".into(),
+            cloud_note: String::new(),
+            local_note: String::new(),
+            usage: "unused".into(),
+            remote_state: remote_state.into(),
+            created_at: ms_to_iso(Some(now_val - 2 * HOUR_MS)).unwrap(),
+        };
+
+        // 远端共 7 个（6 个 active + 1 个 inactive）；额外先同步一个稍后在云端消失变为 missing 的邮箱，验证 missing 不计入上限
+        let initial_remote = vec![
+            mk_email("e1", "e1@icloud.com", "active"),
+            mk_email("e2", "e2@icloud.com", "active"),
+            mk_email("e3", "e3@icloud.com", "active"),
+            mk_email("e4", "e4@icloud.com", "active"),
+            mk_email("e5", "e5@icloud.com", "active"),
+            mk_email("e6", "e6@icloud.com", "active"),
+            mk_email("e7", "e7@icloud.com", "inactive"),
+            mk_email("e-gone", "gone@icloud.com", "active"),
+        ];
+        {
+            let remote = MockRemote::new("key-cap-1", initial_remote);
+            h.remotes
+                .lock()
+                .unwrap()
+                .insert(acc.account_id.clone(), Arc::new(Mutex::new(remote)));
+        }
+        h.multi.sync(&acc.account_id, None).await.unwrap();
+        // e-gone 从云端消失 -> 本地变为 missing（本地共 8 条，但云端现存仅 7 条）
+        {
+            let remotes = h.remotes.lock().unwrap();
+            let mut r = remotes.get(&acc.account_id).unwrap().lock().unwrap();
+            r.emails.retain(|e| e.id != "e-gone");
+        }
+        h.multi.sync(&acc.account_id, None).await.unwrap();
+        let synced = h.multi.account_state(&acc.account_id).unwrap();
+        assert_eq!(synced.emails.len(), 8);
+        assert_eq!(count_cloud_emails(&synced.emails), 7);
+        assert_eq!(synced.status, "idle");
+
+        // 1. 本轮设置每轮 5 个，但距上限 10 仅差 3 个 -> 本轮精确申请 3 个后停手，并转入 cap_reached（enabled 仍保持 true）
+        let run_res = h.multi.run_now(&acc.account_id, None).await.unwrap();
+        assert_eq!(run_res["count"], 3);
+        assert_eq!(run_res["capReached"], true);
+        let at_cap = h.multi.account_state(&acc.account_id).unwrap();
+        assert_eq!(count_cloud_emails(&at_cap.emails), 10);
+        assert_eq!(at_cap.status, "cap_reached");
+        assert!(at_cap.config.enabled);
+        assert!(at_cap.next_run_at.is_none());
+
+        // 2. 达到上限后：tick 不再拉起浏览器，手动 create 与 run_now 均被拦截
+        let launches_at_cap = h
+            .remotes
+            .lock()
+            .unwrap()
+            .get(&acc.account_id)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .launches;
+        h.multi.tick_account(&acc.account_id).await.unwrap();
+        assert_eq!(
+            h.remotes
+                .lock()
+                .unwrap()
+                .get(&acc.account_id)
+                .unwrap()
+                .lock()
+                .unwrap()
+                .launches,
+            launches_at_cap,
+            "已达上限时定时调度不得拉起浏览器"
+        );
+        let manual_err = h.multi.create(&acc.account_id, None).await.unwrap_err();
+        assert_eq!(manual_err.code, codes::VALIDATION_FAILED);
+        assert!(manual_err.message.contains("单账号邮箱上限"));
+        let run_now_err = h.multi.run_now(&acc.account_id, None).await.unwrap_err();
+        assert_eq!(run_now_err.code, codes::VALIDATION_FAILED);
+        assert_eq!(
+            h.remotes
+                .lock()
+                .unwrap()
+                .get(&acc.account_id)
+                .unwrap()
+                .lock()
+                .unwrap()
+                .launches,
+            launches_at_cap
+        );
+
+        // 3. 删除 1 个邮箱（云端 10 -> 9）：自动退出 cap_reached 回到 idle 并重新排期
+        let del_res = h
+            .multi
+            .delete(&["e1@icloud.com".into()], Some(false), None, None)
+            .await
+            .unwrap();
+        assert_eq!(del_res["count"], 1);
+        let after_del = h.multi.account_state(&acc.account_id).unwrap();
+        assert_eq!(count_cloud_emails(&after_del.emails), 9);
+        assert_eq!(after_del.status, "idle");
+        assert!(
+            after_del.next_run_at.is_some(),
+            "删除邮箱回落后应自动恢复排期"
+        );
+
+        // 4. 切换为 until_limit 模式并执行一轮：即使未命中服务端限额，到达上限 10 也只申请 1 个即停
+        h.multi
+            .save_global_config(
+                &json!({
+                    "mode": "until_limit",
+                    "batchSize": 5,
+                    "intervalMinutes": 60,
+                    "maxEmailCount": 10
+                }),
+                false,
+            )
+            .unwrap();
+        let ul_res = h.multi.run_now(&acc.account_id, None).await.unwrap();
+        assert_eq!(ul_res["count"], 1);
+        assert_eq!(ul_res["capReached"], true);
+        let at_cap2 = h.multi.account_state(&acc.account_id).unwrap();
+        assert_eq!(at_cap2.status, "cap_reached");
+        assert!(at_cap2.next_run_at.is_none());
+
+        // 5. 调高全局上限（10 -> 12）：立即自动退出 cap_reached 并恢复排期
+        h.multi
+            .save_global_config(
+                &json!({
+                    "mode": "until_limit",
+                    "batchSize": 5,
+                    "intervalMinutes": 60,
+                    "maxEmailCount": 12
+                }),
+                false,
+            )
+            .unwrap();
+        let after_raise = h.multi.account_state(&acc.account_id).unwrap();
+        assert_eq!(after_raise.status, "idle");
+        assert!(
+            after_raise.next_run_at.is_some(),
+            "调高全局上限后应自动恢复排期"
+        );
+
+        h.multi.shutdown().await;
+        let _ = std::fs::remove_dir_all(&h.dir);
+    }
+
+    #[tokio::test]
+    async fn cap_checks_preserve_needs_login_paused_and_pending_delete_states() {
+        let now_val = 1_799_600_000_000i64;
+        let now = Arc::new(AtomicI64::new(now_val));
+        let repo = Arc::new(Mutex::new(
+            KeeperRepository::open_in_memory(Some("cap-precedence-test")).unwrap(),
+        ));
+        let h = make_multi_harness(Arc::clone(&repo), Arc::clone(&now), None);
+
+        let acc_login = h.multi.add_account("待登录号").unwrap();
+        let acc_paused = h.multi.add_account("已暂停号").unwrap();
+        let acc_pending_del = h.multi.add_account("待核对删号").unwrap();
+
+        let mk_email = |id: &str, email: &str| IcloudEmailDto {
+            id: id.into(),
+            email: email.into(),
+            label: "G".into(),
+            cloud_note: String::new(),
+            local_note: String::new(),
+            usage: "unused".into(),
+            remote_state: "active".into(),
+            created_at: ms_to_iso(Some(now_val - HOUR_MS)).unwrap(),
+        };
+
+        // 1. 准备 3 个账号均已有 2 个云端邮箱，但分别处于 needs_login / paused / pending_delete 状态
+        for (acc_id, key) in [
+            (&acc_login.account_id, "key-login"),
+            (&acc_paused.account_id, "key-paused"),
+            (&acc_pending_del.account_id, "key-del"),
+        ] {
+            let remote = MockRemote::new(
+                key,
+                vec![
+                    mk_email("e1", &format!("{key}-1@icloud.com")),
+                    mk_email("e2", &format!("{key}-2@icloud.com")),
+                ],
+            );
+            h.remotes
+                .lock()
+                .unwrap()
+                .insert(acc_id.clone(), Arc::new(Mutex::new(remote)));
+            h.multi.sync(acc_id, None).await.unwrap();
+        }
+
+        // 将 acc_login 置为 needs_login，acc_paused 置为 paused，acc_pending_del 置为 pending_delete (uncertain)
+        {
+            let w_login = h.multi.get_worker(&acc_login.account_id).unwrap();
+            let mut st = w_login.state.lock().unwrap();
+            st.data.status = "needs_login".into();
+            st.data.next_run_at = None;
+        }
+        {
+            let w_paused = h.multi.get_worker(&acc_paused.account_id).unwrap();
+            let mut st = w_paused.state.lock().unwrap();
+            st.data.status = "paused".into();
+            st.data.next_run_at = None;
+        }
+        {
+            let w_del = h.multi.get_worker(&acc_pending_del.account_id).unwrap();
+            let mut st = w_del.state.lock().unwrap();
+            st.data.status = "uncertain".into();
+            st.data.pending_delete = Some(PendingDeleteIntent {
+                id: "e1".into(),
+                email: "key-del-1@icloud.com".into(),
+            });
+            st.data.next_run_at = Some(now_val + 5 * 60_000);
+        }
+
+        // 2. 下调全局上限为 2 并应用到全部账号：三者状态均不得被覆盖为 cap_reached
+        h.multi
+            .save_global_config(
+                &json!({
+                    "mode": "batch",
+                    "batchSize": 5,
+                    "intervalMinutes": 60,
+                    "maxEmailCount": 2
+                }),
+                true,
+            )
+            .unwrap();
+        assert_eq!(
+            h.multi.account_state(&acc_login.account_id).unwrap().status,
+            "needs_login"
+        );
+        assert_eq!(
+            h.multi.account_state(&acc_paused.account_id).unwrap().status,
+            "paused"
+        );
+        let del_state = h.multi.account_state(&acc_pending_del.account_id).unwrap();
+        assert_eq!(del_state.status, "uncertain");
+        assert!(
+            del_state.next_run_at.is_some(),
+            "pending_delete 的自动核对排期不应被全局上限同步抹除"
+        );
+
+        // 3. 对 pending_delete 账号调用 create() 必须优先报删除待核对错误，且不覆写 uncertain
+        let err_del = h.multi.create(&acc_pending_del.account_id, None).await.unwrap_err();
+        assert!(err_del.message.contains("删除结果待核对"));
+        assert_eq!(
+            h.multi
+                .account_state(&acc_pending_del.account_id)
+                .unwrap()
+                .status,
+            "uncertain"
+        );
+
+        // 4. 对 needs_login 账号（远端返回 auth 错误）调用 create()，不得因本地缓存 >= 上限而把 needs_login 覆盖成 cap_reached
+        {
+            let remotes = h.remotes.lock().unwrap();
+            let mut r = remotes.get(&acc_login.account_id).unwrap().lock().unwrap();
+            r.sync_error = Some(IcloudError::new("auth", "iCloud 登录已失效"));
+        }
+        let err_login = h.multi.create(&acc_login.account_id, None).await.unwrap_err();
+        assert!(err_login.message.contains("登录已失效"));
+        assert_eq!(
+            h.multi.account_state(&acc_login.account_id).unwrap().status,
+            "needs_login"
         );
 
         h.multi.shutdown().await;

@@ -662,12 +662,45 @@ export type ProxyNodeTestedPayload =
     };
 
 export type IcloudSite = "cn" | "global";
+export type IcloudApplyMode = "single" | "batch" | "until_limit";
+
+export interface IcloudGlobalConfig {
+  mode: IcloudApplyMode;
+  batchSize: number;
+  intervalMinutes: number;
+  maxEmailCount: number | null;
+}
+
+export interface IcloudConfigOverrides {
+  mode?: IcloudApplyMode;
+  batchSize?: number;
+  intervalMinutes?: number;
+  /** undefined/null = 沿用全局；0 = 单独设为不限制；>=1 = 单账号上限 */
+  maxEmailCount?: number;
+}
 
 export interface IcloudConfig {
   enabled: boolean;
-  mode?: "single" | "batch" | "until_limit";
+  mode?: IcloudApplyMode;
   batchSize?: number;
   intervalMinutes: number;
+  /** null/undefined = 不限制；>=1 = 生效的单账号邮箱上限 */
+  maxEmailCount?: number | null;
+  overrides?: IcloudConfigOverrides;
+  label: string;
+  note: string;
+  networkMode: "direct" | "inherit" | "system";
+  proxyId?: string | null;
+  site?: IcloudSite;
+}
+
+export interface IcloudConfigSavePayload {
+  enabled: boolean;
+  mode?: IcloudApplyMode | null;
+  batchSize?: number | null;
+  intervalMinutes?: number | null;
+  /** null = 沿用全局；0 = 单独设为不限制；>=1 = 单账号上限 */
+  maxEmailCount?: number | null;
   label: string;
   note: string;
   networkMode: "direct" | "inherit" | "system";
@@ -699,6 +732,7 @@ export type IcloudAccountStatus =
   | "running"
   | "deleting"
   | "cooldown"
+  | "cap_reached"
   | "needs_login"
   | "paused"
   | "uncertain";
@@ -727,6 +761,7 @@ export interface IcloudAccountState extends IcloudState {
 
 export interface IcloudOverviewState {
   accounts: IcloudAccountState[];
+  globalConfig?: IcloudGlobalConfig;
 }
 
 export interface IcloudAccountCreateParams {
@@ -751,7 +786,12 @@ export interface IcloudAccountTargetParams {
 
 export interface IcloudSaveConfigParams {
   accountId: string;
-  config: IcloudConfig;
+  config: IcloudConfigSavePayload;
+}
+
+export interface IcloudSaveGlobalConfigParams {
+  config: IcloudGlobalConfig;
+  applyToAllAccounts?: boolean;
 }
 
 export interface IcloudDeleteParams {
@@ -1373,6 +1413,7 @@ export interface IpcMethodContracts {
   "icloud.renameAccount": { params: IcloudAccountRenameParams; result: IcloudOverviewState };
   "icloud.removeAccount": { params: IcloudAccountRemoveParams; result: IcloudOverviewState };
   "icloud.saveConfig": { params: IcloudSaveConfigParams; result: IcloudOverviewState };
+  "icloud.saveGlobalConfig": { params: IcloudSaveGlobalConfigParams; result: IcloudOverviewState };
   "icloud.open": { params: IcloudAccountTargetParams; result: Operation };
   "icloud.close": { params: IcloudAccountTargetParams; result: Operation };
   "icloud.sync": { params: IcloudAccountTargetParams; result: Operation };

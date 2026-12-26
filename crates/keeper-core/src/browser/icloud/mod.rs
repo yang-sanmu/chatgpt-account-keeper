@@ -18,9 +18,11 @@ pub use manager::{
 };
 pub use model::{
     classify_icloud_failure, classify_icloud_failure_for_action, compute_account_key,
-    compute_account_key_for_region, compute_equivalent_account_keys, merge_icloud_emails,
-    next_allowed_create, parse_icloud_list, retry_after_time, validate_delete_emails,
-    validate_icloud_config, validate_icloud_display_name, validate_icloud_site, IcloudError,
+    compute_account_key_for_region, compute_equivalent_account_keys, count_cloud_emails,
+    is_email_cap_reached, merge_icloud_emails, next_allowed_create, next_allowed_create_with_mode,
+    parse_icloud_list, remaining_email_capacity, retry_after_time, validate_delete_emails,
+    validate_icloud_config, validate_icloud_display_name, validate_icloud_global_config,
+    validate_icloud_site, IcloudEffectiveConfig, IcloudError, IcloudGlobalConfig,
     IcloudStoredConfig, IcloudStoredData, PendingCreateIntent, PendingDeleteIntent,
-    RecentDeletedEmail, HOUR_MS, MAX_DELETE_BATCH,
+    RecentDeletedEmail, HOUR_MS, MAX_DELETE_BATCH, MAX_ICLOUD_EMAIL_CAP,
 };

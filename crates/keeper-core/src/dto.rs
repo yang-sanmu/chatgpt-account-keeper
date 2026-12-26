@@ -1344,6 +1344,47 @@ pub struct HistoryQueryInput {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 #[cfg_attr(feature = "specta", derive(specta::Type))]
+pub struct IcloudGlobalConfigDto {
+    pub mode: String,
+    pub batch_size: u32,
+    pub interval_minutes: u32,
+    #[serde(default)]
+    pub max_email_count: Option<u32>,
+}
+
+impl Default for IcloudGlobalConfigDto {
+    fn default() -> Self {
+        Self {
+            mode: "until_limit".into(),
+            batch_size: 5,
+            interval_minutes: 61,
+            max_email_count: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+pub struct IcloudConfigOverridesDto {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "specta", specta(optional))]
+    pub mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "specta", specta(optional))]
+    pub batch_size: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "specta", specta(optional))]
+    pub interval_minutes: Option<u32>,
+    /// None = 沿用全局；Some(0) = 单独设为不限制；Some(n) = 单独设为上限 n。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "specta", specta(optional))]
+    pub max_email_count: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
 pub struct IcloudConfigDto {
     pub enabled: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1353,6 +1394,12 @@ pub struct IcloudConfigDto {
     #[cfg_attr(feature = "specta", specta(optional))]
     pub batch_size: Option<u32>,
     pub interval_minutes: u32,
+    #[serde(default)]
+    #[cfg_attr(feature = "specta", specta(optional))]
+    pub max_email_count: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "specta", specta(optional))]
+    pub overrides: Option<IcloudConfigOverridesDto>,
     pub label: String,
     pub note: String,
     pub network_mode: String,
@@ -1433,6 +1480,18 @@ pub struct IcloudAccountStateDto {
 #[cfg_attr(feature = "specta", derive(specta::Type))]
 pub struct IcloudOverviewDto {
     pub accounts: Vec<IcloudAccountStateDto>,
+    #[serde(default)]
+    pub global_config: IcloudGlobalConfigDto,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+pub struct IcloudSaveGlobalConfigInput {
+    pub config: JsonValue,
+    #[serde(default)]
+    #[cfg_attr(feature = "specta", specta(optional))]
+    pub apply_to_all_accounts: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

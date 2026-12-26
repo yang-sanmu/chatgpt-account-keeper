@@ -7,7 +7,7 @@ use sha2::{Digest, Sha256};
 
 use crate::error::{codes, CoreError};
 
-pub const SCHEMA_VERSION: u32 = 25;
+pub const SCHEMA_VERSION: u32 = 26;
 
 /// 开发期某版曾将 `link_revision` 列直接写进 v14。仅兼容这一条已知校验和。
 pub const V14_WITH_LINK_REVISION_CHECKSUM: &str =
@@ -160,6 +160,11 @@ pub const MIGRATIONS: &[MigrationDef] = &[
         version: 25,
         name: "do-pool-auto-down-schedule",
         sql: include_str!("../../migrations/v25.sql"),
+    },
+    MigrationDef {
+        version: 26,
+        name: "icloud-global-config",
+        sql: include_str!("../../migrations/v26.sql"),
     },
 ];
 
@@ -389,6 +394,19 @@ mod tests {
             )
             .unwrap();
         assert_eq!(mode, "auto");
+        conn.execute(
+            "INSERT INTO icloud_global_config(singleton_id, mode, batch_size, interval_minutes, max_email_count, updated_at) VALUES (1, 'batch', 5, 60, 750, 123)",
+            [],
+        )
+        .unwrap();
+        let cap: Option<i64> = conn
+            .query_row(
+                "SELECT max_email_count FROM icloud_global_config WHERE singleton_id = 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(cap, Some(750));
     }
 
     #[test]
@@ -755,5 +773,51 @@ mod tests {
         assert_eq!(times_json, "[\"02:00\",\"23:30\"]");
         assert_eq!(inc_tmp, 1);
         assert_eq!(rm_proxies, 1);
+    }
+
+    #[test]
+    fn v25_database_upgrades_to_v26_with_icloud_global_config_table() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+        conn.execute_batch(MIGRATION_LEDGER_SQL).unwrap();
+
+        for migration in MIGRATIONS.iter().filter(|m| m.version <= 25) {
+            conn.execute_batch(migration.sql).unwrap();
+            let checksum = sha256_hex(migration.sql);
+            conn.execute(
+                "INSERT INTO schema_migrations VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    migration.version,
+                    migration.name,
+                    checksum,
+                    "2026-12-25T15:00:00Z",
+                    "0.4.3"
+                ],
+            )
+            .unwrap();
+        }
+        conn.pragma_update(None, "user_version", 25u32).unwrap();
+
+        apply_migrations(&mut conn, "2026-12-26T13:55:00Z", Some("0.4.3")).unwrap();
+        assert_eq!(get_schema_version(&conn).unwrap(), SCHEMA_VERSION);
+
+        conn.execute(
+            "INSERT INTO icloud_global_config(singleton_id, mode, batch_size, interval_minutes, max_email_count, updated_at)
+             VALUES (1, 'batch', 5, 60, 750, 1799600000000)",
+            [],
+        )
+        .unwrap();
+        let (mode, batch_size, interval_minutes, max_email_count): (String, i64, i64, Option<i64>) =
+            conn.query_row(
+                "SELECT mode, batch_size, interval_minutes, max_email_count
+                 FROM icloud_global_config WHERE singleton_id = 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(mode, "batch");
+        assert_eq!(batch_size, 5);
+        assert_eq!(interval_minutes, 60);
+        assert_eq!(max_email_count, Some(750));
     }
 }

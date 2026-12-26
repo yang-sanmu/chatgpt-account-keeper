@@ -115,6 +115,15 @@ pub struct IcloudAccountRow {
     pub updated_at: i64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IcloudGlobalConfigRow {
+    pub mode: String,
+    pub batch_size: u32,
+    pub interval_minutes: u32,
+    pub max_email_count: Option<u32>,
+    pub updated_at: i64,
+}
+
 pub struct KeeperRepository {
     conn: Connection,
 }
@@ -3163,6 +3172,53 @@ impl KeeperRepository {
             .conn
             .execute("DELETE FROM icloud_accounts WHERE id = ?1", [id])?;
         Ok(changed > 0)
+    }
+
+    pub fn get_icloud_global_config(&self) -> Result<Option<IcloudGlobalConfigRow>, CoreError> {
+        self.conn
+            .query_row(
+                "SELECT mode, batch_size, interval_minutes, max_email_count, updated_at
+                 FROM icloud_global_config
+                 WHERE singleton_id = 1",
+                [],
+                |row| {
+                    let batch_size: i64 = row.get(1)?;
+                    let interval_minutes: i64 = row.get(2)?;
+                    let max_email_count: Option<i64> = row.get(3)?;
+                    Ok(IcloudGlobalConfigRow {
+                        mode: row.get(0)?,
+                        batch_size: u32::try_from(batch_size).unwrap_or(5),
+                        interval_minutes: u32::try_from(interval_minutes).unwrap_or(61),
+                        max_email_count: max_email_count
+                            .and_then(|v| u32::try_from(v).ok())
+                            .filter(|&v| v >= 1),
+                        updated_at: row.get(4)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(CoreError::from)
+    }
+
+    pub fn save_icloud_global_config(&self, row: &IcloudGlobalConfigRow) -> Result<(), CoreError> {
+        self.conn.execute(
+            "INSERT INTO icloud_global_config(singleton_id, mode, batch_size, interval_minutes, max_email_count, updated_at)
+             VALUES (1, ?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(singleton_id) DO UPDATE SET
+               mode = excluded.mode,
+               batch_size = excluded.batch_size,
+               interval_minutes = excluded.interval_minutes,
+               max_email_count = excluded.max_email_count,
+               updated_at = excluded.updated_at",
+            params![
+                row.mode,
+                i64::from(row.batch_size),
+                i64::from(row.interval_minutes),
+                row.max_email_count.map(i64::from),
+                row.updated_at,
+            ],
+        )?;
+        Ok(())
     }
 
     /// 原子消费旧单账号表 `icloud_state(id=1)`：

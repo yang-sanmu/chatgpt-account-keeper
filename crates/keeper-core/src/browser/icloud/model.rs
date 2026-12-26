@@ -11,7 +11,10 @@ use std::sync::LazyLock;
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 
-use crate::dto::{IcloudConfigDto, IcloudEmailDto, IcloudHistoryEntryDto};
+use crate::dto::{
+    IcloudConfigDto, IcloudConfigOverridesDto, IcloudEmailDto, IcloudGlobalConfigDto,
+    IcloudHistoryEntryDto,
+};
 use crate::error::{codes, CoreError};
 
 pub const HOUR_MS: i64 = 60 * 60 * 1_000;
@@ -23,6 +26,7 @@ const MAX_RECENT_DELETED: usize = 600;
 const MIN_RETRY_AFTER_MS: i64 = 60_000;
 const ROLLING_CAP_PER_HOUR: usize = 5;
 pub const MAX_DELETE_BATCH: usize = 5_000;
+pub const MAX_ICLOUD_EMAIL_CAP: u32 = 100_000;
 
 static EMAIL_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[^\s@]+@[^\s@]+\.[^\s@]+$").unwrap());
@@ -89,7 +93,7 @@ impl std::error::Error for IcloudError {}
 impl From<IcloudError> for CoreError {
     fn from(err: IcloudError) -> Self {
         match err.kind.as_str() {
-            "validation" => CoreError::validation(err.message),
+            "validation" | "cap_reached" => CoreError::validation(err.message),
             "rate_limit" | "limit" => CoreError::new(codes::RESOURCE_BUSY, err.message, true),
             "timeout" => CoreError::new(codes::TIMEOUT, err.message, true),
             "cancelled" => CoreError::new(codes::CANCELLED, err.message, false),
@@ -111,13 +115,56 @@ pub fn validate_icloud_site(raw: &str) -> Result<String, IcloudError> {
     }
 }
 
+/// 全局 iCloud 申请配置（所有未单独设置的账号均沿用此配置）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IcloudGlobalConfig {
+    pub mode: String,
+    pub batch_size: u32,
+    pub interval_minutes: u32,
+    #[serde(default)]
+    pub max_email_count: Option<u32>,
+}
+
+impl Default for IcloudGlobalConfig {
+    fn default() -> Self {
+        Self {
+            mode: "until_limit".into(),
+            batch_size: 5,
+            interval_minutes: 61,
+            max_email_count: None,
+        }
+    }
+}
+
+impl IcloudGlobalConfig {
+    pub fn to_dto(&self) -> IcloudGlobalConfigDto {
+        IcloudGlobalConfigDto {
+            mode: self.mode.clone(),
+            batch_size: self.batch_size,
+            interval_minutes: self.interval_minutes,
+            max_email_count: self.max_email_count,
+        }
+    }
+}
+
+/// 单账号持久化配置（策略字段为 `Option`，`None` 表示沿用全局配置）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct IcloudStoredConfig {
     pub enabled: bool,
-    pub mode: String,
-    pub batch_size: u32,
-    pub interval_minutes: u32,
+    /// `None` 沿用全局申请模式；`Some(...)` 为单账号覆盖。
+    #[serde(default)]
+    pub mode: Option<String>,
+    /// `None` 沿用全局每轮数量；`Some(1..=5)` 为单账号覆盖。
+    #[serde(default)]
+    pub batch_size: Option<u32>,
+    /// `None` 沿用全局间隔；`Some(1..=1440)` 为单账号覆盖。
+    #[serde(default)]
+    pub interval_minutes: Option<u32>,
+    /// `None` 沿用全局上限；`Some(0)` 显式单账号不限制；`Some(1..=MAX_ICLOUD_EMAIL_CAP)` 单账号上限。
+    #[serde(default)]
+    pub max_email_count: Option<u32>,
     pub label: String,
     pub note: String,
     pub network_mode: String,
@@ -132,9 +179,10 @@ impl Default for IcloudStoredConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            mode: "until_limit".into(),
-            batch_size: 5,
-            interval_minutes: 61,
+            mode: None,
+            batch_size: None,
+            interval_minutes: None,
+            max_email_count: None,
             label: "G".into(),
             note: String::new(),
             network_mode: "direct".into(),
@@ -144,13 +192,83 @@ impl Default for IcloudStoredConfig {
     }
 }
 
+/// 合并全局配置与单账号覆盖后的生效配置。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IcloudEffectiveConfig {
+    pub enabled: bool,
+    pub mode: String,
+    pub batch_size: u32,
+    pub interval_minutes: u32,
+    /// `None` 表示不限制；`Some(n)` (`n >= 1`) 表示单账号邮箱上限。
+    pub max_email_count: Option<u32>,
+    pub label: String,
+    pub note: String,
+    pub network_mode: String,
+    pub proxy_id: Option<String>,
+    pub site: String,
+    pub overrides: IcloudConfigOverridesDto,
+}
+
 impl IcloudStoredConfig {
+    pub fn resolve(&self, global: &IcloudGlobalConfig) -> IcloudEffectiveConfig {
+        let mode = self.mode.clone().unwrap_or_else(|| global.mode.clone());
+        let batch_size = self.batch_size.unwrap_or(global.batch_size);
+        let interval_minutes = self.interval_minutes.unwrap_or(global.interval_minutes);
+        let max_email_count = match self.max_email_count {
+            None => global.max_email_count,
+            Some(0) => None,
+            Some(n) => Some(n),
+        };
+        IcloudEffectiveConfig {
+            enabled: self.enabled,
+            mode,
+            batch_size,
+            interval_minutes,
+            max_email_count,
+            label: self.label.clone(),
+            note: self.note.clone(),
+            network_mode: self.network_mode.clone(),
+            proxy_id: self.proxy_id.clone(),
+            site: self.site.clone(),
+            overrides: IcloudConfigOverridesDto {
+                mode: self.mode.clone(),
+                batch_size: self.batch_size,
+                interval_minutes: self.interval_minutes,
+                max_email_count: self.max_email_count,
+            },
+        }
+    }
+
+    pub fn has_strategy_overrides(&self) -> bool {
+        self.mode.is_some()
+            || self.batch_size.is_some()
+            || self.interval_minutes.is_some()
+            || self.max_email_count.is_some()
+    }
+
+    pub fn clear_strategy_overrides(&mut self) -> bool {
+        let had = self.has_strategy_overrides();
+        self.mode = None;
+        self.batch_size = None;
+        self.interval_minutes = None;
+        self.max_email_count = None;
+        had
+    }
+
+    pub fn to_dto(&self) -> IcloudConfigDto {
+        self.resolve(&IcloudGlobalConfig::default()).to_dto()
+    }
+}
+
+impl IcloudEffectiveConfig {
     pub fn to_dto(&self) -> IcloudConfigDto {
         IcloudConfigDto {
             enabled: self.enabled,
             mode: Some(self.mode.clone()),
             batch_size: Some(self.batch_size),
             interval_minutes: self.interval_minutes,
+            max_email_count: self.max_email_count,
+            overrides: Some(self.overrides.clone()),
             label: self.label.clone(),
             note: self.note.clone(),
             network_mode: self.network_mode.clone(),
@@ -235,7 +353,7 @@ fn default_status() -> String {
 impl Default for IcloudStoredData {
     fn default() -> Self {
         Self {
-            version: 1,
+            version: 2,
             account_key: None,
             config: default_raw_config_value(),
             status: "not_logged_in".into(),
@@ -256,14 +374,18 @@ impl Default for IcloudStoredData {
 }
 
 impl IcloudStoredData {
-    /// 解析存储配置：老版本缺失 `mode`/`batchSize` 时回退到 `"single"` 与 `5`（对齐 `src/icloud/manager.js:17`）。
+    /// 解析存储配置：
+    /// - `version < 2`（引入全局配置前的旧账号）：保留原有具体参数，缺失 `mode`/`batchSize` 回退到 `"single"` / `5`，`maxEmailCount` 继承全局；
+    /// - `version >= 2`：`null` 或缺失的策略字段按 `None`（沿用全局）解析。
     pub fn parsed_config(&self) -> IcloudStoredConfig {
         let mut obj = self.config.as_object().cloned().unwrap_or_default();
-        if !obj.contains_key("mode") {
-            obj.insert("mode".into(), Value::String("single".into()));
-        }
-        if !obj.contains_key("batchSize") {
-            obj.insert("batchSize".into(), Value::from(5u32));
+        if self.version < 2 {
+            if !obj.contains_key("mode") {
+                obj.insert("mode".into(), Value::String("single".into()));
+            }
+            if !obj.contains_key("batchSize") {
+                obj.insert("batchSize".into(), Value::from(5u32));
+            }
         }
         if !obj.contains_key("site") {
             obj.insert("site".into(), Value::String(default_icloud_site()));
@@ -279,7 +401,12 @@ impl IcloudStoredData {
         })
     }
 
+    pub fn effective_config(&self, global: &IcloudGlobalConfig) -> IcloudEffectiveConfig {
+        self.parsed_config().resolve(global)
+    }
+
     pub fn set_config(&mut self, cfg: &IcloudStoredConfig) {
+        self.version = self.version.max(2);
         if let Ok(v) = serde_json::to_value(cfg) {
             self.config = v;
         }
@@ -394,7 +521,62 @@ pub(super) fn validate_icloud_proxy_id(raw: &str) -> Result<String, IcloudError>
     Ok(id.to_owned())
 }
 
-/// 省略 proxyId 保留原绑定，显式 null 才解除绑定。
+/// 校验全局 iCloud 申请配置（`mode`/`batchSize`/`intervalMinutes` 必填；`maxEmailCount` 为 `null` 表示不限制，否则为 `1..=100000`）。
+pub fn validate_icloud_global_config(
+    raw: &Value,
+    previous: Option<&IcloudGlobalConfig>,
+) -> Result<IcloudGlobalConfig, IcloudError> {
+    let obj = raw
+        .as_object()
+        .ok_or_else(|| IcloudError::new("validation", "iCloud 全局配置必须是对象"))?;
+    let defaults = IcloudGlobalConfig::default();
+    let mode = match obj.get("mode") {
+        None => previous
+            .map(|p| p.mode.clone())
+            .unwrap_or_else(|| defaults.mode.clone()),
+        Some(v) => v
+            .as_str()
+            .filter(|s| matches!(*s, "single" | "batch" | "until_limit"))
+            .map(ToString::to_string)
+            .ok_or_else(|| {
+                IcloudError::new("validation", "mode 必须是 single、batch 或 until_limit")
+            })?,
+    };
+    let batch_size = match obj.get("batchSize") {
+        None => previous.map(|p| p.batch_size).unwrap_or(defaults.batch_size),
+        Some(v) => parse_bounded_u32(v, 1, 5)
+            .ok_or_else(|| IcloudError::new("validation", "batchSize 必须是 1 到 5 的整数"))?,
+    };
+    let interval_minutes = match obj.get("intervalMinutes") {
+        None => previous
+            .map(|p| p.interval_minutes)
+            .unwrap_or(defaults.interval_minutes),
+        Some(v) => parse_bounded_u32(v, 1, 1440).ok_or_else(|| {
+            IcloudError::new("validation", "intervalMinutes 必须是 1 到 1440 的整数")
+        })?,
+    };
+    let max_email_count = match obj.get("maxEmailCount") {
+        None => previous.and_then(|p| p.max_email_count),
+        Some(Value::Null) => None,
+        Some(v) => Some(parse_bounded_u32(v, 1, MAX_ICLOUD_EMAIL_CAP).ok_or_else(|| {
+            IcloudError::new(
+                "validation",
+                format!("单账号邮箱上限必须是 1 到 {MAX_ICLOUD_EMAIL_CAP} 的整数，或留空表示不限制"),
+            )
+        })?),
+    };
+    Ok(IcloudGlobalConfig {
+        mode,
+        batch_size,
+        interval_minutes,
+        max_email_count,
+    })
+}
+
+/// 校验单账号配置：
+/// - 策略字段（`mode`/`batchSize`/`intervalMinutes`/`maxEmailCount`）省略保留原覆盖，显式 `null` 恢复沿用全局；
+/// - `maxEmailCount` 为 `0` 表示单账号显式覆盖为不限制，`1..=100000` 为单账号上限；
+/// - 省略 `proxyId` 保留原绑定，显式 `null` 才解除绑定。
 pub fn validate_icloud_config(
     raw: &Value,
     previous: Option<&IcloudStoredConfig>,
@@ -407,26 +589,42 @@ pub fn validate_icloud_config(
         .and_then(Value::as_bool)
         .ok_or_else(|| IcloudError::new("validation", "enabled 必须是布尔值"))?;
     let mode = match obj.get("mode") {
-        Some(v) => v
-            .as_str()
-            .filter(|s| matches!(*s, "single" | "batch" | "until_limit"))
-            .map(ToString::to_string)
-            .ok_or_else(|| {
-                IcloudError::new("validation", "mode 必须是 single、batch 或 until_limit")
-            })?,
-        None => previous
-            .map(|p| p.mode.clone())
-            .unwrap_or_else(|| "single".into()),
+        None => previous.and_then(|p| p.mode.clone()),
+        Some(Value::Null) => None,
+        Some(v) => Some(
+            v.as_str()
+                .filter(|s| matches!(*s, "single" | "batch" | "until_limit"))
+                .map(ToString::to_string)
+                .ok_or_else(|| {
+                    IcloudError::new("validation", "mode 必须是 single、batch 或 until_limit")
+                })?,
+        ),
     };
     let batch_size = match obj.get("batchSize") {
-        Some(v) => parse_bounded_u32(v, 1, 5)
-            .ok_or_else(|| IcloudError::new("validation", "batchSize 必须是 1 到 5 的整数"))?,
-        None => previous.map(|p| p.batch_size).unwrap_or(5),
+        None => previous.and_then(|p| p.batch_size),
+        Some(Value::Null) => None,
+        Some(v) => Some(
+            parse_bounded_u32(v, 1, 5)
+                .ok_or_else(|| IcloudError::new("validation", "batchSize 必须是 1 到 5 的整数"))?,
+        ),
     };
-    let interval_minutes = obj
-        .get("intervalMinutes")
-        .and_then(|v| parse_bounded_u32(v, 1, 1440))
-        .ok_or_else(|| IcloudError::new("validation", "intervalMinutes 必须是 1 到 1440 的整数"))?;
+    let interval_minutes = match obj.get("intervalMinutes") {
+        None => previous.and_then(|p| p.interval_minutes),
+        Some(Value::Null) => None,
+        Some(v) => Some(parse_bounded_u32(v, 1, 1440).ok_or_else(|| {
+            IcloudError::new("validation", "intervalMinutes 必须是 1 到 1440 的整数")
+        })?),
+    };
+    let max_email_count = match obj.get("maxEmailCount") {
+        None => previous.and_then(|p| p.max_email_count),
+        Some(Value::Null) => None,
+        Some(v) => Some(parse_bounded_u32(v, 0, MAX_ICLOUD_EMAIL_CAP).ok_or_else(|| {
+            IcloudError::new(
+                "validation",
+                format!("单账号邮箱上限必须是 0 到 {MAX_ICLOUD_EMAIL_CAP} 的整数，或留空沿用全局"),
+            )
+        })?),
+    };
     let raw_label = obj
         .get("label")
         .and_then(Value::as_str)
@@ -484,12 +682,35 @@ pub fn validate_icloud_config(
         mode,
         batch_size,
         interval_minutes,
+        max_email_count,
         label,
         note,
         network_mode,
         proxy_id,
         site,
     })
+}
+
+/// 统计云端现存邮箱总数（活跃 + 已停用，排除云端已不存在的 `missing` 记录）。
+pub fn count_cloud_emails(emails: &[IcloudEmailDto]) -> usize {
+    emails
+        .iter()
+        .filter(|row| row.remote_state != "missing")
+        .count()
+}
+
+/// 计算距离单账号邮箱上限的剩余可申请数量（`None` 表示不限制）。
+pub fn remaining_email_capacity(
+    emails: &[IcloudEmailDto],
+    max_email_count: Option<u32>,
+) -> Option<usize> {
+    let cap = max_email_count? as usize;
+    Some(cap.saturating_sub(count_cloud_emails(emails)))
+}
+
+/// 判断账号当前云端邮箱总数是否已达到或超过单账号邮箱上限。
+pub fn is_email_cap_reached(emails: &[IcloudEmailDto], max_email_count: Option<u32>) -> bool {
+    remaining_email_capacity(emails, max_email_count).is_some_and(|rem| rem == 0)
 }
 
 /// 校验并归一化 iCloud 账号显示名称（非空、去首尾空白、最多 100 字符）。
@@ -878,13 +1099,12 @@ pub fn classify_icloud_failure_for_action(
     None
 }
 
-/// 计算本地允许的下一次创建时间戳（ms）：
+/// 按生效申请模式计算本地允许的下一次创建时间戳（ms）：
 /// - 始终尊重服务端 `cooldownUntil`；
 /// - `single` / `batch` 模式受本地滚动 1 小时 5 次上限约束；`until_limit` 仅尊重服务端冷却。
-pub fn next_allowed_create(data: &IcloudStoredData, now: i64) -> i64 {
+pub fn next_allowed_create_with_mode(data: &IcloudStoredData, mode: &str, now: i64) -> i64 {
     let mut allowed = data.cooldown_until.filter(|&c| c > now).unwrap_or(0);
-    let cfg = data.parsed_config();
-    if cfg.mode != "until_limit" {
+    if mode != "until_limit" {
         let mut recent: Vec<i64> = data
             .attempts
             .iter()
@@ -898,6 +1118,12 @@ pub fn next_allowed_create(data: &IcloudStoredData, now: i64) -> i64 {
         }
     }
     allowed
+}
+
+/// 兼容无全局配置入参的调用（按默认全局配置解析模式）。
+pub fn next_allowed_create(data: &IcloudStoredData, now: i64) -> i64 {
+    let eff = data.effective_config(&IcloudGlobalConfig::default());
+    next_allowed_create_with_mode(data, &eff.mode, now)
 }
 
 #[cfg(test)]
@@ -1164,9 +1390,10 @@ mod tests {
         let val = serde_json::to_value(&dto).unwrap();
         let cfg = validate_icloud_config(&val, None).unwrap();
         assert!(cfg.enabled);
-        assert_eq!(cfg.mode, "until_limit");
-        assert_eq!(cfg.batch_size, 5);
-        assert_eq!(cfg.interval_minutes, 61);
+        assert_eq!(cfg.mode.as_deref(), Some("until_limit"));
+        assert_eq!(cfg.batch_size, Some(5));
+        assert_eq!(cfg.interval_minutes, Some(61));
+        assert_eq!(cfg.max_email_count, None);
 
         // 直接传入带小数位 0 的浮点整数（如 5.0 / 61.0）也应通过，非整数或越界必须拒绝
         let float_int = validate_icloud_config(
@@ -1175,6 +1402,7 @@ mod tests {
                 "mode": "batch",
                 "batchSize": 5.0,
                 "intervalMinutes": 61.0,
+                "maxEmailCount": 750.0,
                 "label": "G",
                 "note": "",
                 "networkMode": "direct"
@@ -1182,17 +1410,55 @@ mod tests {
             None,
         )
         .unwrap();
-        assert_eq!(float_int.batch_size, 5);
-        assert_eq!(float_int.interval_minutes, 61);
+        assert_eq!(float_int.batch_size, Some(5));
+        assert_eq!(float_int.interval_minutes, Some(61));
+        assert_eq!(float_int.max_email_count, Some(750));
 
-        for bad_batch in [
-            json!(0),
-            json!(6),
-            json!(2.5),
-            json!(-1.0),
-            json!("5"),
-            json!(null),
-        ] {
+        // 单账号配置允许显式 null 清除覆盖以沿用全局；0 表示显式单账号不限制
+        let cleared = validate_icloud_config(
+            &json!({
+                "enabled": true,
+                "mode": null,
+                "batchSize": null,
+                "intervalMinutes": null,
+                "maxEmailCount": null,
+                "label": "G",
+                "note": "",
+                "networkMode": "direct"
+            }),
+            Some(&float_int),
+        )
+        .unwrap();
+        assert_eq!(cleared.mode, None);
+        assert_eq!(cleared.batch_size, None);
+        assert_eq!(cleared.interval_minutes, None);
+        assert_eq!(cleared.max_email_count, None);
+
+        let unlimited_override = validate_icloud_config(
+            &json!({
+                "enabled": true,
+                "maxEmailCount": 0,
+                "label": "G",
+                "note": "",
+                "networkMode": "direct"
+            }),
+            Some(&cleared),
+        )
+        .unwrap();
+        assert_eq!(unlimited_override.max_email_count, Some(0));
+        let global_750 = IcloudGlobalConfig {
+            mode: "batch".into(),
+            batch_size: 4,
+            interval_minutes: 45,
+            max_email_count: Some(750),
+        };
+        assert_eq!(cleared.resolve(&global_750).max_email_count, Some(750));
+        assert_eq!(
+            unlimited_override.resolve(&global_750).max_email_count,
+            None
+        );
+
+        for bad_batch in [json!(0), json!(6), json!(2.5), json!(-1.0), json!("5")] {
             let err = validate_icloud_config(
                 &json!({
                     "enabled": true,
@@ -1209,13 +1475,7 @@ mod tests {
             assert_eq!(err.message, "batchSize 必须是 1 到 5 的整数");
         }
 
-        for bad_interval in [
-            json!(0.0),
-            json!(1441.0),
-            json!(15.5),
-            json!("60"),
-            json!(null),
-        ] {
+        for bad_interval in [json!(0.0), json!(1441.0), json!(15.5), json!("60")] {
             let err = validate_icloud_config(
                 &json!({
                     "enabled": true,
@@ -1230,6 +1490,38 @@ mod tests {
             )
             .unwrap_err();
             assert_eq!(err.message, "intervalMinutes 必须是 1 到 1440 的整数");
+        }
+
+        // 全局配置中 mode / batchSize / intervalMinutes 不可为 null，maxEmailCount 可为 null 或 1..=100000
+        let global_valid = validate_icloud_global_config(
+            &json!({
+                "mode": "batch",
+                "batchSize": 5,
+                "intervalMinutes": 60,
+                "maxEmailCount": 750
+            }),
+            None,
+        )
+        .unwrap();
+        assert_eq!(global_valid.mode, "batch");
+        assert_eq!(global_valid.batch_size, 5);
+        assert_eq!(global_valid.interval_minutes, 60);
+        assert_eq!(global_valid.max_email_count, Some(750));
+        assert_eq!(
+            validate_icloud_global_config(&json!({ "maxEmailCount": null }), Some(&global_valid))
+                .unwrap()
+                .max_email_count,
+            None
+        );
+        for bad_global in [
+            json!({ "mode": null }),
+            json!({ "batchSize": null }),
+            json!({ "intervalMinutes": null }),
+            json!({ "maxEmailCount": 0 }),
+            json!({ "maxEmailCount": -1 }),
+            json!({ "maxEmailCount": MAX_ICLOUD_EMAIL_CAP + 1 }),
+        ] {
+            assert!(validate_icloud_global_config(&bad_global, Some(&global_valid)).is_err());
         }
     }
 

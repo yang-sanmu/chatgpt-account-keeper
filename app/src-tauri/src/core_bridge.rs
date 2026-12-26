@@ -35,7 +35,8 @@ use keeper_core::dto::{
     HistoryQueryInput, IcloudAccountCreateInput, IcloudAccountRemoveInput,
     IcloudAccountRenameInput, IcloudAccountStateDto, IcloudAccountTargetInput, IcloudDeleteInput,
     IcloudLocalUpdateInput, IcloudOverviewDto, IcloudPlanDeleteInput, IcloudPlanDeletePreviewDto,
-    IcloudSaveConfigInput, ImportCustomProxyInput, JsonValue, LoginStartInput, LoginTaskDto,
+    IcloudSaveConfigInput, IcloudSaveGlobalConfigInput, ImportCustomProxyInput, JsonValue,
+    LoginStartInput, LoginTaskDto,
     MailSettingsDto, MailSettingsPatch, MailTestInput, OpenPageEntryDto, OperationDto,
     OperationListInput, ProfileCleanInput, QueueSnapshotDto, RefreshSubscriptionsInput,
     RemoveAccountInput, RemoveAccountResult, RemoveGroupResult, SchedulerActionResultDto,
@@ -3230,6 +3231,23 @@ pub async fn core_icloud_save_config(
 
 #[tauri::command]
 #[specta::specta]
+pub async fn core_icloud_save_global_config(
+    app: AppHandle,
+    state: State<'_, Arc<CoreState>>,
+    input: IcloudSaveGlobalConfigInput,
+) -> Result<IcloudOverviewDto, ApiError> {
+    let core = state.require_core()?;
+    core.ensure_not_draining().map_err(ApiError::from)?;
+    state.ensure_event_forwarder(&app, &core);
+    let val = serde_json::to_value(&input.config)
+        .map_err(|e| ApiError::validation(format!("iCloud 全局配置格式无效：{e}")))?;
+    core.icloud()
+        .save_global_config(&val, input.apply_to_all_accounts == Some(true))
+        .map_err(ApiError::from)
+}
+
+#[tauri::command]
+#[specta::specta]
 pub async fn core_icloud_open(
     app: AppHandle,
     state: State<'_, Arc<CoreState>>,
@@ -4379,6 +4397,7 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
             core_icloud_rename_account,
             core_icloud_remove_account,
             core_icloud_save_config,
+            core_icloud_save_global_config,
             core_icloud_open,
             core_icloud_close,
             core_icloud_sync,

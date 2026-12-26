@@ -141,6 +141,24 @@ impl ProfileLeaseRegistry {
         }
     }
 
+    /// `acquire_for_removal` 的非阻塞版本，供同步删除路径使用。与 `try_begin_maintenance`
+    /// 不同，它也要求没有扫描探测在打开该目录里的文件：删除时有句柄开着，Windows 上会删不干净。
+    pub fn try_acquire_for_removal(
+        self: &Arc<Self>,
+        profile_dir: &Path,
+    ) -> Option<MaintenanceLease> {
+        let key = path_key(profile_dir);
+        let mut map = self.lock();
+        if map.contains_key(&key) || self.lock_probes().contains_key(&key) {
+            return None;
+        }
+        map.insert(key.clone(), LeaseState::Maintenance);
+        Some(MaintenanceLease {
+            registry: Arc::clone(self),
+            key,
+        })
+    }
+
     pub fn is_under_maintenance(&self, profile_dir: &Path) -> bool {
         matches!(
             self.lock().get(&path_key(profile_dir)),
@@ -373,6 +391,12 @@ mod tests {
             .unwrap()
             .unwrap();
 
+        let probe = reg.try_begin_probe(&dir("r")).unwrap();
+        assert!(
+            reg.try_acquire_for_removal(&dir("r")).is_none(),
+            "有探测开着文件时不能删除"
+        );
+        drop(probe);
         let held = reg.acquire_for_removal(&dir("r")).await.unwrap();
         assert!(
             reg.try_begin_maintenance(&dir("r")).is_none(),

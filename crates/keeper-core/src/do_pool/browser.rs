@@ -46,6 +46,13 @@ pub struct DoAccountBrowserManager {
     shutdown_cancel: CancellationToken,
 }
 
+/// 删除 DO Profile 期间持有：挡住打开窗口与缓存清理，直到目录删完。
+pub(crate) struct ProfileRemovalClaim {
+    _pending: PendingGuard,
+    lease: MaintenanceLease,
+    dir: std::path::PathBuf,
+}
+
 struct PendingGuard {
     id: String,
     pending: Arc<Mutex<HashSet<String>>>,
@@ -379,17 +386,17 @@ impl DoAccountBrowserManager {
     }
 
     pub fn purge_profile_dir(&self, account_id: &str, profile_rel: &str) -> Result<(), CoreError> {
-        let (lease, dir) = self.claim_profile_removal(account_id, profile_rel)?;
-        Self::remove_claimed_profile_dir(lease, &dir)
+        let claim = self.claim_profile_removal(account_id, profile_rel)?;
+        Self::remove_claimed_profile_dir(claim)
     }
 
-    /// 删除 Profile 目录前的占用：浏览器未打开，且没有缓存清理或启动在用这个目录。
+    /// 删除 Profile 目录前的占用：浏览器未打开，没有打开操作在进行，且没有缓存清理、扫描或启动在用这个目录。
     /// 删账号时要在删记录之前调用，拿不到就整个删除都不做，避免记录删了、目录没删。
     pub(crate) fn claim_profile_removal(
         &self,
         account_id: &str,
         profile_rel: &str,
-    ) -> Result<(MaintenanceLease, std::path::PathBuf), CoreError> {
+    ) -> Result<ProfileRemovalClaim, CoreError> {
         if self.is_active(account_id) {
             return Err(CoreError::new(
                 codes::PROFILE_IN_USE,
@@ -397,33 +404,36 @@ impl DoAccountBrowserManager {
                 true,
             ));
         }
+        // 占住打开窗口的入口：否则检查通过后，并发的打开会在删除结束后重新建目录并启动浏览器。
+        let pending = self.acquire_pending(account_id)?;
         let dir = resolve_do_profile_dir(&self.data_dir, profile_rel)?;
         let lease = self
             .launcher
             .profile_leases()
-            .try_begin_maintenance(&dir)
+            .try_acquire_for_removal(&dir)
             .ok_or_else(|| {
                 CoreError::new(
                     codes::RESOURCE_BUSY,
-                    "该 DO 账号的 Profile 正在清理缓存或启动浏览器，请稍后重试",
+                    "该 DO 账号的 Profile 正在清理缓存、扫描或启动浏览器，请稍后重试",
                     true,
                 )
             })?;
-        Ok((lease, dir))
+        Ok(ProfileRemovalClaim {
+            _pending: pending,
+            lease,
+            dir,
+        })
     }
 
-    pub(crate) fn remove_claimed_profile_dir(
-        lease: MaintenanceLease,
-        dir: &std::path::Path,
-    ) -> Result<(), CoreError> {
-        let result = match fs::remove_dir_all(dir) {
+    pub(crate) fn remove_claimed_profile_dir(claim: ProfileRemovalClaim) -> Result<(), CoreError> {
+        let result = match fs::remove_dir_all(&claim.dir) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(CoreError::internal(format!(
                 "清理 DO Profile 目录失败：{e}"
             ))),
         };
-        drop(lease);
+        drop(claim.lease);
         result
     }
 

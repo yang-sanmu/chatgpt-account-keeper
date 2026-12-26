@@ -160,4 +160,43 @@ describe("Profile 页", () => {
     expect(screen.getByText("old@example.com")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "清理全部缓存" })).toBeEnabled();
   });
+
+  it("再次进入页面时在后台重扫，避免对其它页面已删除的条目操作", async () => {
+    seedScan();
+    let scans = 0;
+    tauri.onMethod("profiles.scan", () => {
+      scans++;
+      return makeOperation({ id: "op-rescan", kind: "profile-scan", state: "queued" });
+    });
+    renderPage();
+    await vi.waitFor(() => expect(scans).toBe(1));
+    // 旧快照仍然显示，不会先清空
+    expect(screen.getByText("我的 iCloud")).toBeInTheDocument();
+  });
+
+  it("有整类没能清理时报部分失败，不报完成", async () => {
+    seedScan();
+    tauri.onMethod("profiles.cleanCache", () =>
+      makeOperation({
+        kind: "profile-cache-clean",
+        state: "succeeded",
+        result: {
+          profilesCleaned: 2,
+          freedBytes: 800,
+          skipped: [{ kind: "chatgpt", name: "profiles", wholeKind: true, reason: "根目录不可用" }],
+        },
+      })
+    );
+    const { notify } = await import("@/lib/notify");
+    const warning = vi.spyOn(notify, "warning");
+    const success = vi.spyOn(notify, "success");
+    renderPage();
+    const user = userEvent.setup();
+    await user.click(screen.getByRole("button", { name: "清理全部缓存" }));
+    await user.click(screen.getByRole("button", { name: "确认" }));
+    await vi.waitFor(() => expect(warning).toHaveBeenCalled());
+    expect(warning.mock.calls[0]?.[0]).toBe("部分类型未能清理");
+    expect(success).not.toHaveBeenCalled();
+  });
 });
+

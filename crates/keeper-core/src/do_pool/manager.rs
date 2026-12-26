@@ -758,8 +758,8 @@ impl KeeperCore {
             None
         };
         self.lock_repo()?.do_account_remove(&input.id)?;
-        if let Some((lease, dir)) = claimed {
-            super::DoAccountBrowserManager::remove_claimed_profile_dir(lease, &dir)?;
+        if let Some(claim) = claimed {
+            super::DoAccountBrowserManager::remove_claimed_profile_dir(claim)?;
         }
         self.emit_do_pool_changed();
         Ok(())

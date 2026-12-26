@@ -5137,11 +5137,11 @@ impl IcloudMultiManager {
             Some(dir) => Some(
                 self.launcher
                     .profile_leases()
-                    .try_begin_maintenance(dir)
+                    .try_acquire_for_removal(dir)
                     .ok_or_else(|| {
                         CoreError::new(
                             codes::RESOURCE_BUSY,
-                            "该 iCloud 账号的 Profile 正在清理缓存，请稍后再移除",
+                            "该 iCloud 账号的 Profile 正在清理缓存、扫描或启动浏览器，请稍后再移除",
                             true,
                         )
                     })?,

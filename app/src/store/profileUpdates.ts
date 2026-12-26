@@ -10,7 +10,7 @@ interface CleanResult {
   profilesCleaned?: number;
   freedBytes?: number;
   freedFiles?: number;
-  skipped?: Array<{ kind?: ProfileKind; name?: string }>;
+  skipped?: Array<{ kind?: ProfileKind; name?: string; wholeKind?: boolean }>;
   scope?: "all" | "linked" | "orphan";
   kind?: ProfileKind | null;
 }
@@ -91,10 +91,15 @@ function applyCacheClean(
   const result = operation.result as CleanResult | null;
   if (!result || (result.profilesCleaned ?? 0) <= 0) return scan;
 
+  const skippedItems = result.skipped ?? [];
   const skipped = new Set(
-    (result.skipped ?? [])
-      .filter((item): item is { kind?: ProfileKind; name: string } => typeof item.name === "string")
-      .map((item) => profileKey({ kind: item.kind ?? "chatgpt", name: item.name })),
+    skippedItems
+      .filter((item) => !item.wholeKind && typeof item.name === "string")
+      .map((item) => profileKey({ kind: item.kind ?? "chatgpt", name: item.name! })),
+  );
+  // 整类跳过（根目录异常、读不到归属）：这一类一个都没清，行上的缓存数不能动。
+  const skippedKinds = new Set(
+    skippedItems.filter((item) => item.wholeKind && item.kind).map((item) => item.kind!),
   );
   const target = parseProfileResourceId(operation.resourceId);
   const kindFilter = result.kind ?? null;
@@ -102,7 +107,9 @@ function applyCacheClean(
   let remainingFreedFiles = Math.max(0, result.freedFiles ?? 0);
 
   const profiles = scan.profiles.map((profile) => {
-    if (profile.archived || skipped.has(profileKey(profile))) return profile;
+    if (profile.archived || skipped.has(profileKey(profile)) || skippedKinds.has(profile.kind)) {
+      return profile;
+    }
     if (target && (profile.kind !== target.kind || profile.name !== target.name)) return profile;
     if (!target && kindFilter && profile.kind !== kindFilter) return profile;
     if (!target && result.scope === "linked" && !profile.linked) return profile;

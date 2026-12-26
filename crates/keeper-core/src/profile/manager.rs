@@ -143,6 +143,17 @@ impl ProfileManager {
         })
     }
 
+    /// 移动或删除整个目录前的占用。比清理租约更严：扫描探测开着文件时也不行。
+    pub(super) fn begin_removal(&self, target: &Path) -> Result<MaintenanceLease, CoreError> {
+        self.leases.try_acquire_for_removal(target).ok_or_else(|| {
+            CoreError::new(
+                codes::RESOURCE_BUSY,
+                "该 Profile 正在清理缓存、扫描或启动浏览器，请稍后重试",
+                true,
+            )
+        })
+    }
+
     /// 目录当前是否被占用（只用于展示；真正的删除前检查在 `assert_available_except`）。
     ///
     /// 探测 Chrome 文件锁会短暂打开 `lockfile` 与 LevelDB 的 `LOCK`。若恰逢 Chrome 正在启动，
@@ -645,6 +656,7 @@ impl ProfileManager {
                     skipped.push(ProfileCleanSkippedDto {
                         kind: ProfileKind::Chatgpt.as_str().into(),
                         name: item_name,
+                        whole_kind: false,
                         reason: err.message,
                     });
                 }
@@ -697,6 +709,8 @@ impl ProfileManager {
         let ids: Vec<String> = account_id
             .map(|id| vec![id.to_string()])
             .unwrap_or_default();
+        // 移动整个目录前占住它：同一目录正在清理缓存时，Windows 上移动会因句柄未关而失败。
+        let _lease = self.begin_removal(target)?;
         self.assert_available_except(target, &ids, held_by_caller)?;
         fs::create_dir_all(&self.archive_root)
             .map_err(|e| CoreError::internal(format!("创建归档根目录失败：{e}")))?;
@@ -886,13 +900,14 @@ impl ProfileManager {
     ) -> Result<JsonValue, CoreError> {
         self.assert_root_boundaries()?;
         let target = self.find_orphan(name, accounts)?;
-        let _lease = self.begin_maintenance(&target)?;
+        let _lease = self.begin_removal(&target)?;
         self.purge_at(&target, None)
     }
 
     pub fn purge_archive(&self, name: &str) -> Result<JsonValue, CoreError> {
         self.assert_root_boundaries()?;
         let target = self.archive_path(name)?;
+        let _lease = self.begin_removal(&target)?;
         self.purge_at(&target, None)
     }
 
@@ -1025,6 +1040,7 @@ impl ProfileManager {
         }
 
         // action == "purge"
+        let _lease = self.begin_removal(&target)?;
         let (bytes, files) = stat_tree(&target);
         fs::create_dir_all(&self.trash_root)
             .map_err(|e| CoreError::internal(format!("创建回收暂存目录失败：{e}")))?;
@@ -1635,6 +1651,44 @@ mod tests {
             .unwrap();
         assert_eq!(cleaned.profiles_cleaned, 1);
         assert!(!cache_file.exists());
+    }
+
+    /// ChatGPT 的归档、删账号时删除 Profile 都要整体移动目录；与同一目录的缓存清理同时进行，
+    /// Windows 上移动会失败。必须先拿到占用，拿不到就整体不做（账号也不删）。
+    #[test]
+    fn chatgpt_moves_wait_for_cache_clean_on_same_dir() {
+        let dir = TestDir::new();
+        let pm = ProfileManager::new(
+            dir.path().to_path_buf(),
+            Arc::new(AccountLockRegistry::new()),
+        );
+        let orphan = dir.path().join("profiles/orphan_x");
+        fs::create_dir_all(&orphan).unwrap();
+        let acc = make_acc("acc_move");
+        let acc_dir = dir.path().join("profiles/acc_move");
+        fs::create_dir_all(&acc_dir).unwrap();
+
+        let lease_a = pm.leases().try_begin_maintenance(&orphan).unwrap();
+        let err = pm.archive_orphan("orphan_x", &[]).unwrap_err();
+        assert_eq!(err.code, codes::RESOURCE_BUSY);
+        assert!(orphan.exists());
+        drop(lease_a);
+
+        let lease_b = pm.leases().try_begin_maintenance(&acc_dir).unwrap();
+        let mut committed = false;
+        let err = pm
+            .remove_account_with_profile(&acc, "purge", std::slice::from_ref(&acc), || {
+                committed = true;
+                Ok(())
+            })
+            .unwrap_err();
+        assert_eq!(err.code, codes::RESOURCE_BUSY);
+        assert!(!committed, "拿不到占用时不能删账号记录");
+        assert!(acc_dir.exists());
+        drop(lease_b);
+
+        pm.archive_orphan("orphan_x", &[]).unwrap();
+        assert!(!orphan.exists());
     }
 
     #[test]

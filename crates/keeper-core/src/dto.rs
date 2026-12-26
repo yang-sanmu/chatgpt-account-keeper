@@ -1778,6 +1778,9 @@ pub struct ProfileCleanInput {
 pub struct ProfileCleanSkippedDto {
     pub kind: String,
     pub name: String,
+    /// 整类跳过（根目录异常、读不到归属等），不是某个 Profile 正在使用。
+    #[serde(default)]
+    pub whole_kind: bool,
     pub reason: String,
 }
 

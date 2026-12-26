@@ -3098,3 +3098,56 @@ fn do_account_remove_with_purge_waits_for_profile_lease() {
     assert!(!dir.exists());
     std::fs::remove_dir_all(&root).ok();
 }
+
+/// 删除 DO Profile 期间必须挡住并发的打开窗口，否则打开会在删除后重新建目录、为已删账号启动浏览器。
+/// 扫描探测开着文件时也不能删。
+#[test]
+fn do_profile_removal_blocks_open_and_respects_scan_probe() {
+    let (root, core) = temp_core("do-pool-claim");
+    let st = core
+        .do_account_save(DoAccountSave {
+            name: "do-claim".into(),
+            enabled: true,
+            lifecycle_status: "active".into(),
+            region: "sgp1".into(),
+            snapshot_mode: "cloud_init".into(),
+            browser_engine: "chrome".into(),
+            timezone_mode: "auto".into(),
+            locale_mode: "auto".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    let acc = st.accounts[0].clone();
+    let rel = core
+        .lock_repo()
+        .unwrap()
+        .do_account_raw(&acc.id)
+        .unwrap()
+        .profile_rel;
+    let dir = super::store::resolve_do_profile_dir(&core.paths().data_directory, &rel).unwrap();
+    std::fs::create_dir_all(dir.join("Default")).unwrap();
+
+    let probe = core
+        .browser_launcher()
+        .profile_leases()
+        .try_begin_probe(&dir)
+        .unwrap();
+    let err = core.do_account_purge_profile(acc.id.clone()).unwrap_err();
+    assert_eq!(err.code, crate::error::codes::RESOURCE_BUSY);
+    assert!(dir.exists());
+    drop(probe);
+
+    let claim = core
+        .do_browsers
+        .claim_profile_removal(&acc.id, &rel)
+        .unwrap();
+    // 删除进行中，打开同一账号必须被挡住
+    assert!(
+        core.do_browsers.is_active(&acc.id),
+        "删除期间该账号应显示为忙"
+    );
+    super::DoAccountBrowserManager::remove_claimed_profile_dir(claim).unwrap();
+    assert!(!dir.exists());
+    assert!(!core.do_browsers.is_active(&acc.id));
+    std::fs::remove_dir_all(&root).ok();
+}

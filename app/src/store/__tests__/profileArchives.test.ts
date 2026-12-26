@@ -146,3 +146,37 @@ describe("multi-kind Profile snapshot", () => {
     expect(next?.totals.orphans).toBe(0);
   });
 });
+
+describe("clean-all snapshot updates", () => {
+  function fourKinds() {
+    const rows = [
+      makeProfileInfo({ kind: "chatgpt", name: "acc_1", cacheBytes: 100, bytes: 500 }),
+      makeProfileInfo({ kind: "temporary-window", name: "tmp_a", cacheBytes: 200, bytes: 500 }),
+      makeProfileInfo({ kind: "icloud", name: "icloud_a", cacheBytes: 300, bytes: 500 }),
+      makeProfileInfo({ kind: "do", name: "doacc_a", cacheBytes: 400, bytes: 500 }),
+    ];
+    return normalizeProfileScan(makeProfileScan({ profiles: rows, orphans: [] }))!;
+  }
+
+  it("clean-all without a kind tag zeroes every kind", () => {
+    const next = applyProfileOperation(fourKinds(), makeOperation({
+      kind: "profile-cache-clean", resourceId: null, state: "succeeded",
+      result: { profilesCleaned: 4, freedBytes: 1000, scope: "all", kind: null, skipped: [] },
+    }))!;
+    expect(next.profiles.map((p) => p.cacheBytes)).toEqual([0, 0, 0, 0]);
+    expect(next.totals.cacheBytes).toBe(0);
+  });
+
+  it("a whole-kind skip leaves that kind's rows untouched", () => {
+    const next = applyProfileOperation(fourKinds(), makeOperation({
+      kind: "profile-cache-clean", resourceId: null, state: "succeeded",
+      result: {
+        profilesCleaned: 3, freedBytes: 900, scope: "all", kind: null,
+        skipped: [{ kind: "chatgpt", name: "profiles", wholeKind: true, reason: "根目录不可用" }],
+      },
+    }))!;
+    expect(next.profiles.find((p) => p.kind === "chatgpt")?.cacheBytes).toBe(100);
+    expect(next.profiles.filter((p) => p.kind !== "chatgpt").every((p) => p.cacheBytes === 0)).toBe(true);
+  });
+});
+

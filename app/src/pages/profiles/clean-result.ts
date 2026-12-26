@@ -13,6 +13,8 @@ export interface CleanCacheOutcome {
   freedBytes: number;
   /// 被跳过的 Profile 及原因。占用中的条目会落在这里，不是失败。
   skipped: { name: string; reason: string }[];
+  /// 整类没能处理（根目录异常、读不到归属），与「正在使用」分开报告。
+  failedKinds: { name: string; reason: string }[];
 }
 
 function asRecord(value: unknown): Record<string, unknown> | null {
@@ -21,11 +23,11 @@ function asRecord(value: unknown): Record<string, unknown> | null {
     : null;
 }
 
-function narrowSkipped(value: unknown): { name: string; reason: string }[] {
+function narrowSkipped(value: unknown, wholeKind: boolean): { name: string; reason: string }[] {
   if (!Array.isArray(value)) return [];
   return value.flatMap((entry) => {
     const raw = asRecord(entry);
-    if (!raw) return [];
+    if (!raw || (raw.wholeKind === true) !== wholeKind) return [];
     return [
       {
         name: typeof raw.name === "string" ? raw.name : "未知 Profile",
@@ -51,6 +53,7 @@ export function narrowCleanCacheResult(raw: unknown): CleanCacheOutcome | null {
       typeof source.freedBytes === "number" && Number.isFinite(source.freedBytes)
         ? source.freedBytes
         : 0,
-    skipped: narrowSkipped(source.skipped),
+    skipped: narrowSkipped(source.skipped, false),
+    failedKinds: narrowSkipped(source.skipped, true),
   };
 }

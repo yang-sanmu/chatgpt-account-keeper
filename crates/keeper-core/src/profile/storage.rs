@@ -463,6 +463,7 @@ impl ProfileManager {
                     out.skipped.push(ProfileCleanSkippedDto {
                         kind: kind.as_str().into(),
                         name: target.to_string(),
+                        whole_kind: false,
                         reason: err.message,
                     });
                 }
@@ -478,12 +479,17 @@ impl ProfileManager {
         } else if kind.is_none() {
             // 清理全部时，ChatGPT 这一类出错只记为跳过，不能连带其它三类都不清。
             match self.clean_caches(accounts, scope, None) {
-                Ok(base) => base,
+                // 清理全部的结果不能带 chatgpt 标签：前端据此决定刷新哪些行。
+                Ok(mut base) => {
+                    base.kind = None;
+                    base
+                }
                 Err(err) => {
                     let mut base = empty_clean_result(scope, None, None);
                     base.skipped.push(ProfileCleanSkippedDto {
                         kind: ProfileKind::Chatgpt.as_str().into(),
                         name: ProfileKind::Chatgpt.root_dir().into(),
+                        whole_kind: true,
                         reason: err.message,
                     });
                     base
@@ -508,6 +514,7 @@ impl ProfileManager {
                     out.skipped.push(ProfileCleanSkippedDto {
                         kind: kind.as_str().into(),
                         name: kind.root_dir().into(),
+                        whole_kind: true,
                         reason: err.message.clone(),
                     });
                 }
@@ -522,6 +529,7 @@ impl ProfileManager {
                     out.skipped.push(ProfileCleanSkippedDto {
                         kind: kind.as_str().into(),
                         name: kind.root_dir().into(),
+                        whole_kind: true,
                         reason: err.message,
                     });
                     continue;
@@ -544,6 +552,7 @@ impl ProfileManager {
                     Err(err) => out.skipped.push(ProfileCleanSkippedDto {
                         kind: kind.as_str().into(),
                         name: dir_name,
+                        whole_kind: false,
                         reason: err.message,
                     }),
                 }
@@ -559,7 +568,7 @@ impl ProfileManager {
         name: &str,
     ) -> Result<JsonValue, CoreError> {
         let target = self.existing_owned_profile(kind, name)?;
-        let _lease = self.begin_maintenance(&target)?;
+        let _lease = self.begin_removal(&target)?;
         // 顺序很重要：还原、导入是「先把目录移进来，再写记录，最后才结束占用」。
         // 先确认没有这类操作在进行，再读归属；反过来读，就可能读到记录写入前的旧结果，
         // 再在占用结束后误删一个刚还原的窗口。
@@ -1102,6 +1111,70 @@ mod tests {
         assert_eq!(out.profiles_cleaned, 1);
         assert!(!cache.exists());
         assert_eq!(out.skipped.len(), 3);
+    }
+
+    /// 清理全部的结果必须不带类型标签：前端按标签决定刷新哪些行，带上 chatgpt 会让其余三类的缓存数不更新。
+    #[test]
+    fn all_kinds_clean_result_has_no_kind_tag() {
+        let dir = TestDir::new();
+        seed_profile(&dir.0.join("icloud-profiles/icloud_a"));
+        let acc_dir = dir.0.join("profiles/acc_1");
+        fs::create_dir_all(acc_dir.join("Default/Cache")).unwrap();
+        fs::write(acc_dir.join("Default/Cache/data_0"), b"x").unwrap();
+        let pm = manager(&dir.0, None);
+        let acc = ProfileAccountRef {
+            id: "acc_1".into(),
+            label: "a".into(),
+            profile_dir: "profiles/acc_1".into(),
+        };
+        let out = pm
+            .clean_caches_unified(std::slice::from_ref(&acc), None, "all", None)
+            .unwrap();
+        assert_eq!(out.profiles_cleaned, 2);
+        assert_eq!(out.kind, None);
+        // 只清 ChatGPT 时才带 chatgpt 标签
+        let only = pm
+            .clean_caches_unified(
+                std::slice::from_ref(&acc),
+                Some(ProfileKind::Chatgpt),
+                "all",
+                None,
+            )
+            .unwrap();
+        assert_eq!(only.kind.as_deref(), Some("chatgpt"));
+    }
+
+    #[test]
+    fn whole_kind_failures_are_marked() {
+        let dir = TestDir::new();
+        fs::write(dir.0.join("profiles"), b"not a dir").unwrap();
+        seed_profile(&dir.0.join("icloud-profiles/icloud_a"));
+        let pm = manager(&dir.0, None);
+        let out = pm.clean_caches_unified(&[], None, "all", None).unwrap();
+        let chatgpt = out.skipped.iter().find(|s| s.kind == "chatgpt").unwrap();
+        assert!(
+            chatgpt.whole_kind,
+            "根目录异常必须标为整类跳过，前端据此不去动这一类的行"
+        );
+    }
+
+    /// 删除整个目录时，扫描探测开着里面的文件也不行（Windows 上会删不干净）。
+    #[test]
+    fn orphan_purge_refuses_while_scan_probe_is_open() {
+        let dir = TestDir::new();
+        let target = dir.0.join("do-profiles/doacc_gone");
+        seed_profile(&target);
+        let pm = manager(&dir.0, None);
+        let probe = pm.leases().try_begin_probe(&target).unwrap();
+        let err = pm
+            .purge_owned_orphan(ProfileKind::Do, "doacc_gone")
+            .unwrap_err();
+        assert_eq!(err.code, codes::RESOURCE_BUSY);
+        assert!(target.exists());
+        drop(probe);
+        pm.purge_owned_orphan(ProfileKind::Do, "doacc_gone")
+            .unwrap();
+        assert!(!target.exists());
     }
 
     #[test]

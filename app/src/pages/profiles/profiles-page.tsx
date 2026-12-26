@@ -74,6 +74,13 @@ export function ProfilesPage() {
     }
   }, [scan, scanning, failed, request]);
 
+  // 临时窗口、iCloud、DO 在各自页面删除时不会更新这里的快照。每次进入页面都在后台重扫一次，
+  // 旧数据先照常显示，避免对已删除的条目再做操作。首次进入由上面的扫描负责。
+  const hadSnapshotOnMount = React.useRef(scan !== null);
+  React.useEffect(() => {
+    if (hadSnapshotOnMount.current) void request();
+  }, [request]);
+
   if (failed) {
     return (
       <Page>
@@ -130,6 +137,16 @@ export function ProfilesPage() {
           // 说成「已清理全部缓存」在结果实际是「全部跳过」时是错的，而用户会据此以为
           // 磁盘已经腾出来了。
           notify.info("清理任务已完成", "后台没有返回可核对的清理明细");
+        } else if (outcome.failedKinds.length > 0) {
+          // 有整类没能处理时不能报「完成」：用户会以为那一类也清过了。
+          const done =
+            outcome.profilesCleaned > 0
+              ? `已清理 ${outcome.profilesCleaned} 个，释放 ${formatBytes(outcome.freedBytes)}。`
+              : "";
+          notify.warning(
+            "部分类型未能清理",
+            `${done}${outcome.failedKinds.map((k) => `${k.name}：${k.reason}`).join("；")}`
+          );
         } else if (outcome.profilesCleaned > 0) {
           const freed = formatBytes(outcome.freedBytes);
           notify.success(
@@ -175,8 +192,8 @@ export function ProfilesPage() {
         if (failedCount > 0) {
           // 部分失败必须报错并带上第一个稳定错误码：报成功会让用户以为清干净了。
           notify.error(
-            `${action}部分失败`,
-            firstError ?? `成功 ${succeeded} 个，失败 ${failedCount} 个${skippedTail}`
+            `${action}部分失败：成功 ${succeeded} 个，失败 ${failedCount} 个${skippedTail}`,
+            firstError ?? undefined
           );
         } else if (succeeded > 0) {
           notify.success(`${action}完成`, `共 ${succeeded} 个孤儿 Profile${skippedTail}`);

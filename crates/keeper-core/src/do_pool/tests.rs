@@ -2674,7 +2674,10 @@ fn auto_down_schedule_and_countdown_persist_and_recover_across_restart() {
     let core2 = Arc::new(KeeperCore::open(&paths, Some("0.4.3".into())).unwrap());
     let state2 = core2.do_pool_state().unwrap();
     assert!(state2.auto_down.fixed_times_enabled);
-    assert_eq!(state2.auto_down.fixed_times, vec!["02:30", "14:00", "23:00"]);
+    assert_eq!(
+        state2.auto_down.fixed_times,
+        vec!["02:30", "14:00", "23:00"]
+    );
     assert!(state2.auto_down.countdown_active);
     assert_eq!(
         state2.auto_down.countdown_target_at.as_deref(),
@@ -2954,14 +2957,15 @@ fn auto_down_pending_reconcile_partial_cancel_slot_removal_and_draining_safety()
         remove_imported_proxies: true,
     })
     .unwrap();
-    core.do_pool.set_auto_down_pending(Some(PendingAutoDownTrigger {
-        fixed_slot: Some("23:00".into()),
-        countdown_target_iso: None,
-        countdown_duration_minutes: None,
-        include_temp_mothers: true,
-        remove_imported_proxies: true,
-        first_attempt: std::time::Instant::now(),
-    }));
+    core.do_pool
+        .set_auto_down_pending(Some(PendingAutoDownTrigger {
+            fixed_slot: Some("23:00".into()),
+            countdown_target_iso: None,
+            countdown_duration_minutes: None,
+            include_temp_mothers: true,
+            remove_imported_proxies: true,
+            first_attempt: std::time::Instant::now(),
+        }));
     assert!(core.do_pool_state().unwrap().auto_down.waiting_busy_retry);
 
     // 仅删除 23:00（仍保留 02:00 启用）-> 必须同步清除 23:00 的待重试项，不残留误触发
@@ -2985,14 +2989,15 @@ fn auto_down_pending_reconcile_partial_cancel_slot_removal_and_draining_safety()
         })
         .unwrap();
     let cd_target = cd.countdown_target_at.clone().unwrap();
-    core.do_pool.set_auto_down_pending(Some(PendingAutoDownTrigger {
-        fixed_slot: Some("02:00".into()),
-        countdown_target_iso: Some(cd_target.clone()),
-        countdown_duration_minutes: Some(45),
-        include_temp_mothers: true,
-        remove_imported_proxies: true,
-        first_attempt: std::time::Instant::now(),
-    }));
+    core.do_pool
+        .set_auto_down_pending(Some(PendingAutoDownTrigger {
+            fixed_slot: Some("02:00".into()),
+            countdown_target_iso: Some(cd_target.clone()),
+            countdown_duration_minutes: Some(45),
+            include_temp_mothers: true,
+            remove_imported_proxies: true,
+            first_attempt: std::time::Instant::now(),
+        }));
     let after_cancel_cd = core.do_pool_cancel_auto_down_countdown().unwrap();
     assert!(
         after_cancel_cd.waiting_busy_retry,

@@ -1084,10 +1084,7 @@ impl KeeperCore {
                     secrets,
                 ));
                 if let Some(ref label) = scheduled_label {
-                    logger.log(
-                        &format!("⏰ 定时一键全删停费已自动触发（{label}）"),
-                        "info",
-                    );
+                    logger.log(&format!("⏰ 定时一键全删停费已自动触发（{label}）"), "info");
                 }
 
                 let outcome = work(Arc::clone(&core), Arc::clone(&logger), cancel_bg).await;

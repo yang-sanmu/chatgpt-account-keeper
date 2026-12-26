@@ -340,10 +340,9 @@ impl IcloudAccountWorker {
         } else if matches!(
             data.status.as_str(),
             "running" | "deleting" | "paused" | "idle" | "cooldown" | "cap_reached"
-        ) {
-            if !was_waiting_login {
-                data.status = resolve_resting_status(&data, &cfg, now);
-            }
+        ) && !was_waiting_login
+        {
+            data.status = resolve_resting_status(&data, &cfg, now);
         }
 
         if !can_auto_schedule(&data, &cfg) && !can_auto_reconcile(&data, &cfg) {
@@ -1111,14 +1110,14 @@ impl IcloudAccountWorker {
             } else {
                 None
             };
-            let msg = if cfg.enabled && is_email_cap_reached(&guard.data.emails, cfg.max_email_count)
-            {
-                "已手动确认待核对结果，当前已达单账号邮箱上限，暂不自动申请"
-            } else if cfg.enabled {
-                "已手动确认待核对结果，自动申请将在设定间隔后继续"
-            } else {
-                "已手动确认待核对结果，自动申请保持关闭"
-            };
+            let msg =
+                if cfg.enabled && is_email_cap_reached(&guard.data.emails, cfg.max_email_count) {
+                    "已手动确认待核对结果，当前已达单账号邮箱上限，暂不自动申请"
+                } else if cfg.enabled {
+                    "已手动确认待核对结果，自动申请将在设定间隔后继续"
+                } else {
+                    "已手动确认待核对结果，自动申请保持关闭"
+                };
             record_history(&mut guard.data, now, "reconcile", "ok", msg);
             if let Err(err) =
                 save_account_stored_data(&self.repo, &self.account_id, &guard.data, now)
@@ -1229,7 +1228,8 @@ impl IcloudAccountWorker {
         clear_expired_cooldown(d, now);
         let mut stored_cfg = d.parsed_config();
         if let Some(ref detected_site) = list.detected_site {
-            if matches!(detected_site.as_str(), "cn" | "global") && stored_cfg.site != *detected_site
+            if matches!(detected_site.as_str(), "cn" | "global")
+                && stored_cfg.site != *detected_site
             {
                 stored_cfg.site = detected_site.clone();
                 d.set_config(&stored_cfg);
@@ -1268,7 +1268,8 @@ impl IcloudAccountWorker {
         }
         if !can_auto_schedule(d, &cfg) && !can_auto_reconcile(d, &cfg) {
             d.next_run_at = None;
-        } else if can_auto_schedule(d, &cfg) && (was_blocked || (!is_busy && d.next_run_at.is_none()))
+        } else if can_auto_schedule(d, &cfg)
+            && (was_blocked || (!is_busy && d.next_run_at.is_none()))
         {
             d.next_run_at = Some(compute_next_schedule_at(d, &cfg, now));
         } else if !is_busy
@@ -6833,11 +6834,7 @@ fn compute_next_reconcile_at(
         .max(now + i64::from(retry_minutes) * 60_000)
 }
 
-fn compute_next_schedule_at(
-    data: &IcloudStoredData,
-    cfg: &IcloudEffectiveConfig,
-    now: i64,
-) -> i64 {
+fn compute_next_schedule_at(data: &IcloudStoredData, cfg: &IcloudEffectiveConfig, now: i64) -> i64 {
     (now + i64::from(cfg.interval_minutes) * 60_000)
         .max(next_allowed_create_with_mode(data, &cfg.mode, now))
 }
@@ -11379,7 +11376,10 @@ mod tests {
 
         // 2. 新增两个账号，默认均完全沿用全局
         let acc_a = h.multi.add_account("账号 A").unwrap();
-        let acc_b = h.multi.add_account_with_site("账号 B", Some("global")).unwrap();
+        let acc_b = h
+            .multi
+            .add_account_with_site("账号 B", Some("global"))
+            .unwrap();
         assert_eq!(acc_a.config.mode.as_deref(), Some("batch"));
         assert_eq!(acc_a.config.batch_size, Some(4));
         assert_eq!(acc_a.config.interval_minutes, 45);
@@ -11733,7 +11733,10 @@ mod tests {
             "needs_login"
         );
         assert_eq!(
-            h.multi.account_state(&acc_paused.account_id).unwrap().status,
+            h.multi
+                .account_state(&acc_paused.account_id)
+                .unwrap()
+                .status,
             "paused"
         );
         let del_state = h.multi.account_state(&acc_pending_del.account_id).unwrap();
@@ -11744,7 +11747,11 @@ mod tests {
         );
 
         // 3. 对 pending_delete 账号调用 create() 必须优先报删除待核对错误，且不覆写 uncertain
-        let err_del = h.multi.create(&acc_pending_del.account_id, None).await.unwrap_err();
+        let err_del = h
+            .multi
+            .create(&acc_pending_del.account_id, None)
+            .await
+            .unwrap_err();
         assert!(err_del.message.contains("删除结果待核对"));
         assert_eq!(
             h.multi
@@ -11760,7 +11767,11 @@ mod tests {
             let mut r = remotes.get(&acc_login.account_id).unwrap().lock().unwrap();
             r.sync_error = Some(IcloudError::new("auth", "iCloud 登录已失效"));
         }
-        let err_login = h.multi.create(&acc_login.account_id, None).await.unwrap_err();
+        let err_login = h
+            .multi
+            .create(&acc_login.account_id, None)
+            .await
+            .unwrap_err();
         assert!(err_login.message.contains("登录已失效"));
         assert_eq!(
             h.multi.account_state(&acc_login.account_id).unwrap().status,

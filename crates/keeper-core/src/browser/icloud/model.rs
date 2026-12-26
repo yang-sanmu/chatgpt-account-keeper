@@ -543,7 +543,9 @@ pub fn validate_icloud_global_config(
             })?,
     };
     let batch_size = match obj.get("batchSize") {
-        None => previous.map(|p| p.batch_size).unwrap_or(defaults.batch_size),
+        None => previous
+            .map(|p| p.batch_size)
+            .unwrap_or(defaults.batch_size),
         Some(v) => parse_bounded_u32(v, 1, 5)
             .ok_or_else(|| IcloudError::new("validation", "batchSize 必须是 1 到 5 的整数"))?,
     };
@@ -558,12 +560,16 @@ pub fn validate_icloud_global_config(
     let max_email_count = match obj.get("maxEmailCount") {
         None => previous.and_then(|p| p.max_email_count),
         Some(Value::Null) => None,
-        Some(v) => Some(parse_bounded_u32(v, 1, MAX_ICLOUD_EMAIL_CAP).ok_or_else(|| {
-            IcloudError::new(
-                "validation",
-                format!("单账号邮箱上限必须是 1 到 {MAX_ICLOUD_EMAIL_CAP} 的整数，或留空表示不限制"),
-            )
-        })?),
+        Some(v) => Some(
+            parse_bounded_u32(v, 1, MAX_ICLOUD_EMAIL_CAP).ok_or_else(|| {
+                IcloudError::new(
+                    "validation",
+                    format!(
+                        "单账号邮箱上限必须是 1 到 {MAX_ICLOUD_EMAIL_CAP} 的整数，或留空表示不限制"
+                    ),
+                )
+            })?,
+        ),
     };
     Ok(IcloudGlobalConfig {
         mode,
@@ -615,16 +621,19 @@ pub fn validate_icloud_config(
             IcloudError::new("validation", "intervalMinutes 必须是 1 到 1440 的整数")
         })?),
     };
-    let max_email_count = match obj.get("maxEmailCount") {
-        None => previous.and_then(|p| p.max_email_count),
-        Some(Value::Null) => None,
-        Some(v) => Some(parse_bounded_u32(v, 0, MAX_ICLOUD_EMAIL_CAP).ok_or_else(|| {
-            IcloudError::new(
+    let max_email_count =
+        match obj.get("maxEmailCount") {
+            None => previous.and_then(|p| p.max_email_count),
+            Some(Value::Null) => None,
+            Some(v) => Some(
+                parse_bounded_u32(v, 0, MAX_ICLOUD_EMAIL_CAP).ok_or_else(|| {
+                    IcloudError::new(
                 "validation",
                 format!("单账号邮箱上限必须是 0 到 {MAX_ICLOUD_EMAIL_CAP} 的整数，或留空沿用全局"),
             )
-        })?),
-    };
+                })?,
+            ),
+        };
     let raw_label = obj
         .get("label")
         .and_then(Value::as_str)

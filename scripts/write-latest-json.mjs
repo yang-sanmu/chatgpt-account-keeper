@@ -21,6 +21,7 @@ export function writeLatestJson({
   baseUrl,
   artifacts,
   outputFile,
+  only,
 } = {}) {
   if (!SEMVER.test(version ?? "")) throw new Error(`Invalid release version: ${version ?? ""}`);
   if (typeof notes !== "string" || !notes.trim()) throw new Error("Release notes must not be empty");
@@ -31,8 +32,14 @@ export function writeLatestJson({
   if (Number.isNaN(normalizedDate.valueOf())) throw new Error(`Invalid publication date: ${pubDate}`);
   if (!outputFile) throw new Error("Output file is required");
 
+  // only：本次发布只包含的平台（例如只发 Windows）。未列出的平台不写入清单，也不要求其产物存在。
+  const selected = only?.length ? only : Object.keys(PLATFORM_OPTIONS);
+  for (const option of selected) {
+    if (!(option in PLATFORM_OPTIONS)) throw new Error(`Unknown platform option: ${option}`);
+  }
   const platforms = {};
   for (const [option, platform] of Object.entries(PLATFORM_OPTIONS)) {
+    if (!selected.includes(option)) continue;
     const artifact = path.resolve(artifacts?.[option] ?? "");
     if (!artifacts?.[option] || !fs.statSync(artifact, { throwIfNoEntry: false })?.isFile()) {
       throw new Error(`Missing updater artifact for ${platform}: ${artifacts?.[option] ?? "<unset>"}`);
@@ -73,6 +80,7 @@ function main() {
       "darwin-arm64": { type: "string" },
       "darwin-x64": { type: "string" },
       "linux-appimage": { type: "string" },
+      only: { type: "string" },
       output: { type: "string" },
     },
   });
@@ -86,6 +94,7 @@ function main() {
     baseUrl: values["base-url"],
     artifacts: Object.fromEntries(Object.keys(PLATFORM_OPTIONS).map((key) => [key, values[key]])),
     outputFile: values.output,
+    only: values.only ? values.only.split(",").map((item) => item.trim()).filter(Boolean) : undefined,
   });
 }
 

@@ -116,6 +116,11 @@ on:
         required: true
         default: false
         type: boolean
+      windows_only:
+        description: Build and publish only the Windows package (v0.4.3 only)
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   actions: read
@@ -391,30 +396,27 @@ jobs:
             exit 1
           fi
 
+      - name: Restrict the Windows-only release to v0.4.3
+        if: inputs.windows_only == true
+        shell: bash
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          if [[ "$VERSION" != '0.4.3' || '${{ inputs.publish_draft }}' == true || '${{ inputs.n_minus_one_verified }}' == true ]]; then
+            echo 'windows_only is only allowed for v0.4.3, as a candidate or a direct publication.' >&2
+            exit 1
+          fi
+
   build:
     name: Tauri ${{ matrix.rid }} candidate
     needs: gate
     strategy:
       fail-fast: false
+      # 构建矩阵随 windows_only 变化：0.4.3 因 macOS 托管 runner 长时间拿不到而只构建 Windows。
+      # job 级 if 不能引用 matrix，所以在这里直接决定生成哪些 job。
+      # Intel 包在 Apple Silicon runner 上交叉编译：macos-15-intel 编译速度只有它的一半左右。
       matrix:
-        include:
-          - runner: windows-latest
-            rid: win-x64
-            target: x86_64-pc-windows-msvc
-            bundles: nsis
-          - runner: macos-15
-            rid: osx-arm64
-            target: aarch64-apple-darwin
-            bundles: app,dmg
-          # Intel 包在 Apple Silicon runner 上交叉编译：macos-15-intel 编译速度只有它的一半左右。
-          - runner: macos-15
-            rid: osx-x64
-            target: x86_64-apple-darwin
-            bundles: app,dmg
-          - runner: ubuntu-22.04
-            rid: linux-x64
-            target: x86_64-unknown-linux-gnu
-            bundles: appimage,deb,rpm
+        include: ${{ fromJSON(inputs.windows_only && '[{"runner":"windows-latest","rid":"win-x64","target":"x86_64-pc-windows-msvc","bundles":"nsis"}]' || '[{"runner":"windows-latest","rid":"win-x64","target":"x86_64-pc-windows-msvc","bundles":"nsis"},{"runner":"macos-15","rid":"osx-arm64","target":"aarch64-apple-darwin","bundles":"app,dmg"},{"runner":"macos-15","rid":"osx-x64","target":"x86_64-apple-darwin","bundles":"app,dmg"},{"runner":"ubuntu-22.04","rid":"linux-x64","target":"x86_64-unknown-linux-gnu","bundles":"appimage,deb,rpm"}]') }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 75
     env:
@@ -760,6 +762,13 @@ jobs:
           root=artifacts/assets
           test -s "$root/Doppel_${VERSION}_windows_x86_64-setup.exe"
           test -s "$root/Doppel_${VERSION}_windows_x86_64-setup.exe.sig"
+          if [[ '${{ inputs.windows_only }}' == true ]]; then
+            if compgen -G "$root/Doppel_${VERSION}_darwin_*" >/dev/null || compgen -G "$root/Doppel_${VERSION}_linux_*" >/dev/null; then
+              echo 'windows_only run unexpectedly produced macOS or Linux packages.' >&2
+              exit 1
+            fi
+            exit 0
+          fi
           for arch in aarch64 x86_64; do
             test -s "$root/Doppel_${VERSION}_darwin_$arch.dmg"
             test -s "$root/Doppel_${VERSION}_darwin_$arch.app.tar.gz"
@@ -782,7 +791,12 @@ jobs:
           git archive --format=zip --prefix="doppel-$VERSION/" --output="artifacts/assets/doppel-$VERSION-source.zip" HEAD
           mihomo_version=$(node -p "require('./build/runtime-versions.json').mihomo.version")
           curl --fail --location --retry 3 "https://github.com/MetaCubeX/mihomo/archive/refs/tags/v$mihomo_version.zip" --output "artifacts/assets/mihomo-v$mihomo_version-source.zip"
-          node scripts/write-latest-json.mjs --version "$VERSION" --notes-file artifacts/release-notes.md --base-url "https://github.com/$GITHUB_REPOSITORY/releases/download/v$VERSION" --windows "artifacts/assets/Doppel_${VERSION}_windows_x86_64-setup.exe" --darwin-arm64 "artifacts/assets/Doppel_${VERSION}_darwin_aarch64.app.tar.gz" --darwin-x64 "artifacts/assets/Doppel_${VERSION}_darwin_x86_64.app.tar.gz" --linux-appimage "artifacts/assets/Doppel_${VERSION}_linux_x86_64.AppImage" --output artifacts/assets/latest.json
+          if [[ '${{ inputs.windows_only }}' == true ]]; then
+            # 只写 Windows：macOS / Linux 客户端检查更新时找不到自己的平台，保持当前版本。
+            node scripts/write-latest-json.mjs --version "$VERSION" --notes-file artifacts/release-notes.md --base-url "https://github.com/$GITHUB_REPOSITORY/releases/download/v$VERSION" --windows "artifacts/assets/Doppel_${VERSION}_windows_x86_64-setup.exe" --only windows --output artifacts/assets/latest.json
+          else
+            node scripts/write-latest-json.mjs --version "$VERSION" --notes-file artifacts/release-notes.md --base-url "https://github.com/$GITHUB_REPOSITORY/releases/download/v$VERSION" --windows "artifacts/assets/Doppel_${VERSION}_windows_x86_64-setup.exe" --darwin-arm64 "artifacts/assets/Doppel_${VERSION}_darwin_aarch64.app.tar.gz" --darwin-x64 "artifacts/assets/Doppel_${VERSION}_darwin_x86_64.app.tar.gz" --linux-appimage "artifacts/assets/Doppel_${VERSION}_linux_x86_64.AppImage" --output artifacts/assets/latest.json
+          fi
           (
             cd artifacts/assets
             find . -maxdepth 1 -type f ! -name 'SHA256SUMS.release.txt' ! -name 'SIGNED-*.txt' ! -name 'UNSIGNED-*.txt' -printf '%P\0' |
